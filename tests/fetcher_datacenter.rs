@@ -48,6 +48,7 @@ use datacenter_agent::agent::payload::{
     AgentPayload, ArtifactKey, InitialPrompt, LlmCapability, PayloadKind, Tool,
 };
 use datacenter_agent::agent::tools::{McpTool, ToolId};
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 
 /// Read a required env var, failing with a message that names what to set.
@@ -74,7 +75,7 @@ async fn fetcher_fetches_real_data_from_the_datacenter() {
         .unwrap_or_else(|_| "Fetch the most recent available revenue figures.".into());
 
     // ── connect to the datacenter MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
     let handle = client.handle();

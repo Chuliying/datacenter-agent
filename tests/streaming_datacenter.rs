@@ -56,6 +56,7 @@ use datacenter_agent::agent::payload::{
     AgentPayload, ArtifactKey, InitialPrompt, LlmCapability, PayloadKind, Tool,
 };
 use datacenter_agent::agent::tools::{McpTool, StreamingTool, ToolId};
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 use tokio::sync::mpsc;
 
@@ -118,7 +119,7 @@ async fn terminal_stage_streams_its_answer_from_the_datacenter() {
     });
 
     // ── connect to the datacenter MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
     let handle = client.handle();

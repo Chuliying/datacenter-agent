@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MCP tool-call failures no longer leak the MCP URL or the internal error chain.** When a
+  `tools/call` failed (server gone, HTTP 500/401, lost session, unusable body), the full
+  `anyhow` chain — the MCP URL with its path and query string, plus rmcp / reqwest type paths —
+  went into the tool message sent to the model, into the HTTP error response / SSE error frame,
+  and into the audit record. `McpHandle::call_tool_text` now returns a `ToolCallError` that has no
+  `Display`, no `std::error::Error` and no `anyhow` conversion; it carries only a closed failure
+  kind, an error ref and (for JSON-RPC errors only) the upstream message — `scheme://…` URLs
+  redacted, the characters listed in `docs/reference/modules/mcp-client.md` (C0/C1 controls,
+  U+061C, U+200B–U+200F, U+2028–U+202E, U+2060–U+2069, U+FEFF, U+E0000–U+E007F; nothing else)
+  replaced by spaces, capped at 500 chars. The full chain, URLs redacted and the same characters
+  escaped, is logged once in `mcp_client` under the same ref.
+- **Client-visible change: MCP failure text is now a fixed sentence plus an error ref** (for
+  example `… the data server could not be reached (error ref mcp-…)`) instead of the raw error
+  chain. Anything matching on the old message text must match on the ref or the sentence instead.
+- **The MCP connect log field `url=` is now `endpoint=` and carries the origin only**
+  (`scheme://host:port`), not the path or query.
+
+### Added
+
+- **`[mcp].tool_call_timeout_ms` (default `60000`).** Bounds one MCP `tools/call`; a call that
+  runs past it fails as a timeout instead of hanging the request. It bounds one call, not a turn:
+  with the upstream hung, a report stage fails after at most (granted data tools + 1) × the
+  timeout. The handshake and `tools/list` are not covered.
+
+### Changed
+
+- **`McpClient::connect_http(url, &McpConfig)`** — the `[mcp]` policy is now a required argument
+  (it was `connect_http(url)`), so no caller gets the default timeout by forgetting to pass the
+  configured one. Code calling `connect_http` must pass a config (`&McpConfig::default()` for the
+  default).
+
 ## [0.6.1] - 2026-09-15
 
 ### Fixed

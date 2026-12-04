@@ -484,11 +484,15 @@ pub fn agent_stream(
                     }
                 };
 
-                // Surface failures back to the model (full error chain) rather than aborting, so
-                // it can self-correct its arguments next turn.
+                // Surface failures back to the model rather than aborting, so it can self-correct
+                // its arguments next turn. `model_text` is a fixed sentence per failure kind (plus
+                // a JSON-RPC error's own message); no transport text reaches the model.
                 let (output, ok) = match mcp.call_tool_text(&tc.name, args).await {
                     Ok(text) => (text, true),
-                    Err(e) => (format!("ERROR: tool call failed: {e:#}"), false),
+                    Err(e) => (
+                        format!("ERROR: tool call failed: {}", e.model_text(&tc.name)),
+                        false,
+                    ),
                 };
                 info!(turn, tool = %tc.name, bytes = output.len(), "← MCP tool result");
                 yield LlmEvent::ToolResult {

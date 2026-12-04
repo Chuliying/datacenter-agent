@@ -341,6 +341,19 @@ refill_period_ms = 1000    # one admission refills every second, per user
 max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is evicted
 
 
+# ──── MCP client policy ───
+# tool_call_timeout_ms bounds ONE `tools/call` to the MCP server; when it elapses the call
+# fails as a timeout and the model is told no data came back. Non-zero; 60000 when the
+# section or key is absent. It does not bound a stage: each tool absorbs its own first
+# failure and calls run one after another, so on a hung upstream a stage can take up to
+# (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The legacy
+# eval loop has no per-stage failure cap: up to 16 iterations, each running every tool call
+# the model asks for, each failure costing up to this. The handshake and `tools/list` at boot
+# are not covered by this value.
+[mcp]
+tool_call_timeout_ms = 60000
+
+
 # ──── Runtime capability pack section ───
 # These refs are parsed and wired into AppState at boot. The runtime route is
 # unconditional in the shipped configuration; identity-protected prompt routes

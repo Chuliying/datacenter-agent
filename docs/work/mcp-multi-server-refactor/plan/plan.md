@@ -26,6 +26,7 @@
 - local: journal.md
 - user: mcp-refactor-direction-decisions-2026-12-04
 - user: mcp-refactor-q8-q4-q6-q10-answers-2026-12-04
+- user: mcp-refactor-q5-q9a-answers-2026-12-04
 
 ## Tasks
 
@@ -64,7 +65,7 @@
 
 ### T01 | mcp-tool-error-boundary-and-call-timeout
 
-- Status: pending
+- Status: done
 - Depends On: [T00]
 
 #### Intent
@@ -92,7 +93,7 @@
 - cargo clippy --all-targets --all-features -- -D warnings
 - cargo test
 - cargo test --doc mcp_client
-- cargo test --test mcp_error_taint
+- cargo test --lib mcp_error_taint
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
@@ -101,6 +102,22 @@
 - mutation T01-M3：把上游 JSON-RPC 訊息放進 AgentError 後，測試必須失敗
 - mutation T01-M4：每一支 compile_fail doctest 拿掉違規那一行後必須能編譯（對照組存在且通過）
 - 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo test --doc mcp_client
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo test --lib mcp_error_taint
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T01-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T01-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T01-EVIDENCE | mutation T01-M1：拿掉 call_tool_text 的逾時包裝後，測試必須失敗
+- PASS | local:../implement-report.md#T01-EVIDENCE | mutation T01-M2：把原始 rmcp 錯誤文字放進給模型的句子後，測試必須失敗
+- PASS | local:../implement-report.md#T01-EVIDENCE | mutation T01-M3：把上游 JSON-RPC 訊息放進 AgentError 後，測試必須失敗
+- PASS | local:../implement-report.md#T01-EVIDENCE | mutation T01-M4：每一支 compile_fail doctest 拿掉違規那一行後必須能編譯（對照組存在且通過）
+- PASS | local:../implement-report.md#T01-EVIDENCE | 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
 
 ### T02 | rmcp-client-upgrade
 
@@ -121,6 +138,8 @@
 - 有一支測試：stub HTTP server 在 client 連上後丟掉 session（回 404），下一次呼叫成功，而且 server 看到第二次握手。
 - 變異：關掉 `reinit_on_expired_session` 後上面那支測試失敗。
 - T01 的汙點測試在 3.x 的錯誤型別下仍然成立（3.12.1 的錯誤訊息一樣帶 URL）。
+- 關掉「一次卡住整條 handle 卡死」：T01 的 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers` 翻轉成「上游恢復後下一次呼叫成功」，並有對應的變異；JSON 模式排隊那支 characterisation 依 3.x 的實際行為更新。
+- rmcp 自己的 log 會印完整 URL（含 query）：預設的 log filter 把 `rmcp` 壓到不印這些行，`RUST_LOG` 可以覆寫；有測試或文件說明實際範圍。
 - 本機 `~/datacenter-mcp/target/debug/datacenter-mcp` 綁 loopback：握手、列工具、殺掉重起後呼叫恢復（重現 `refactor-plan.md` 附錄 D 的 client B）。
 - 對真的工程那台（HTTPS + bearer）的人工驗證**不在這裡做**（不連線上上游、不用真實憑證）：列為使用者的後續項目。
 - `refactor-plan.md` 第 12 節 B3、B19 標記並附測試名稱。
@@ -130,12 +149,13 @@
 - cargo fmt -- --check
 - cargo clippy --all-targets --all-features -- -D warnings
 - cargo test
-- cargo test --test mcp_session_recovery
-- cargo test --test mcp_error_taint
+- cargo test --lib mcp_session_recovery
+- cargo test --lib mcp_error_taint
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
 - mutation T02-M1：關掉 reinit_on_expired_session 後，session 恢復測試必須失敗
+- mutation T02-M2：拿掉讓卡住的請求結束的機制後，wedge 恢復測試必須失敗
 - 本機 datacenter-mcp 執行檔綁 loopback：重啟後同一個 client 的呼叫恢復
 - 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
 
@@ -146,7 +166,7 @@
 
 #### Intent
 
-`refactor-plan.md` 第 7 節 T3、5.1 的第二道邊界。修 B1、B2 的 HTTP 與 audit 出口、B6、B7（FR-007、FR-009）。開工前要回報 Q9(a) 給使用者（`falcon-client` 的 error 事件內容會變），不改那個 repo。
+`refactor-plan.md` 第 7 節 T3、5.1 的第二道邊界。修 B1、B2 的 HTTP 與 audit 出口、B6、B7（FR-007、FR-009）。Q9(a) 已回答：對外契約定案後，另派執行者在 `falcon-client` 的獨立分支上配合（見 `journal.md`）。
 
 #### Expected Result
 
@@ -176,10 +196,11 @@
 
 ### T04 | delete-legacy-loop
 
-- Status: blocked
+- Status: pending
 - Depends On: [T01]
 - Blocker Reason: Q5 未回答：eval live 的遷移由這個 work item 做，還是 `eval-evaluator-registry-fix` 做。
 - Blocker Ref: local:../refactor-plan.md#Q5
+- Unblocked Ref: user:mcp-refactor-q5-q9a-answers-2026-12-04
 
 #### Intent
 
@@ -221,6 +242,7 @@
 #### Definition of Done
 
 - `refactor-plan.md` 第 7 節 T5 的「驗證」四條全部成立，各有對應的變異。
+- T01 留下的缺口：開機流程搬進 lib 後，有測試證明 `[mcp]` 的設定值（工具呼叫時限）真的傳到每一條連線；把它換成預設值的變異必須讓測試失敗。
 - 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
@@ -249,6 +271,7 @@
 #### Definition of Done
 
 - `refactor-plan.md` 第 7 節 T6 的「驗證」全部成立，各有對應的變異。
+- T01 留下的兩項：`tools/list` 的失敗改成型別化的錯誤，`McpHandle` 的公開簽名不再有 `anyhow`；載入工具目錄時用字元集驗證上游廣告的工具名，不合的拒收並記 log（跳脫後），各有測試與變異。
 - 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
@@ -348,3 +371,6 @@ supervisor 的重試、nudge、更新；降級開機；授權第三種結果 `up
 ## Change Log
 
 - 2026-12-04: Created the canonical plan from `refactor-plan.md` 第 7 節；T00 完成（基底 `7d6903c`）；T04 因 Q5 blocked。T04 的相依從文件的 T0 改成 T01（兩者都動 `src/llm_connector/agent.rs`）。
+- 2026-12-04: Q5 回答後 T04 解除 blocked；Q9(a) 把 `falcon-client` 的配合納入 T03 之後的工作（另一個 repo，不宣告成 `repo:` participant：它的相對路徑在 worktree 與 CI 上都不成立）。
+- 2026-12-04: T01 三輪審查後 refresh：汙點測試在 crate 內（`cargo test --lib mcp_error_taint`）；審查留下而不在 T01 修的項目寫進 T02、T05、T06 的 DoD（見 `journal.md`）。
+- 2026-12-04: T01 完成（五輪修正、四位獨立 reviewer，都沒有找到洩漏）；證據在 `implement-report.md` 的 `T01-EVIDENCE`。

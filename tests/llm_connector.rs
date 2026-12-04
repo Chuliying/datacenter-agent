@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::llm_connector;
 use datacenter_agent::mcp_client::McpClient;
 use datacenter_agent::model::GenerationConfig;
@@ -36,7 +37,7 @@ async fn live_generates_markdown_via_mcp() {
     };
 
     // Connect to the live MCP server and discover its tools.
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .expect("connect to datacenter MCP server");
     let mcp = client.handle();

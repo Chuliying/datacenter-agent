@@ -68,6 +68,7 @@ use datacenter_agent::agent::pipeline::{
 use datacenter_agent::agent::tools::{emit_chart_tool, McpTool, StreamingTool, ToolId};
 use datacenter_agent::appstate::PromptBank;
 use datacenter_agent::config::AppConfig;
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 use tokio::sync::mpsc;
 
@@ -133,7 +134,7 @@ async fn agent_pipeline_fetch_analyse_chart_finalize_against_the_datacenter() {
     let prompts = PromptBank::from_app_config(&app_config).expect("resolve prompt bank");
 
     // ── connect to the datacenter MCP server and discover the data tool ──
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
     let handle = client.handle();

@@ -201,7 +201,7 @@ async fn run_response_live(path: &Path) -> RuntimeResult<EvalReport> {
         .map_err(|err| RuntimeError::Config(err.to_string()))?;
     let llm = LlmDefaults::from_env().map_err(|err| RuntimeError::Config(err.to_string()))?;
     let mcp_url = load_mcp_url().map_err(|err| RuntimeError::Config(err.to_string()))?;
-    let mcp_client = McpClient::connect_http(&mcp_url)
+    let mcp_client = McpClient::connect_http(&mcp_url, &app_config.mcp)
         .await
         .map_err(|err| RuntimeError::Upstream(err.to_string()))?;
     let mcp = mcp_client.handle();

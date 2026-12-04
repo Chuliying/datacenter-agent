@@ -150,6 +150,46 @@ struct Manifest {
     /// Optional `[authz]` section (permission and intent mapping tables).
     #[serde(default)]
     authz: Option<AuthzConfig>,
+    /// Optional `[mcp]` section (MCP client policy; defaults applied when absent).
+    #[serde(default)]
+    mcp: Option<McpConfig>,
+}
+
+/// `[mcp]`: how the agent talks to its MCP server.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// How long one `tools/call` may take, in milliseconds, before it fails as a timeout. Non-zero;
+    /// default `60000`.
+    ///
+    /// It bounds one call, not a stage. Each `McpTool` absorbs its own first failure and tool calls
+    /// run one after another, so on a hung upstream a stage can take up to (granted data tools + 1)
+    /// × this before it fails — 7 × 60 s for the six report-fetcher tools (pinned by
+    /// `mcp_error_taint::a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`). The
+    /// legacy `llm_connector` loop has no per-stage failure cap: up to 16 iterations, each running
+    /// every tool call the model asks for, each failure costing up to this.
+    #[serde(default = "default_tool_call_timeout_ms")]
+    pub tool_call_timeout_ms: std::num::NonZeroU64,
+}
+
+fn default_tool_call_timeout_ms() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(60_000).expect("60000 is non-zero")
+}
+
+impl Default for McpConfig {
+    /// The absent-section shape: the default timeout.
+    fn default() -> Self {
+        Self {
+            tool_call_timeout_ms: default_tool_call_timeout_ms(),
+        }
+    }
+}
+
+impl McpConfig {
+    /// [`tool_call_timeout_ms`](Self::tool_call_timeout_ms) as a [`std::time::Duration`].
+    pub fn tool_call_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.tool_call_timeout_ms.get())
+    }
 }
 
 /// `[authz]`: the two mapping tables the authorization gate intersects
@@ -728,6 +768,8 @@ pub struct AppConfig {
     pub ss_report_template: String,
     /// Resolved `[ss_report.grants]` ceiling — the six `ss_*` tools when the section is absent.
     pub ss_report_grants: SsReportGrants,
+    /// Resolved `[mcp]` client policy (defaults when the section is absent).
+    pub mcp: McpConfig,
 }
 
 /// Resolved `/insight` pipeline tool grants — which tools each sub-agent exposes to its LLM.
@@ -926,6 +968,8 @@ impl AppConfig {
 
         let authz = manifest.authz;
 
+        let mcp = manifest.mcp.unwrap_or_default();
+
         // Log the loaded config
         info!(
             root = %root.display(),
@@ -946,6 +990,7 @@ impl AppConfig {
             report_grants,
             ss_report_template,
             ss_report_grants,
+            mcp,
         })
     }
 
@@ -1082,6 +1127,77 @@ request_timeout_ms = 5000
             with_switch.is_err(),
             "`[identity].enabled` must be rejected: D3 forbids a feature flag"
         );
+    }
+
+    /// T01 (decision Q6): `[mcp].tool_call_timeout_ms` defaults to 60 s when the table or the key
+    /// is absent, a configured value overrides it, and zero is rejected at parse time.
+    #[test]
+    fn mcp_tool_call_timeout_defaults_overrides_and_rejects_zero() {
+        let parse = |text: &str| toml::from_str::<Manifest>(text);
+
+        let absent = parse("version = 1\n").expect("no [mcp] table parses");
+        assert_eq!(
+            absent.mcp.unwrap_or_default().tool_call_timeout_ms.get(),
+            60_000
+        );
+
+        let empty = parse("version = 1\n[mcp]\n").expect("an empty [mcp] table parses");
+        let empty = empty.mcp.expect("the table is present");
+        assert_eq!(empty.tool_call_timeout_ms.get(), 60_000);
+        assert_eq!(
+            empty.tool_call_timeout(),
+            std::time::Duration::from_secs(60)
+        );
+
+        let set = parse("version = 1\n[mcp]\ntool_call_timeout_ms = 1500\n")
+            .expect("a configured timeout parses");
+        let set = set.mcp.expect("the table is present");
+        assert_eq!(set.tool_call_timeout_ms.get(), 1_500);
+        assert_eq!(
+            set.tool_call_timeout(),
+            std::time::Duration::from_millis(1_500)
+        );
+
+        assert!(
+            parse("version = 1\n[mcp]\ntool_call_timeout_ms = 0\n").is_err(),
+            "a zero timeout must be rejected"
+        );
+        assert!(
+            parse("version = 1\n[mcp]\ntool_call_timout_ms = 5\n").is_err(),
+            "a misspelt key must be rejected, not silently defaulted"
+        );
+    }
+
+    /// `AppConfig::load` carries a non-default `[mcp].tool_call_timeout_ms` through (the shipped
+    /// value equals the default, so the test above cannot tell "loaded" from "ignored").
+    #[test]
+    fn app_config_load_carries_a_non_default_mcp_timeout() {
+        let config_dir = std::env::current_dir().expect("cwd").join("config");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "version = 1\n\n[report]\ntemplate = {report:?}\n\n[ss_report]\ntemplate = \
+                 {ss_report:?}\n\n[mcp]\ntool_call_timeout_ms = 1234\n",
+                report = config_dir.join("report_template/report.html"),
+                ss_report = config_dir.join("report_template/ss_report.html"),
+            ),
+        )
+        .expect("write temp config");
+        let cfg = AppConfig::load(&path).expect("temp config should load");
+        assert_eq!(cfg.mcp.tool_call_timeout_ms.get(), 1_234);
+        assert_eq!(
+            cfg.mcp.tool_call_timeout(),
+            std::time::Duration::from_millis(1_234)
+        );
+    }
+
+    /// The shipped config states the Q6 value explicitly, and `AppConfig::load` resolves it.
+    #[test]
+    fn shipped_config_declares_the_mcp_tool_call_timeout() {
+        let cfg = AppConfig::load("config/config.toml").expect("config should load");
+        assert_eq!(cfg.mcp.tool_call_timeout_ms.get(), 60_000);
     }
 
     /// T02 / spec S1: the shipped `config/config.toml` must declare `[identity]`, and its

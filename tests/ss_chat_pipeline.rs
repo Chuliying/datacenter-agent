@@ -69,6 +69,7 @@ use datacenter_agent::agent::pipeline::ss_chat_pipeline_id;
 use datacenter_agent::agent::wiring::build_ss_chat_pipeline;
 use datacenter_agent::appstate::PromptBank;
 use datacenter_agent::config::AppConfig;
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 use tokio::sync::mpsc;
 
@@ -186,7 +187,7 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
     let grants = &app_config.ss_chat_grants;
 
     // ── connect to the MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
     let handle = client.handle();

@@ -180,6 +180,449 @@ fn stub_tool(name: String) -> Tool {
     }
 }
 
+// ──── a fake MCP server over real loopback HTTP ────
+
+/// How the [`FakeMcpHttp`] server answers `tools/call` (everything else — `initialize`,
+/// `tools/list`, notifications — is always answered normally, so the handshake succeeds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FakeMcpMode {
+    /// A normal `CallToolResult` with one text block.
+    Healthy,
+    /// `500 Internal Server Error`, `text/plain` body (carrying the path marker).
+    Http500,
+    /// `500 Internal Server Error`, `application/json` body that is not JSON-RPC
+    /// (`{"error": "…"}`, the usual gateway shape).
+    Http500Json,
+    /// Read the request, then close the socket without answering.
+    CloseWithoutAnswer,
+    /// Answer normally, but only after this delay, with a plain JSON (non-SSE) response — the
+    /// headers leave only when the result is ready.
+    SlowJson(Duration),
+    /// `401 Unauthorized` with a `WWW-Authenticate` challenge (carrying the token marker).
+    Http401,
+    /// Accept the request and never answer it.
+    Hang,
+    /// `200 OK`, `application/json`, a body that is not JSON.
+    MalformedJson,
+    /// `404 Not Found` for the session id the handshake issued — what rmcp's own server answers
+    /// once it has forgotten a session (e.g. after a restart).
+    SessionLost,
+    /// A JSON-RPC error response with this `message` (and a `data` member that must be dropped).
+    JsonRpcError {
+        /// JSON-RPC error code.
+        code: i32,
+        /// Server-authored error message.
+        message: String,
+    },
+    /// A successful JSON-RPC response whose `CallToolResult` has `isError: true` and this text —
+    /// the tool ran and reported its own failure.
+    ToolErrorResult(String),
+}
+
+/// Where the endpoint URL's two secrets sit, so a taint test can look for them anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FakeMcpUrlShape {
+    /// `http://127.0.0.1:<port>/<path-marker>/mcp?token=<token-marker>`
+    Plain,
+    /// The same with a trailing slash on the path: `…/mcp/?token=…`
+    TrailingSlash,
+    /// `http://localhost:<port>/…` — a host name instead of an address.
+    Localhost,
+}
+
+/// A fake MCP server on a real loopback TCP socket, speaking just enough streamable HTTP for the
+/// production [`McpClient::connect_http`](crate::mcp_client::McpClient::connect_http) handshake,
+/// `tools/list`, and a `tools/call` whose failure mode the test switches at will.
+///
+/// The URL carries two random markers — one in the path, one in a `token` query parameter — so
+/// a test can assert that neither escapes into any outward artifact.
+pub(crate) struct FakeMcpHttp {
+    /// The endpoint URL handed to `connect_http`.
+    pub(crate) url: String,
+    /// The random marker in the URL path.
+    pub(crate) path_marker: String,
+    /// The random marker in the URL's `token` query parameter.
+    pub(crate) token_marker: String,
+    mode: Arc<StdMutex<FakeMcpMode>>,
+    calls: Arc<AtomicUsize>,
+    tasks: Arc<StdMutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+/// The text the fake server puts in a JSON-RPC error's `data` member, which must never reach the
+/// model (only the `message` does).
+pub(crate) const FAKE_MCP_ERROR_DATA: &str = "fake-jsonrpc-data-member-must-be-dropped";
+
+/// The session id the fake server issues at `initialize`.
+const FAKE_MCP_SESSION: &str = "fake-session-1";
+
+impl FakeMcpHttp {
+    /// Bind a loopback listener and start serving `tool_names` in [`FakeMcpMode::Healthy`].
+    pub(crate) async fn start(shape: FakeMcpUrlShape, tool_names: &[&str]) -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake MCP listener");
+        let port = listener.local_addr().expect("fake MCP address").port();
+        let path_marker = format!("pathmk{}", uuid::Uuid::new_v4().simple());
+        let token_marker = format!("tokmk{}", uuid::Uuid::new_v4().simple());
+        let url = match shape {
+            FakeMcpUrlShape::Plain => {
+                format!("http://127.0.0.1:{port}/{path_marker}/mcp?token={token_marker}")
+            }
+            FakeMcpUrlShape::TrailingSlash => {
+                format!("http://127.0.0.1:{port}/{path_marker}/mcp/?token={token_marker}")
+            }
+            FakeMcpUrlShape::Localhost => {
+                format!("http://localhost:{port}/{path_marker}/mcp?token={token_marker}")
+            }
+        };
+        let mode = Arc::new(StdMutex::new(FakeMcpMode::Healthy));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tasks: Arc<StdMutex<Vec<tokio::task::AbortHandle>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let tools = Arc::new(
+            tool_names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "description": "fake data tool",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let accept_mode = mode.clone();
+        let accept_calls = calls.clone();
+        let accept_tasks = tasks.clone();
+        let accept_markers = (path_marker.clone(), token_marker.clone());
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let conn = tokio::spawn(serve_fake_mcp_connection(
+                    socket,
+                    accept_mode.clone(),
+                    accept_calls.clone(),
+                    tools.clone(),
+                    accept_markers.clone(),
+                ));
+                accept_tasks
+                    .lock()
+                    .expect("fake MCP task lock")
+                    .push(conn.abort_handle());
+            }
+        });
+        tasks
+            .lock()
+            .expect("fake MCP task lock")
+            .push(accept.abort_handle());
+
+        Self {
+            url,
+            path_marker,
+            token_marker,
+            mode,
+            calls,
+            tasks,
+        }
+    }
+
+    /// Switch how subsequent `tools/call` requests are answered.
+    pub(crate) fn set_mode(&self, mode: FakeMcpMode) {
+        *self.mode.lock().expect("fake MCP mode lock") = mode;
+    }
+
+    /// How many `tools/call` requests reached the server.
+    pub(crate) fn tool_calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Stop listening and drop every open connection: from now on a connect is refused.
+    pub(crate) async fn shut_down(&self) {
+        for task in self.tasks.lock().expect("fake MCP task lock").drain(..) {
+            task.abort();
+        }
+        // Let the aborted tasks run their drop glue so the listener socket is really closed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+impl Drop for FakeMcpHttp {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+    }
+}
+
+async fn serve_fake_mcp_connection(
+    mut socket: tokio::net::TcpStream,
+    mode: Arc<StdMutex<FakeMcpMode>>,
+    calls: Arc<AtomicUsize>,
+    tools: Arc<Vec<serde_json::Value>>,
+    (path_marker, token_marker): (String, String),
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Read one request (head + Content-Length body).
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let Ok(read) = socket.read(&mut chunk).await else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + length {
+        let Ok(read) = socket.read(&mut chunk).await else {
+            return;
+        };
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
+
+    async fn respond(
+        socket: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{extra_headers}",
+            body.len()
+        );
+        if let Some(content_type) = content_type {
+            out.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(body);
+        let _ = socket.write_all(out.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
+    if !head.starts_with("post") {
+        // No standalone SSE stream, no session DELETE.
+        respond(&mut socket, "405 Method Not Allowed", "", None, "").await;
+        return;
+    }
+    let id = body["id"].clone();
+    match body["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            let result = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake-mcp", "version": "0"}
+                }
+            });
+            respond(
+                &mut socket,
+                "200 OK",
+                &format!("Mcp-Session-Id: {FAKE_MCP_SESSION}\r\n"),
+                Some("application/json"),
+                &result.to_string(),
+            )
+            .await;
+        }
+        "tools/list" => {
+            let result = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "result": {"tools": tools.as_ref()}
+            });
+            respond(
+                &mut socket,
+                "200 OK",
+                "",
+                Some("application/json"),
+                &result.to_string(),
+            )
+            .await;
+        }
+        "tools/call" => {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let current = mode.lock().expect("fake MCP mode lock").clone();
+            match current {
+                FakeMcpMode::Healthy => {
+                    let result = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"content": [{"type": "text", "text": "fake data"}]}
+                    });
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &result.to_string(),
+                    )
+                    .await;
+                }
+                FakeMcpMode::Http500 => {
+                    respond(
+                        &mut socket,
+                        "500 Internal Server Error",
+                        "",
+                        Some("text/plain"),
+                        &format!("internal failure at /{path_marker}/mcp"),
+                    )
+                    .await;
+                }
+                FakeMcpMode::Http500Json => {
+                    respond(
+                        &mut socket,
+                        "500 Internal Server Error",
+                        "",
+                        Some("application/json"),
+                        &serde_json::json!({"error": format!("upstream failed at /{path_marker}")})
+                            .to_string(),
+                    )
+                    .await;
+                }
+                FakeMcpMode::CloseWithoutAnswer => {
+                    let _ = socket.shutdown().await;
+                }
+                FakeMcpMode::SlowJson(delay) => {
+                    tokio::time::sleep(delay).await;
+                    let result = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"content": [{"type": "text", "text": "fake data"}]}
+                    });
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &result.to_string(),
+                    )
+                    .await;
+                }
+                FakeMcpMode::Http401 => {
+                    respond(
+                        &mut socket,
+                        "401 Unauthorized",
+                        &format!("WWW-Authenticate: Bearer realm=\"{token_marker}\"\r\n"),
+                        Some("text/plain"),
+                        "unauthorized",
+                    )
+                    .await;
+                }
+                FakeMcpMode::Hang => {
+                    // Hold the socket open and never answer.
+                    std::future::pending::<()>().await;
+                }
+                FakeMcpMode::MalformedJson => {
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &format!("{{not json /{path_marker}"),
+                    )
+                    .await;
+                }
+                FakeMcpMode::SessionLost => {
+                    respond(
+                        &mut socket,
+                        "404 Not Found",
+                        "",
+                        Some("text/plain"),
+                        "Not Found: Session not found",
+                    )
+                    .await;
+                }
+                FakeMcpMode::ToolErrorResult(text) => {
+                    let result = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": text}],
+                            "isError": true
+                        }
+                    });
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &result.to_string(),
+                    )
+                    .await;
+                }
+                FakeMcpMode::JsonRpcError { code, message } => {
+                    let error = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {
+                            "code": code,
+                            "message": message,
+                            "data": {"detail": FAKE_MCP_ERROR_DATA}
+                        }
+                    });
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &error.to_string(),
+                    )
+                    .await;
+                }
+            }
+        }
+        // Notifications (`notifications/initialized`, …).
+        _ => respond(&mut socket, "202 Accepted", "", None, "").await,
+    }
+}
+
+/// An audit sink that keeps every record, serialized, for assertions on what audit received.
+#[derive(Default)]
+pub(crate) struct CapturingAuditSink {
+    records: StdMutex<Vec<String>>,
+}
+
+impl CapturingAuditSink {
+    /// Every record written so far, serialized to JSON.
+    pub(crate) fn records(&self) -> Vec<String> {
+        self.records.lock().expect("audit capture lock").clone()
+    }
+}
+
+#[async_trait]
+impl crate::runtime::audit::AuditSink for CapturingAuditSink {
+    async fn write(
+        &self,
+        ctx: &crate::runtime::audit::AuditCtx,
+        seq: u64,
+        event: crate::runtime::audit::AuditEvent,
+    ) -> crate::runtime::error::RuntimeResult<()> {
+        let record = crate::runtime::audit::AuditRecord::from_event(ctx, seq, event);
+        self.records
+            .lock()
+            .expect("audit capture lock")
+            .push(serde_json::to_string(&record).expect("audit record serializes"));
+        Ok(())
+    }
+}
+
 /// LLM defaults with placeholder values.
 ///
 /// Built literally rather than through `LlmDefaults::from_env`, so tests neither read nor need
@@ -427,13 +870,32 @@ pub(crate) async fn runtime_app_state_with_fixtures(
     tool_names: &[&str],
 ) -> (AppState, StubMcpSession) {
     let session = stub_mcp_with_tools(tool_names.iter().copied()).await;
+    let state = runtime_app_state_over_mcp(
+        provider,
+        llm_base_url,
+        session.handle.clone(),
+        Arc::new(NoopAuditSink),
+    )
+    .await;
+    (state, session)
+}
+
+/// The fixture behind [`runtime_app_state_with_fixtures`], over a caller-supplied MCP handle and
+/// audit sink — e.g. a real HTTP handle onto a [`FakeMcpHttp`] and a [`CapturingAuditSink`], so a
+/// test can drive the real handlers against a failing upstream and read what audit received.
+///
+/// Tool discovery runs through `mcp`, so the upstream must answer `tools/list` when this is called.
+pub(crate) async fn runtime_app_state_over_mcp(
+    provider: Arc<dyn PermissionsProvider>,
+    llm_base_url: impl Into<String>,
+    mcp: McpHandle,
+    audit_sink: Arc<dyn crate::runtime::audit::AuditSink>,
+) -> AppState {
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
     let tools = Arc::new(
-        session
-            .handle
-            .list_openrouter_tools()
+        mcp.list_openrouter_tools()
             .await
-            .expect("stub MCP tools should convert to OpenAI tools"),
+            .expect("MCP tools should convert to OpenAI tools"),
     );
     let refs = config.runtime.as_ref().expect("runtime refs should exist");
     let registry = BuiltinRegistry::default();
@@ -448,8 +910,8 @@ pub(crate) async fn runtime_app_state_with_fixtures(
         .build_memory(&runtime_config)
         .expect("memory should build");
     let prompts = PromptBank::from_app_config(&config).expect("shipped prompts should load");
-    let state = AppState {
-        mcp: session.handle.clone(),
+    AppState {
+        mcp,
         tools,
         instructions: Arc::new(None),
         llm: llm_defaults_with_base_url(llm_base_url),
@@ -467,7 +929,7 @@ pub(crate) async fn runtime_app_state_with_fixtures(
             answer_policy,
             llm_normalizer,
             sessions,
-            audit_sink: Arc::new(NoopAuditSink),
+            audit_sink,
             audit_failure_policy: AuditFailurePolicy::FailClosed,
         })),
         insight_grants: config.insight_grants.clone(),
@@ -479,8 +941,7 @@ pub(crate) async fn runtime_app_state_with_fixtures(
         report_grants: config
             .report_grants
             .expect("shipped config declares report grants"),
-    };
-    (state, session)
+    }
 }
 
 /// A local streaming `chat/completions` endpoint for tests of the real async-openai adapter.
@@ -502,6 +963,24 @@ pub(crate) struct ScriptedChatCompletions {
 
 impl ScriptedChatCompletions {
     pub(crate) fn start() -> Self {
+        Self::start_with_data_tool_rounds(1)
+    }
+
+    /// Like [`start`](Self::start), but the model keeps calling the first advertised data tool
+    /// until `rounds` tool results are in its transcript — e.g. `2` drives one tool into the
+    /// second-failure (fatal) path when the upstream keeps failing.
+    pub(crate) fn start_with_data_tool_rounds(rounds: usize) -> Self {
+        Self::start_scripted(rounds, false)
+    }
+
+    /// The model calls a *different* advertised data tool on each round — the first, then the
+    /// second, … wrapping around — until `rounds` tool results are in its transcript. This is the
+    /// worst case for a failing upstream: each tool absorbs its own first failure.
+    pub(crate) fn start_rotating_data_tools(rounds: usize) -> Self {
+        Self::start_scripted(rounds, true)
+    }
+
+    fn start_scripted(rounds: usize, rotate: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind scripted LLM listener");
         listener
             .set_nonblocking(true)
@@ -521,7 +1000,9 @@ impl ScriptedChatCompletions {
                         stream
                             .set_nonblocking(false)
                             .expect("scripted connection should be blocking");
-                        if let Err(err) = serve_scripted_completion(stream, &thread_bodies) {
+                        if let Err(err) =
+                            serve_scripted_completion(stream, &thread_bodies, rounds, rotate)
+                        {
                             eprintln!("scripted LLM listener failed: {err}");
                             break;
                         }
@@ -572,6 +1053,8 @@ impl Drop for ScriptedChatCompletions {
 fn serve_scripted_completion(
     mut stream: TcpStream,
     bodies: &StdMutex<Vec<serde_json::Value>>,
+    data_tool_rounds: usize,
+    rotate: bool,
 ) -> std::io::Result<()> {
     let body = read_http_body(&mut stream)?;
     let request: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
@@ -584,7 +1067,7 @@ fn serve_scripted_completion(
         .lock()
         .expect("scripted LLM body lock should not be poisoned")
         .push(request.clone());
-    let (kind, name, arguments, text) = scripted_reply(&request);
+    let (kind, name, arguments, text) = scripted_reply(&request, data_tool_rounds, rotate);
     let payload = match kind {
         ScriptedReply::Tool => tool_call_stream(&name, &arguments),
         ScriptedReply::Message => message_stream(&text),
@@ -641,18 +1124,24 @@ enum ScriptedReply {
     Message,
 }
 
-fn scripted_reply(request: &serde_json::Value) -> (ScriptedReply, String, String, String) {
+fn scripted_reply(
+    request: &serde_json::Value,
+    data_tool_rounds: usize,
+    rotate: bool,
+) -> (ScriptedReply, String, String, String) {
     let tool_names = request["tools"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect::<Vec<_>>();
-    let has_tool_result = request["messages"]
+    let tool_results = request["messages"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|message| message["role"] == "tool");
+        .filter(|message| message["role"] == "tool")
+        .count();
+    let has_tool_result = tool_results > 0;
 
     if !has_tool_result {
         if tool_names.contains(&"emit_report") {
@@ -671,12 +1160,20 @@ fn scripted_reply(request: &serde_json::Value) -> (ScriptedReply, String, String
                 String::new(),
             );
         }
-        // The first advertised data tool, whatever pipeline this is — hardcoding a name here
-        // silently pins the stub to the starcharger tool set and breaks any other pipeline.
-        if let Some(name) = tool_names
+    }
+    // The first advertised data tool, whatever pipeline this is — hardcoding a name here
+    // silently pins the stub to the starcharger tool set and breaks any other pipeline.
+    if tool_results < data_tool_rounds {
+        let data_tools = tool_names
             .iter()
-            .find(|name| **name != "emit_chart" && **name != "emit_report")
-        {
+            .filter(|name| **name != "emit_chart" && **name != "emit_report")
+            .collect::<Vec<_>>();
+        let index = if rotate && !data_tools.is_empty() {
+            tool_results % data_tools.len()
+        } else {
+            0
+        };
+        if let Some(name) = data_tools.get(index) {
             return (
                 ScriptedReply::Tool,
                 (*name).to_string(),

@@ -620,13 +620,16 @@ fn arg_object(
     }
 }
 
-/// How many times one [`McpTool`] instance absorbs a transport failure as retryable feedback
+/// How many times one [`McpTool`] instance absorbs a failed `tools/call` as retryable feedback
 /// before giving up and failing the stage.
 ///
-/// Tools are built per request, so this counter is per turn. The first failure is handed back to
-/// the model as a [`ToolOutcome::Rejected`] — a single flaky call must not kill a six-tool report
-/// fetch — but a tool that fails *again* means the server is genuinely unreachable, and a fatal
-/// error is a far better outcome than a report silently composed from five sixths of the data.
+/// Every [`ToolCallError`](crate::mcp_client::ToolCallError) counts — unreachable, timeout,
+/// JSON-RPC error, unclassified — not only transport failures; a successful call resets the
+/// count. Tools are built per request, so this counter is per turn. The first failure is handed
+/// back to the model as a [`ToolOutcome::Rejected`] — a single flaky call (or one wrong argument)
+/// must not kill a six-tool report fetch — but a tool whose next call fails too, for any of those
+/// reasons, fails the stage: a fatal error is a far better outcome than a report silently composed
+/// from five sixths of the data.
 const MCP_TRANSPORT_RETRIES: usize = 1;
 
 /// A [`Tool`] backed by an MCP server.
@@ -728,46 +731,47 @@ impl Tool for McpTool {
             Err(reason) => return Ok(ToolOutcome::Rejected { reason }),
         };
         // Note `call_tool_text` already absorbs a *tool-reported* error into `Ok(text)` (logging a
-        // warning), so the model still sees it as data it can react to; only a genuine transport
-        // failure reaches the `Err` arm below.
+        // warning), so the model still sees it as data it can react to; only a failed call — the
+        // transport, a JSON-RPC error, or the call timeout — reaches the `Err` arm below.
         match self.handle.call_tool_text(&self.mcp_name, args).await {
             Ok(text) => {
                 self.transport_failures.store(0, Ordering::Relaxed);
                 Ok(ToolOutcome::Produced(ArtifactValue::Text(text)))
             }
-            // A transport failure is recoverable ONCE: the model is told, in words it can act on,
-            // that this specific fetch produced nothing, and can retry it or carry on with the
-            // remaining tools. A second failure of the same tool is fatal — see
-            // `MCP_TRANSPORT_RETRIES`.
+            // A failed call is recoverable ONCE: the model is told, in words it can act on, that
+            // this specific fetch produced nothing, and can retry it (or, for a JSON-RPC error,
+            // correct its arguments) or carry on with the remaining tools. A second failure of the
+            // same tool is fatal — see `MCP_TRANSPORT_RETRIES`.
+            //
+            // `ToolCallError` carries no transport text: the model gets its fixed per-kind
+            // sentence, the fatal error only the static summary plus the ref id. The full error
+            // was already logged once, under that ref, inside `mcp_client`.
             Err(e) => {
                 let seen = self.transport_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if seen > MCP_TRANSPORT_RETRIES {
                     tracing::error!(
                         tool = %self.name,
                         failures = seen,
-                        error = %format!("{e:#}"),
+                        kind = ?e.kind(),
+                        error_ref = %e.ref_id(),
                         "mcp tool failed repeatedly — failing the stage"
                     );
                     return Err(AgentError::Capability(format!(
-                        "mcp tool `{}` failed {seen} times: {e:#}",
-                        self.mcp_name
+                        "mcp tool `{}` failed {seen} times: {} (error ref {})",
+                        self.mcp_name,
+                        e.summary(),
+                        e.ref_id()
                     )));
                 }
                 tracing::warn!(
                     tool = %self.name,
                     failures = seen,
-                    error = %format!("{e:#}"),
-                    "mcp tool transport failure — feeding it back to the model as retryable"
+                    kind = ?e.kind(),
+                    error_ref = %e.ref_id(),
+                    "mcp tool call failed — feeding it back to the model as retryable"
                 );
                 Ok(ToolOutcome::Rejected {
-                    reason: format!(
-                        "the data server could not be reached, so this call returned NO data and \
-                         nothing was recorded. Transport error: {e:#}. You may call `{name}` once \
-                         more with the same arguments. If it fails again, do NOT invent or estimate \
-                         the missing figures — call the other granted tools, then state plainly \
-                         which data could not be retrieved.",
-                        name = self.name
-                    ),
+                    reason: e.model_text(&self.name),
                 })
             }
         }

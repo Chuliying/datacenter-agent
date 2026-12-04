@@ -272,6 +272,8 @@ impl ToolCallError {
 
 不實作 `std::error::Error` 是關鍵：它不能被 `?` 轉成 anyhow，也不能被 `{:#}` 走訪。舊寫法 `format!("… {e:#}")` 會直接編譯失敗。完整錯誤鏈只在這個模組內連同 `ref_id` 記一次 log，記之前把 URL 換成 server 名字，然後丟掉。
 
+> **T1 實作後的實際形狀（2026-12-04，與上面的草圖不同之處）。** 依 Q10 的回答，`ToolCallError` 多一個 `upstream: Option<UpstreamMessage>`：只有上游回 JSON-RPC error 時才有，內容是清洗、截長過的 `message`，只能從 `model_text()` 出去，到不了 `AgentError`。所以「沒有任何 String」不再成立，改寫後的不變量在 `plan/journal.md` 的 Q10 deviation 與 [`mcp-client.md`](../../reference/modules/mcp-client.md) 的表格。`ToolFailureKind` 目前是 `Unreachable`、`Timeout`、`Protocol { code }`、`Unclassified`：`SessionLost` 在 rmcp 0.17 產生不了（拿不到 HTTP status），T2 才加；`NotRoutable` 屬於多台路由，T6 之後才有意義；`is_retryable()` 沒有呼叫者，先不放。另有 `summary() -> &'static str` 給對外與 audit 路徑用。log 裡的 URL 是整段換成 `[redacted-url]`，不是換成 server 名字（單台時還沒有 server 名字）。
+
 第二道在 agent 對外的出口，擋「任何內部錯誤文字」進到 HTTP 回應與 audit：
 
 ```rust
@@ -491,7 +493,7 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 **驗證，由強到弱：**
 
 1. **無法表示（編譯期）。** `compile_fail` doctest：`anyhow::Error::from(err)` 不能編譯；`format!("{}", err)` 不能編譯；在模組外建構 `ToolCallError` 不能編譯。每一支都配一支**能編譯的對照組**（同一段程式拿掉那一行），因為 `compile_fail` 對任何編譯錯誤都會過，包括打錯字。
-2. **簽名檢查。** `McpHandle` 的公開方法簽名裡不出現 `anyhow`。
+2. **簽名檢查。** `McpHandle` 的公開方法簽名裡不出現 `anyhow`。（T1 實作只套用到 `call_tool_text`；`list_openrouter_tools` 留到 T6 由工具目錄取代時處理，見 `plan/journal.md` 2026-12-04 的 deviation。）
 3. **汙點測試（後盾，不是證明）。** 用真的 HTTP transport 連本機假 server，URL 路徑與 token 都放隨機識別字串。走過連線被拒、HTTP 500、401、掛住到逾時、壞 JSON、session 失效。收集**每一個**對外產物：tool message、SSE frame、OpenAI 錯誤物件、audit 紀錄。斷言裡面沒有識別字串，也沒有 `reqwest`、`rmcp::`、`http`。附錄 A、D 的小程式可以直接改成這支測試。
 4. DoD 明寫：只有第 3 項不算完成。上一輪的錯就是「測了一條路徑」。
 
@@ -752,10 +754,10 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 
 | # | 問題 | 在哪 | 影響 | 依據 | 修在 |
 |---|---|---|---|---|---|
-| B1 | MCP 連不上時，內部 URL（含路徑）被送給模型、HTTP client、audit | `main` | 內部端點外洩到 OpenRouter 與使用者端；URL 若帶 query string 憑證會一起漏 | 實測（附錄 A） | T1、T3 |
-| B2 | 同一條路徑在上游回非預期內容時，把 Rust 內部型別路徑送出去 | `main` | 資訊外洩，程度較輕 | 實測（附錄 A） | T1、T3 |
+| B1 | MCP 連不上時，內部 URL（含路徑）被送給模型、HTTP client、audit | `main` | 內部端點外洩到 OpenRouter 與使用者端；URL 若帶 query string 憑證會一起漏 | 實測（附錄 A） | T1、T3（T1 已修 MCP 來源的三類出口，見表下） |
+| B2 | 同一條路徑在上游回非預期內容時，把 Rust 內部型別路徑送出去 | `main` | 資訊外洩，程度較輕 | 實測（附錄 A） | T1、T3（T1 已修 MCP 來源的三類出口，見表下） |
 | B3 | 上游 MCP 重啟後，agent 的每次工具呼叫永久失敗，要重啟 agent | `main` | 上游每次部署都會造成 agent 中斷，直到有人發現並重啟 | 實測，真實 server（附錄 D） | T2 |
-| B4 | 工具呼叫沒有逾時，整輪也沒有 | `main` | 上游掛住時請求掛住 | 讀碼 | T1 |
+| B4 | 工具呼叫沒有逾時，整輪也沒有 | `main` | 上游掛住時請求掛住 | 讀碼 | T1（工具呼叫逾時已修；整輪逾時未做，見表下） |
 | B5 | `/ready` 不看 MCP | `main` | B3、B4 發生時健康檢查仍然是綠的 | 讀碼 | T8 |
 | B6 | pipeline 建構錯誤與 LLM 錯誤用 `{e:#}` 放進 HTTP 回應本體（`handler.rs` 537、552、580、653、1423、1556） | `main` | 內部錯誤細節外洩；違反 FR-009 | 讀碼 | T3 |
 | B7 | audit 的 `error_code` 欄位裝的是錯誤訊息全文 | `main` | audit 含內部細節，違反 FR-007；欄位也無法拿來統計 | 讀碼 | T3 |
@@ -771,6 +773,12 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 | B17 | 出貨 config 沒有任何 grant 用到工程工具 | spike | 第二台連上了但沒有人能用 | 讀碼 | 範圍外（X3） |
 | B18 | `config/config.spike.toml` 未版控，但 `Dockerfile` 會把整個 `config/` 打包 | spike | 從這個工作區建 image 會把 spike 設定帶進去 | 讀碼 | T0 |
 | B19 | `Cargo.toml` 註解說 rmcp 版本必須跟 server 一樣 | `main` | 不成立；會讓人不敢升版 | 實測（附錄 D） | T2 |
+
+T01 標記（2026-12-04，證據在 [`implement-report.md`](implement-report.md#t01-evidence)）：
+
+- **B1、B2 的 MCP 來源已關閉**，三類出口都由測試覆蓋（`cargo test --lib mcp_error_taint`）。模型出口：`connection_refused_after_the_handshake_leaks_nothing`、`http_500_leaks_nothing`、`http_401_leaks_nothing`、`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`、`a_malformed_json_body_ends_at_the_timeout_and_leaks_nothing`、`a_lost_session_leaks_nothing`（`Rejected.reason`）與 `the_legacy_loop_tool_message_leaks_nothing`（legacy 迴圈）。HTTP client 與 audit 出口（MCP 錯誤造成的那一條）：`an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit`、`an_unreachable_mcp_leaks_nothing_into_the_openai_error_object_or_audit`、`an_unreachable_mcp_leaks_nothing_into_the_streamed_openai_error_or_audit`。型別面由 `cargo test --doc mcp_client` 的 `compile_fail` doctest 擋。**仍開著**：非 MCP 來源的出口（B6、B7：pipeline 建構與 LLM 錯誤用 `{e:#}` 進 HTTP 回應，audit 的 `error_code` 裝訊息全文），歸 T3；`AgentError::Capability` 仍是 `String`。另外 rmcp 自己的 log 會印出完整 URL（含 query），屬 operator 端 log，不在 B1 的三類出口內。
+- **B4 的工具呼叫部分已關閉**：`[mcp].tool_call_timeout_ms`（預設 60000）。測試：`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`（拿掉逾時包裝時失敗，見 mutation T01-M1）、`config::tests::mcp_tool_call_timeout_defaults_overrides_and_rejects_zero`。「整輪也沒有逾時」這一半沒有在 T1 處理：時限只約束單次呼叫，上游一直掛住時一個 report stage 最壞要 (授權的資料工具數 + 1) × 時限才失敗（六支工具、預設值時是 7 × 60 秒，不是先前說的「兩次、120 秒」），由 `a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls` 釘住；legacy 迴圈沒有 stage 層級的失敗上限（最多 16 輪，每輪跑模型要求的所有呼叫）。**已知、既有的限制，T2 必須關掉**：rmcp 0.17 的 worker 一次只送一個 POST、要等到回應 header；我們的時限不中止 rmcp 的請求，也不送 `notifications/cancelled`。所以任何在回應 header 之前的停頓（上游程序停住、連線被黑洞、proxy 卡住），不論 JSON 或 SSE 模式，都會讓整個 handle 卡死到那個 POST 自己死掉，上游恢復了也一樣；上面那七次呼叫裡只有第一次真的送到上游。由 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers` 釘住，T2 修好後翻轉它。SSE 模式（datacenter MCP 的設定）只避開「排在慢但會回答的呼叫後面」；JSON 模式連這個也會排隊（`characterisation_concurrent_calls_queue_behind_a_json_mode_server`）。
+- **T01 第二輪（同日，回應獨立 reviewer）**：log 帶出 reqwest 的 source 鏈並限長、跳脫控制字元；上游 message 清掉控制／bidi 字元並遮 URL；時限改成 `connect_http` 的必要參數；移除不會產生的 `SessionLost` 與 `is_retryable`；只有 `-32602` 叫模型改參數。明細與殺掉的 mutant 見 [`implement-report.md`](implement-report.md#t01-round-2)。
 
 B3 值得單獨確認一次：我測的是本機那支 2026-06-26 建的執行檔，行為由 `LocalSessionManager` 決定，線上版本的原始碼（`~/datacenter-mcp/src/main.rs`）也是這樣寫的。但線上是否曾經有人因為這個重啟過 agent，我不知道。如果有，那就是它。
 

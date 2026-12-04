@@ -53,6 +53,7 @@ use datacenter_agent::agent::report::ReportData;
 use datacenter_agent::agent::wiring::build_report_pipeline;
 use datacenter_agent::appstate::{LlmDefaults, PromptBank};
 use datacenter_agent::config::AppConfig;
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 
 #[derive(Debug, Parser)]
@@ -99,7 +100,7 @@ async fn main() -> Result<()> {
 
     // ── connect to the datacenter and discover its tools ──
     let mcp_url = std::env::var("DATACENTER_MCP_URL").context("env_error: DATACENTER_MCP_URL")?;
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .with_context(|| format!("connect MCP at {mcp_url}"))?;
     let handle = client.handle();

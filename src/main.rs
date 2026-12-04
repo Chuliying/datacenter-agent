@@ -123,7 +123,7 @@ async fn main() -> Result<()> {
     print_banner(&cli, &llm, &mcp_url);
 
     // Establish HTTP connection to the MCP server.
-    let mcp_client = McpClient::connect_http(&mcp_url)
+    let mcp_client = McpClient::connect_http(&mcp_url, &app_config.mcp)
         .await
         .with_context(|| format!("mcp_error: failed to connect MCP at {mcp_url}"))?;
 

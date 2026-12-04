@@ -26,3 +26,7 @@ pub mod server;
 /// Fixtures for tests that need a served router. Test-only; see the module docs.
 #[cfg(test)]
 pub(crate) mod test_support;
+
+/// Taint tests for the MCP tool-call error boundary, over real loopback HTTP. Test-only.
+#[cfg(test)]
+mod mcp_error_taint;

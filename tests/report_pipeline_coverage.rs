@@ -58,6 +58,7 @@ use datacenter_agent::agent::report::ReportData;
 use datacenter_agent::agent::wiring::build_report_pipeline;
 use datacenter_agent::appstate::PromptBank;
 use datacenter_agent::config::AppConfig;
+use datacenter_agent::config::McpConfig;
 use datacenter_agent::mcp_client::McpClient;
 
 fn require_env(key: &str) -> String {
@@ -151,7 +152,7 @@ async fn every_report_chart_gets_data_across_repeated_runs() {
     );
 
     // ── connect to the datacenter and discover the advertised tools ──
-    let client = McpClient::connect_http(&mcp_url)
+    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
         .await
         .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
     let handle = client.handle();
