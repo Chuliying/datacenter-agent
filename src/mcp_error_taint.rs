@@ -36,6 +36,7 @@ use crate::config::McpConfig;
 use crate::fault::FaultCode;
 use crate::fault_taint::{assert_fault_outward, Outward, SealLedger, Surface};
 use crate::mcp_client::{McpClient, ToolFailureKind, UPSTREAM_MESSAGE_MAX_CHARS};
+use crate::mcp_topology::{BearerToken, Endpoint};
 use crate::test_support::{
     install_tracing_capture, runtime_app_state_over_mcp, CapturingAuditSink, FakeMcpHttp,
     FakeMcpMode, FakeMcpUrlShape, FakeRedirectTarget, ScriptedChatCompletions,
@@ -70,6 +71,7 @@ pub(crate) fn timeout_config(timeout: Duration) -> McpConfig {
     McpConfig {
         tool_call_timeout_ms: std::num::NonZeroU64::new(timeout.as_millis() as u64)
             .expect("non-zero"),
+        ..McpConfig::default()
     }
 }
 
@@ -134,6 +136,7 @@ pub(crate) fn assert_clean(label: &str, text: &str, fake: &FakeMcpHttp) {
     for needle in [
         fake.path_marker.as_str(),
         fake.token_marker.as_str(),
+        fake.bearer_marker.as_str(),
         "reqwest",
         "rmcp::",
     ] {
@@ -257,8 +260,15 @@ async fn connect(fake: &FakeMcpHttp) -> McpClient {
 pub(crate) async fn connect_with(fake: &FakeMcpHttp, timeout: Duration) -> McpClient {
     // The capture must be installed before anything is logged, or the lines are lost.
     install_tracing_capture();
-    McpClient::connect_http(&fake.url, &timeout_config(timeout))
+    // With the fake's bearer marker as its token, so every taint assertion also covers the token.
+    let (endpoint, token) = (
+        Endpoint::new(fake.url.clone()),
+        BearerToken::for_tests(fake.bearer_marker.clone()),
+    );
+    let config = timeout_config(timeout);
+    tokio::time::timeout(timeout, McpClient::open(&endpoint, Some(&token), &config))
         .await
+        .expect("the fake MCP handshake should finish within the call timeout")
         .expect("the fake MCP handshake should succeed")
 }
 
@@ -1606,6 +1616,7 @@ fn assert_handler_run_clean(
     let markers = [
         run.fake.path_marker.as_str(),
         run.fake.token_marker.as_str(),
+        run.fake.bearer_marker.as_str(),
     ];
     let ref_id = assert_fault_outward(
         label,

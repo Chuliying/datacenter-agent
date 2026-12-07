@@ -84,7 +84,7 @@ governor = "0.10.4"
 [dev-dependencies]
 rmcp = { version = "3.12", default-features = false, features = ["server"] }
 tempfile = "3.27.0"
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
 tokio-rusqlite = { version = "0.7.0", features = ["bundled"] }
 
 # [target.'cfg(target_env = "musl")'.dependencies]

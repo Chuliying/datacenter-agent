@@ -1123,3 +1123,61 @@ test result: ok. 423 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 - 這個 commit 同時帶 T03 的三項收尾修正（見上一節的表）。
 - 審查（兩位全新 reviewer，一輪）與 mutation 的結果記在 `plan/journal.md`，修正以後續 commit 疊上。
 
+
+## T05-EVIDENCE
+
+### 規則 → 測試
+
+| 規則 | 測試 |
+|---|---|
+| 至少宣告一台 | `mcp_topology::tests::no_declared_server_is_an_error` |
+| server 名：小寫英數與單底線、字母開頭、不以 `_` 結尾、不含 `__`、≤ 16 | `server_names_follow_the_rule`、`an_invalid_server_name_names_only_that_declaration` |
+| `url_env` 以 `_MCP_URL`、`token_env` 以 `_MCP_TOKEN` 結尾、大寫 | `variable_names_must_carry_their_suffix` |
+| 兩個宣告不得共用變數 | `two_declarations_may_not_share_a_variable` |
+| 宣告了、URL 沒設（或空白、非 UTF-8、非 http(s)） | `declared_with_its_url_unset_names_that_server_and_variable_only`、`a_blank_url_is_unset`、`a_non_unicode_url_names_its_server_and_variable`、`a_url_that_is_not_http_names_its_server_and_variable_and_not_its_value` |
+| 宣告了 `token_env` 就必須有值、可印 ASCII 無空白 | `a_declared_token_env_must_be_set`、`a_token_with_a_space_or_a_non_ascii_character_is_rejected_without_echoing_it` |
+| token 有設、沒有宣告用到（D2） | `a_token_no_declaration_uses_is_an_error_naming_only_it` |
+| URL 有設、沒有宣告用到（D2、D3） | `a_url_no_declaration_uses_is_an_error_naming_only_it`、`unused_mcp_variables_are_recognised_by_suffix_in_any_case_unless_blank` |
+| 訊息只點名出錯的 server／變數、不帶值（D3） | 以上每支的 `assert_names_only` |
+| 出貨 config 只宣告 `datacenter`／`DATACENTER_MCP_URL` | `the_shipped_config_declares_only_datacenter_on_its_existing_variable` |
+| `Endpoint`、`BearerToken`、`EnvView` 的 `Debug` 不帶值 | `debug_output_carries_no_url_or_token` |
+| D8：`tools/list` 不回應 → 時限到時 `NotReady`（記憶體 stub、暫停時間） | `mcp_fleet::tests::a_tools_list_that_never_answers_fails_start_at_the_deadline` |
+| X6：兩台都掛 → 一個時限；兩台各 60 % → 並行才過 | `two_hung_servers_fail_start_after_one_deadline_not_two`、`servers_start_concurrently_so_two_slow_ones_fit_one_deadline` |
+| 部分失敗：第二台握手失敗，第一台的 session 被 `DELETE`；錯誤只點名第二台 | `a_failed_handshake_closes_the_sessions_that_opened_and_names_only_its_server` |
+| 關閉有界（失敗路徑與 `shutdown`，各自並行） | `closing_after_a_failure_is_bounded_when_a_server_hangs_on_close`、`shutdown_closes_every_server_concurrently_each_bounded` |
+| token 只送到自己那台；沒有 `token_env` 的那台收不到 `Authorization` | `the_token_goes_to_its_own_server_only` |
+| 跨 origin redirect 不帶 token（同 origin 的對照組帶） | `a_cross_origin_redirect_does_not_carry_the_token` |
+| token 不在任何 log、錯誤、`Debug` | `the_token_is_in_no_log_line_error_or_debug_output`；既有汙點測試（`mcp_error_taint`、handler 三個出口、audit）改用帶 bearer marker 的連線並檢查它 |
+| 4(a)：`[mcp].tool_call_timeout_ms` 到達 fleet 時限與每個 handle | `boot::tests::the_configured_call_timeout_reaches_the_fleet_deadline_and_every_handle` |
+| 4(b)：binary 的 filter 就是 `default_log_directives` | `logging::tests::the_binaries_filter_is_the_default_directives_when_rust_log_is_unset`、`rust_log_replaces_the_default_and_a_bad_one_falls_back_to_it` |
+| 暫時的單台檢查（T06 刪） | `boot::tests::boot_rejects_more_than_one_server_until_multi_server_routing_exists` |
+
+### `--config`（Q2）
+
+`src/main.rs` 的 `Cli` 有 `--config <path>`（預設 `config/config.toml`，沒有 env fallback），`AppConfig::load(&cli.config)` 讀它，所有相對路徑以該檔所在目錄解析；`Dockerfile` 的 `CMD` 也明寫 `--config config/config.toml`。所以「沒有其中一台的環境換一份 config」不需要新機制。eval CLI 沒有對應的旗標：`runner.rs` 寫死 `config/config.toml`（live 模式也是）。
+
+### identity commit `3d13a3c` 的衝突
+
+把 `3d13a3c` 對 `appstate.rs`、`config.rs`、`server/handler.rs` 的 patch 套到 HEAD 與 T05 的樹：`git apply --check` 在兩邊同樣於 `appstate.rs:355`、`config.rs:1084`、`handler.rs:35` 失敗（T01–T04 造成），`patch --dry-run` 在兩邊全部 hunk 都套得上。T05 在這三個檔的改動（`McpConfig.servers` 與 `McpServerConfig`、刪 `load_mcp_url`、`without_identity` 改 `pub(crate)`、`handler.rs` 測試區兩支測試）沒有新增衝突 hunk。
+
+### Gate
+
+```
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### exit=0 :: bash .agent/skills/_shared/scripts/work-items.sh check
+### exit=0 :: python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan
+### stability :: 10/10 green
+### GATE PASS
+```
+
+### T05 編排者複驗（2026-12-07）
+
+- 共用 gate（`gate.sh <worktree> <target> 10`）在未 commit 的 T05 樹上：fmt、clippy、`cargo test --offline`、兩個 eval、doc link、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。
+- 逐行讀過的 production 差異：`mcp_topology.rs`、`mcp_fleet.rs`、`boot.rs`、`mcp_client.rs`（`open`／token header／`list_tools_unbounded`）、`main.rs`、`logging.rs`、`runner.rs` 的 live 路徑與 `read_sse_turn`。設計照 brief：一個啟動期限、失敗時關掉已開的 session、錯誤只帶 server 名稱與 error ref、token 先替換再進 `log_detail`。
+- 找到一項要在修正輪處理：`src/bin/eval.rs` 的 `init_live_logging` 仍是自己的一份 filter，沒有改用 `logging::init`，`logging.rs` 上「兩個 binary 都呼叫這個」的註解因此不成立（T04 的 cargo-mutants 也顯示把這個函式換成 `()` 沒有測試會失敗）。
+- T04 diff 的 cargo-mutants（52 個）在寫這段時還沒跑完（已跑 33 個）：目前存活的都在 eval 報表（`init_live_logging`、`provenance` 欄位、延遲與 token 加總、舊的 `refused || infer_refusal`）。其中 `||` 那一行已被 T04 收尾改寫；其餘併入 T05 修正輪的測試補強。最終數字記在 journal。

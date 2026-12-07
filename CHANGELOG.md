@@ -112,6 +112,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **MCP servers are declared in the config: `[mcp.servers.<name>]`** with `url_env` (a variable
+  ending in `_MCP_URL`) and an optional `token_env` (ending in `_MCP_TOKEN`, sent as
+  `Authorization: Bearer …` to that server only). The shipped config declares `datacenter` on
+  `DATACENTER_MCP_URL`, so existing environments keep working. Boot now fails, naming only the
+  variable or server at fault, when a declared variable is unset or blank, or when a non-blank
+  `*_MCP_URL` / `*_MCP_TOKEN` variable is set that no declaration uses. Every declared server is
+  connected and listed concurrently under one deadline (`[mcp].tool_call_timeout_ms`); boot
+  accepts exactly one declared server until multi-server routing lands. The startup banner and
+  boot errors name servers, never URLs.
+- Live eval (`eval --response` without `--replay`) scores refusals and fallbacks from the SSE
+  frame structure instead of the answer text, fails a case on any refusal it does not expect, and
+  fails a turn that ends without a `done` or `error` frame.
+
 - **`McpClient::connect_http(url, &McpConfig)`** — the `[mcp]` policy is now a required argument
   (it was `connect_http(url)`), so no caller gets the default timeout by forgetting to pass the
   configured one. Code calling `connect_http` must pass a config (`&McpConfig::default()` for the

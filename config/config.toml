@@ -349,11 +349,25 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # failure and calls run one after another, so on a hung upstream a stage can take up to
 # (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The legacy
 # eval loop has no per-stage failure cap: up to 16 iterations, each running every tool call
-# the model asks for, each failure costing up to this. The same value also bounds the whole
-# MCP handshake and the whole `tools/list` at boot (one value on purpose, no separate key);
+# the model asks for, each failure costing up to this. The same value is also the ONE boot
+# deadline: every declared server's handshake and whole `tools/list` run concurrently within
+# it (one value on purpose, no separate key), and it bounds each session close at shutdown;
 # a slow but healthy handshake, or a healthy paginated listing longer than this, is cut too.
 [mcp]
 tool_call_timeout_ms = 60000
+
+# ──── MCP servers ───
+# One [mcp.servers.<name>] table per server this deployment connects. <name> is the server's
+# only identity in logs and errors (lowercase letters, digits, single `_`, at most 16 chars).
+# URLs and tokens come from the environment only: url_env names the variable holding the
+# /mcp endpoint (must end in _MCP_URL); the optional token_env names the one holding a bearer
+# token sent as `Authorization: Bearer …` to that server only (must end in _MCP_TOKEN).
+# A declared variable must be set; any non-blank *_MCP_URL / *_MCP_TOKEN variable that no
+# table declares stops the boot. An environment without one of the servers uses its own
+# config file (`--config`), not a missing variable. Until multi-server routing exists, boot
+# accepts exactly one table.
+[mcp.servers.datacenter]
+url_env = "DATACENTER_MCP_URL"
 
 
 # ──── Runtime capability pack section ───

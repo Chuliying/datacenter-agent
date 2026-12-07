@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::config::McpConfig;
+use crate::mcp_topology::{BearerToken, Endpoint};
 use anyhow::{Context, Result};
 use async_openai::types::chat::{ChatCompletionTool, FunctionObjectArgs};
 use rmcp::{
@@ -72,8 +73,8 @@ pub struct McpHandle {
 impl McpHandle {
     /// Wrap a peer that a test obtained from an in-memory transport.
     ///
-    /// `peer` is private, and the only production path to one is
-    /// [`McpClient::connect_http`], which needs a live MCP server. Router-level tests need an
+    /// `peer` is private, and the only production path to one is a completed handshake
+    /// (`McpClient::open`), which needs a live MCP server. Router-level tests need an
     /// [`AppState`](crate::appstate::AppState) — that is the sole reason this exists. It is
     /// `#[cfg(test)]`, so it adds nothing to the crate's public surface.
     pub(crate) fn from_peer_for_tests(peer: Peer<RoleClient>) -> Self {
@@ -85,63 +86,83 @@ impl McpHandle {
 }
 
 impl McpClient {
-    /// Connect to a MCP server over HTTP.
+    /// Connect to a MCP server over HTTP, with no bearer token.
     ///
     /// `config` is the `[mcp]` policy; it is required so no caller can end up with the default
-    /// timeout by forgetting to pass the configured one. Every `tools/call` through a
-    /// [`handle`](Self::handle) fails as [`ToolFailureKind::Timeout`] after
-    /// `config.tool_call_timeout_ms`.
+    /// timeout by forgetting to pass the configured one. The whole handshake is given up after
+    /// `config.tool_call_timeout_ms`, and every `tools/call` through a [`handle`](Self::handle)
+    /// fails as [`ToolFailureKind::Timeout`] after it.
+    ///
+    /// Boot does not use this: [`McpFleet`](crate::mcp_fleet::McpFleet) connects every declared
+    /// server under one deadline of its own. This is for a caller that holds one URL (the
+    /// examples, the live tests).
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the `initialize` handshake with `url` fails (e.g. the
-    /// server is not running or the URL is wrong).
+    /// Returns `Err` if the handshake fails or does not finish within the call timeout. The
+    /// error text carries no URL.
     pub async fn connect_http(url: &str, config: &McpConfig) -> Result<Self> {
+        let timeout = config.tool_call_timeout();
+        match tokio::time::timeout(timeout, Self::open(&Endpoint::new(url), None, config)).await {
+            Ok(client) => client,
+            Err(_) => anyhow::bail!(
+                "MCP initialize handshake did not finish within {} ms",
+                timeout.as_millis()
+            ),
+        }
+    }
+
+    /// Connect to `endpoint`, sending `token` (if any) as `Authorization: Bearer …` on every
+    /// request to it, and run the handshake — **unbounded**: the caller bounds it
+    /// ([`connect_http`](Self::connect_http), or the fleet's one deadline).
+    ///
+    /// The token goes only to `endpoint`'s origin: the HTTP client follows same-origin `307`/`308`
+    /// redirects only ([`same_origin_redirect_policy`]), so no request carrying it leaves for
+    /// another origin. reqwest marks the header sensitive.
+    ///
+    /// What giving up on the handshake (dropping this future) does NOT do (rmcp 3.12.1,
+    /// `transport/`; the one place this is written down — the docs and tests point here): it does
+    /// not end the two handshake requests the worker awaits inline. Dropping the half-built
+    /// service drops the `WorkerTransport`, whose drop guard cancels the worker's token
+    /// (`worker.rs` 264); the worker task itself is spawned (229) and its `JoinHandle` (262) is
+    /// dropped, not aborted, so it runs on. A request the main loop tracks (`posts`/`control_posts`,
+    /// e.g. `notifications/initialized`) IS ended: each POST watches a child of that token
+    /// (`streamable_http_client.rs` 787–793) and so does the loop (1529), which then exits through
+    /// the session cleanup (1987–2005). But these two awaits do not watch it:
+    /// - `server/discover` never answered: the startup phase awaits the first response inline
+    ///   (`streamable_http_client.rs` 1267–1290);
+    /// - `server/discover` rejected, then `initialize` never answered: the fallback branch of
+    ///   the main loop awaits it inline inside the `StartPost` handler (1647–1718), so the
+    ///   loop's `transport_task_ct.cancelled()` arm (1529) is not polled.
+    ///
+    /// So the worker and its connection live until that response ends: at the read timeout
+    /// (call + 5 s) for a silent server, never for one that sends keep-alives
+    /// (`mcp_error_taint::a_handshake_the_server_never_answers_ends_at_the_call_timeout`).
+    /// If such a late fallback `initialize` answer does arrive, the server's session is never
+    /// deleted: `send_to_handler(..).await?` (1718) fails with the handler gone and returns
+    /// from `run` before the session cleanup (1987–2005). Every caller today exits the process
+    /// when a handshake is given up (boot through the fleet, the eval CLI), which closes
+    /// everything; a caller that retries handshakes in the background must not rely on giving up
+    /// to free anything.
+    pub(crate) async fn open(
+        endpoint: &Endpoint,
+        token: Option<&BearerToken>,
+        config: &McpConfig,
+    ) -> Result<Self> {
+        let mut transport_config = transport_config(endpoint.expose_url());
+        if let Some(token) = token {
+            transport_config = transport_config.auth_header(token.expose_secret());
+        }
         let transport =
-            StreamableHttpClientTransport::with_client(http_client(config)?, transport_config(url));
+            StreamableHttpClientTransport::with_client(http_client(config)?, transport_config);
 
         // `()` is the unit client handler (we don't service server-initiated
         // requests). The lifecycle runs the handshake: `server/discover` first, the legacy
         // `initialize` handshake when the server is older than `2026-07-28`.
-        //
-        // The whole handshake is given up after the call timeout. Nothing else bounds it against
-        // a server that keeps the stream alive: rmcp 0.17 sends a priming event and a keep-alive
-        // every 15 s on each request stream, so the read timeout never fires.
-        //
-        // What giving up does NOT do (rmcp 3.12.1, `transport/`; the one place this is written
-        // down — the docs and tests point here): it does not end the two handshake requests the
-        // worker awaits inline. Dropping the half-built service drops the `WorkerTransport`, whose
-        // drop guard cancels the worker's token (`worker.rs` 264); the worker task itself is
-        // spawned (229) and its `JoinHandle` (262) is dropped, not aborted, so it runs on. A
-        // request the main loop tracks (`posts`/`control_posts`, e.g. `notifications/initialized`)
-        // IS ended: each POST watches a child of that token (`streamable_http_client.rs` 787–793)
-        // and so does the loop (1529), which then exits through the session cleanup (1987–2005).
-        // But these two awaits do not watch it:
-        // - `server/discover` never answered: the startup phase awaits the first response inline
-        //   (`streamable_http_client.rs` 1267–1290);
-        // - `server/discover` rejected, then `initialize` never answered: the fallback branch of
-        //   the main loop awaits it inline inside the `StartPost` handler (1647–1718), so the
-        //   loop's `transport_task_ct.cancelled()` arm (1529) is not polled.
-        // So the worker and its connection live until that response ends: at the read timeout
-        // (call + 5 s) for a silent server, never for one that sends keep-alives
-        // (`mcp_error_taint::a_handshake_the_server_never_answers_ends_at_the_call_timeout`).
-        // If such a late fallback `initialize` answer does arrive, the server's session is never
-        // deleted: `send_to_handler(..).await?` (1718) fails with the handler gone and returns
-        // from `run` before the session cleanup (1987–2005). Both callers (`main.rs`, the eval
-        // CLI) exit the process when the handshake fails, which closes everything; a caller that
-        // retries handshakes in the background must not rely on giving up to free anything.
-        let timeout = config.tool_call_timeout();
         let service =
-            match tokio::time::timeout(timeout, ().serve_with_lifecycle(transport, lifecycle()))
+            ().serve_with_lifecycle(transport, lifecycle())
                 .await
-            {
-                Ok(service) => service
-                    .with_context(|| format!("MCP initialize handshake with {url} failed"))?,
-                Err(_) => anyhow::bail!(
-                    "MCP initialize handshake with {url} did not finish within {} ms",
-                    timeout.as_millis()
-                ),
-            };
+                .context("MCP initialize handshake failed")?;
 
         // Only logs a subset of fiends, avoid display full instruction.
         let (server, version) = service
@@ -154,12 +175,25 @@ impl McpClient {
             })
             .unwrap_or_else(|| ("unknown".into(), "unknown".into()));
         // The origin only: the path and query of an MCP endpoint may carry a credential.
-        let endpoint = endpoint_origin(url);
+        let endpoint = endpoint_origin(endpoint.expose_url());
         tracing::info!(%endpoint, %server, %version, "registered as MCP client");
-        Ok(Self {
+        Ok(Self::from_service(service, config))
+    }
+
+    fn from_service(service: RunningService<RoleClient, ()>, config: &McpConfig) -> Self {
+        Self {
             service,
             tool_call_timeout: config.tool_call_timeout(),
-        })
+        }
+    }
+
+    /// Wrap a service a test connected over an in-memory transport, with `config`'s call timeout.
+    #[cfg(test)]
+    pub(crate) fn from_service_for_tests(
+        service: RunningService<RoleClient, ()>,
+        config: &McpConfig,
+    ) -> Self {
+        Self::from_service(service, config)
     }
 
     /// Get a cloneable handle for issuing tool calls.
@@ -283,9 +317,9 @@ fn transport_config(url: &str) -> StreamableHttpClientTransportConfig {
 /// A discover the server never answers does NOT fall back, although rmcp's `Auto` mode has a 10 s
 /// probe timeout for it: on streamable HTTP the transport worker's startup phase awaits the first
 /// request's response and takes no other message until it ends, so the fallback `initialize` is
-/// never sent (`streamable_http_client.rs` 1267–1290). The handshake bound in
-/// [`McpClient::connect_http`] (the call timeout) ends it — and says what it leaves running
-/// (`mcp_error_taint::a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback`).
+/// never sent (`streamable_http_client.rs` 1267–1290). The handshake bound (the call timeout:
+/// [`McpClient::connect_http`]'s, or the fleet's deadline) ends it; what that leaves running is
+/// written down on `McpClient::open` (`mcp_error_taint::a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback`).
 fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::LATEST],
@@ -306,12 +340,7 @@ impl McpHandle {
     /// Returns `Err` if the `tools/list` request fails or a returned schema
     /// cannot be turned into a function object.
     pub async fn list_openrouter_tools(&self) -> Result<Vec<ChatCompletionTool>> {
-        // The whole listing (every page) is given up after the call timeout: a server that keeps
-        // the stream alive with keep-alives is not ended by the read timeout. Dropping the future
-        // drops rmcp's `list_tools` request, whose `AbandonedRequestGuard` sends
-        // `notifications/cancelled`; the worker then releases the request's stream as it does for
-        // an abandoned `tools/call` (see `mcp-client.md`, 卡住的呼叫).
-        let tools = tokio::time::timeout(self.tool_call_timeout, self.peer.list_all_tools())
+        tokio::time::timeout(self.tool_call_timeout, self.list_tools_unbounded())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -319,6 +348,19 @@ impl McpHandle {
                     self.tool_call_timeout.as_millis()
                 )
             })?
+    }
+
+    /// [`list_openrouter_tools`](Self::list_openrouter_tools) without its time bound: the caller
+    /// bounds it (the fleet's one deadline). Dropping the future drops rmcp's `list_tools`
+    /// request, whose `AbandonedRequestGuard` sends `notifications/cancelled`; the worker then
+    /// releases the request's stream as it does for an abandoned `tools/call` (see
+    /// `mcp-client.md`, 卡住的呼叫). A server that keeps the stream alive with keep-alives is not
+    /// ended by the read timeout, so the caller's bound is the only one.
+    pub(crate) async fn list_tools_unbounded(&self) -> Result<Vec<ChatCompletionTool>> {
+        let tools = self
+            .peer
+            .list_all_tools()
+            .await
             .context("listing tools from the MCP server")?;
 
         tools
@@ -432,7 +474,7 @@ pub enum ToolFailureKind {
 pub struct ErrorRef(String);
 
 impl ErrorRef {
-    fn generate() -> Self {
+    pub(crate) fn generate() -> Self {
         Self::with_prefix("mcp")
     }
 
@@ -1632,6 +1674,7 @@ mod tests {
             let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["bill_revenue"]).await;
             let config = McpConfig {
                 tool_call_timeout_ms: std::num::NonZeroU64::new(300).expect("non-zero"),
+                ..McpConfig::default()
             };
             let client = McpClient::connect_http(&fake.url, &config)
                 .await

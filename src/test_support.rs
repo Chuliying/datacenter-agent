@@ -176,6 +176,78 @@ fn stub_tool(name: String) -> Tool {
     )
 }
 
+/// How a [`in_memory_client`] stub answers `tools/list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StubListing {
+    /// At once.
+    Answer,
+    /// After this delay (tokio time, so a paused clock advances it).
+    After(Duration),
+    /// Never.
+    Never,
+}
+
+/// A stub server whose `tools/list` answers as its [`StubListing`] says.
+#[derive(Clone)]
+struct ListingStub {
+    tools: Arc<Vec<Tool>>,
+    listing: StubListing,
+    instructions: Option<String>,
+}
+
+impl ServerHandler for ListingStub {
+    fn get_info(&self) -> ServerConfig {
+        match &self.instructions {
+            Some(instructions) => ServerConfig::default().with_instructions(instructions.clone()),
+            None => ServerConfig::default(),
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        match self.listing {
+            StubListing::Answer => {}
+            StubListing::After(delay) => tokio::time::sleep(delay).await,
+            StubListing::Never => std::future::pending::<()>().await,
+        }
+        Ok(ListToolsResult::with_all_items(self.tools.as_ref().clone()))
+    }
+}
+
+/// An [`McpClient`](crate::mcp_client::McpClient) onto an in-memory stub server advertising
+/// `tool_names` and `instructions`, whose `tools/list` answers as `listing` says, with `config`'s
+/// call timeout. No socket is involved, so a test may pause tokio's clock.
+pub(crate) async fn in_memory_client(
+    tool_names: &[&str],
+    listing: StubListing,
+    instructions: Option<&str>,
+    config: &crate::config::McpConfig,
+) -> anyhow::Result<crate::mcp_client::McpClient> {
+    let stub = ListingStub {
+        tools: Arc::new(
+            tool_names
+                .iter()
+                .map(|n| stub_tool((*n).to_string()))
+                .collect(),
+        ),
+        listing,
+        instructions: instructions.map(str::to_string),
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        if let Ok(running) = stub.serve(server_io).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let service = ().serve(client_io).await?;
+    Ok(crate::mcp_client::McpClient::from_service_for_tests(
+        service, config,
+    ))
+}
+
 // ──── a fake MCP server over real loopback HTTP ────
 
 /// How the [`FakeMcpHttp`] server answers `tools/call` (everything else — `initialize`,
@@ -269,6 +341,8 @@ pub(crate) struct FakeRecordedRequest {
     pub(crate) session: Option<String>,
     /// The JSON body (`Null` if none or not JSON).
     pub(crate) body: serde_json::Value,
+    /// The `Authorization` header, if any (lower-cased, as the whole head is).
+    pub(crate) authorization: Option<String>,
 }
 
 /// Where the endpoint URL's two secrets sit, so a taint test can look for them anywhere.
@@ -295,6 +369,9 @@ pub(crate) struct FakeMcpHttp {
     pub(crate) path_marker: String,
     /// The random marker in the URL's `token` query parameter.
     pub(crate) token_marker: String,
+    /// A random bearer token for a client of this fake to send (it is not checked, only recorded),
+    /// so a taint test can look for it anywhere.
+    pub(crate) bearer_marker: String,
     port: u16,
     state: Arc<FakeMcpState>,
     accept: StdMutex<Option<tokio::task::AbortHandle>>,
@@ -310,6 +387,8 @@ pub(crate) enum FakeInitMode {
     Hang,
     /// `500 Internal Server Error`, `text/plain`.
     Http500,
+    /// `500 Internal Server Error` after this delay.
+    DelayedHttp500(Duration),
     /// What a stalled rmcp 0.17 handler looks like on the wire: `200 text/event-stream`, a
     /// priming event, then a keep-alive comment every interval and never an answer (counted in
     /// `hung_open`).
@@ -349,6 +428,12 @@ struct FakeMcpState {
     stall_tools_list: StdMutex<Option<Option<Duration>>>,
     /// When set, `server/discover` is read and never answered (no bytes) instead of `422`.
     silent_discover: std::sync::atomic::AtomicBool,
+    /// Session `DELETE`s that reached the server.
+    deletes: AtomicUsize,
+    /// When set, a `DELETE` is read and never answered.
+    stall_deletes: std::sync::atomic::AtomicBool,
+    /// Every request's method and `Authorization` header (lower-cased), in arrival order.
+    authorizations: StdMutex<Vec<(String, Option<String>)>>,
     /// The endpoint URL's host (`127.0.0.1` or `localhost`).
     host: String,
     /// The port the fake listens on.
@@ -377,6 +462,7 @@ impl FakeMcpHttp {
         let port = listener.local_addr().expect("fake MCP address").port();
         let path_marker = format!("pathmk{}", uuid::Uuid::new_v4().simple());
         let token_marker = format!("tokmk{}", uuid::Uuid::new_v4().simple());
+        let bearer_marker = format!("bearermk{}", uuid::Uuid::new_v4().simple());
         let url = match shape {
             FakeMcpUrlShape::Plain => {
                 format!("http://127.0.0.1:{port}/{path_marker}/mcp?token={token_marker}")
@@ -403,6 +489,9 @@ impl FakeMcpHttp {
             gets: AtomicUsize::new(0),
             stall_tools_list: StdMutex::new(None),
             silent_discover: Default::default(),
+            deletes: AtomicUsize::new(0),
+            stall_deletes: Default::default(),
+            authorizations: StdMutex::new(Vec::new()),
             host: match shape {
                 FakeMcpUrlShape::Localhost => "localhost".to_string(),
                 _ => "127.0.0.1".to_string(),
@@ -431,6 +520,7 @@ impl FakeMcpHttp {
             url,
             path_marker,
             token_marker,
+            bearer_marker,
             port,
             state,
             accept: StdMutex::new(Some(accept)),
@@ -526,6 +616,25 @@ impl FakeMcpHttp {
     /// Never answer `server/discover` (no bytes) instead of rejecting it with `422`.
     pub(crate) fn set_silent_discover(&self, silent: bool) {
         self.state.silent_discover.store(silent, Ordering::SeqCst);
+    }
+
+    /// How many session `DELETE`s reached the server.
+    pub(crate) fn deletes(&self) -> usize {
+        self.state.deletes.load(Ordering::SeqCst)
+    }
+
+    /// Never answer a session `DELETE` from now on, or answer it again.
+    pub(crate) fn set_stall_deletes(&self, stall: bool) {
+        self.state.stall_deletes.store(stall, Ordering::SeqCst);
+    }
+
+    /// Every request's method and `Authorization` header (lower-cased) so far.
+    pub(crate) fn authorizations(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .authorizations
+            .lock()
+            .expect("fake MCP lock")
+            .clone()
     }
 
     /// Every request that reached a redirect target so far.
@@ -677,6 +786,14 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
         .lines()
         .find_map(|line| line.strip_prefix("mcp-session-id:"))
         .map(|value| value.trim().to_string());
+    let authorization = head
+        .lines()
+        .find_map(|line| line.strip_prefix("authorization:"))
+        .map(|value| value.trim().to_string());
+    state.authorizations.lock().expect("fake MCP lock").push((
+        head.split_whitespace().next().unwrap_or("").to_string(),
+        authorization.clone(),
+    ));
 
     async fn respond(
         socket: &mut tokio::net::TcpStream,
@@ -769,6 +886,7 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
                 method: head.split_whitespace().next().unwrap_or("").to_string(),
                 session: session.clone(),
                 body: body.clone(),
+                authorization: authorization.clone(),
             });
     }
 
@@ -807,8 +925,15 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
         }
         return;
     }
+    if head.starts_with("delete") {
+        state.deletes.fetch_add(1, Ordering::SeqCst);
+        if state.stall_deletes.load(Ordering::SeqCst) {
+            hang(&mut socket, &state).await;
+            return;
+        }
+    }
     if !head.starts_with("post") {
-        // No session DELETE.
+        // No session DELETE (rmcp takes `405` as "nothing to delete").
         respond(&mut socket, "405 Method Not Allowed", "", None, "").await;
         return;
     }
@@ -846,6 +971,18 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
                 }
                 FakeInitMode::PrimedKeepAlive(keep_alive) => {
                     hang_primed(&mut socket, &state, keep_alive).await;
+                    return;
+                }
+                FakeInitMode::DelayedHttp500(delay) => {
+                    tokio::time::sleep(delay).await;
+                    respond(
+                        &mut socket,
+                        "500 Internal Server Error",
+                        "",
+                        Some("text/plain"),
+                        "initialize failed",
+                    )
+                    .await;
                     return;
                 }
                 FakeInitMode::Http500 => {

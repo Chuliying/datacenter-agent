@@ -16,10 +16,13 @@
 
 pub mod agent;
 pub mod appstate;
+pub mod boot;
 pub mod config;
 pub mod fault;
 pub mod logging;
 pub mod mcp_client;
+pub mod mcp_fleet;
+pub mod mcp_topology;
 pub mod model;
 pub mod runtime;
 pub mod server;

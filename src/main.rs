@@ -14,9 +14,9 @@
 
 //! `datacenter-agent` HTTP server.
 //!
-//! Loads the top-level `config.toml`, connects to the datacenter MCP server and
-//! discovers its tools, builds the LLM defaults at startup, hands all of it to
-//! the axum app, and serves until SIGINT / SIGTERM.
+//! Loads the top-level `config.toml`, connects every declared MCP server and
+//! discovers its tools ([`datacenter_agent::boot::start_mcp`]), builds the LLM defaults at
+//! startup, hands all of it to the axum app, and serves until SIGINT / SIGTERM.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -26,14 +26,12 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
-use tracing::{info, warn};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing::info;
 
-use datacenter_agent::appstate::{
-    load_global_token, load_mcp_url, AppState, LlmDefaults, PromptBank,
-};
+use datacenter_agent::appstate::{load_global_token, AppState, LlmDefaults, PromptBank};
+use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::mcp_topology::{EnvView, ServerName};
 use datacenter_agent::server::{build_router, greeting};
 
 #[global_allocator]
@@ -66,7 +64,7 @@ struct Cli {
 // ──── banner ───
 
 /// Print a fancy startup banner to stdout.
-fn print_banner(cli: &Cli, llm_setting: &LlmDefaults, mcp_url: &str) {
+fn print_banner(cli: &Cli, llm_setting: &LlmDefaults, mcp_servers: &[&ServerName]) {
     let name = env!("CARGO_PKG_NAME");
     let version = env!("CARGO_PKG_VERSION");
     let level = if cli.debug { "DEBUG" } else { "INFO" };
@@ -83,7 +81,13 @@ fn print_banner(cli: &Cli, llm_setting: &LlmDefaults, mcp_url: &str) {
 
     let bind = format!("{}:{}", cli.host, cli.port);
     println!("•  Bind           {bind}");
-    println!("•  MCP            {mcp_url}");
+    // Server names only: an endpoint URL may carry a credential in its path or query.
+    let mcp = mcp_servers
+        .iter()
+        .map(|name| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("•  MCP            {mcp}");
     println!("•  Model          {}", llm_setting.model);
     println!("•  Config file    {}", cli.config.display());
     println!("•  Log level      {level}");
@@ -96,7 +100,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize log tracing with optional debug-level verbosity.
-    init_tracing(cli.debug);
+    datacenter_agent::logging::init(cli.debug);
 
     // Load environment variables from a .env file if it exists.
     let _ = dotenvy::dotenv();
@@ -114,39 +118,19 @@ async fn main() -> Result<()> {
     // Load the global authorization token used to authenticate incoming requests.
     let token = load_global_token()?;
 
-    // ──── connect to MCP and discover its tools ───
-
-    // Retrieve the target MCP URL from environment / config.
-    let mcp_url = load_mcp_url()?;
+    // ──── connect every declared MCP server and discover its tools ───
+    let mcp = start_mcp(&app_config, &EnvView::from_process()).await?;
+    info!(count = mcp.tools.len(), "discovered MCP tools");
 
     // Output the visual application startup banner to stdout.
-    print_banner(&cli, &llm, &mcp_url);
-
-    // Establish HTTP connection to the MCP server.
-    let mcp_client = McpClient::connect_http(&mcp_url, &app_config.mcp)
-        .await
-        .with_context(|| format!("mcp_error: failed to connect MCP at {mcp_url}"))?;
-
-    // Extract the client handle for interacting with the MCP server.
-    let mcp = mcp_client.handle();
-
-    // Query the MCP server to retrieve all available OpenRouter-compatible tools.
-    let tools = mcp
-        .list_openrouter_tools()
-        .await
-        .context("listing MCP tools")?;
-    let tool_names: Vec<&String> = tools.iter().map(|t| &t.function.name).collect();
-    info!(count = tools.len(), names = ?tool_names, "discovered MCP tools");
-
-    // Fetch custom system/server instructions if provided by the MCP client.
-    let instructions = mcp_client.server_instructions();
+    print_banner(&cli, &llm, &mcp.server_names());
 
     // Construct the global shared application state with all dependencies.
     let state = AppState::new(
         &app_config,
-        mcp,
-        Arc::new(tools),
-        Arc::new(instructions),
+        mcp.mcp.clone(),
+        mcp.tools.clone(),
+        mcp.instructions.clone(),
         llm,
         prompts,
         token,
@@ -175,46 +159,12 @@ async fn main() -> Result<()> {
         .await
         .context("server error");
 
-    // Close the MCP connection cleanly regardless of how serving ended.
-    if let Err(e) = mcp_client.shutdown().await {
-        warn!(error = %e, "error during MCP shutdown");
-    }
+    // Close every MCP session (each close bounded) regardless of how serving ended.
+    mcp.fleet.shutdown().await;
     serve_result?;
 
     info!("HDRE DC agent stopped");
     Ok(())
-}
-
-/// Initialise `tracing-subscriber`.
-///
-/// Precedence: `RUST_LOG` wins if set; otherwise `--debug` flips the
-/// crate filter to `debug`. Emits a one-shot warn when both are set so
-/// the user knows `RUST_LOG` is taking over.
-fn init_tracing(debug_flag: bool) {
-    // Check if the user has explicitly defined the RUST_LOG environment variable.
-    let env_set = std::env::var("RUST_LOG").is_ok();
-
-    // Determine the environment filter configuration based on RUST_LOG or the debug CLI flag.
-    let filter = if env_set {
-        EnvFilter::try_from_default_env().expect("RUST_LOG already validated")
-    } else {
-        // One definition shared with the log-filter test (`datacenter_agent::logging`): it
-        // silences rmcp, whose transport lines print the MCP endpoint URL.
-        EnvFilter::new(datacenter_agent::logging::default_log_directives(
-            debug_flag,
-        ))
-    };
-
-    // Initialize the global tracing registry with formatting and filters.
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr))
-        .init();
-
-    // Warn if both are set to clarify that the environment variable overrides the debug flag.
-    if env_set && debug_flag {
-        warn!("RUST_LOG is set; --debug flag is ignored in favour of RUST_LOG");
-    }
 }
 
 /// Cross-platform graceful shutdown: SIGINT/SIGTERM on Unix, Ctrl+C on

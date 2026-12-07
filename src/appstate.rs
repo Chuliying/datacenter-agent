@@ -390,7 +390,7 @@ impl AppState {
     /// # Errors
     ///
     /// The boot validations of [`AppState::new`] (grants, mappings, templates, runtime config).
-    pub fn without_identity(
+    pub(crate) fn without_identity(
         app_config: &AppConfig,
         mcp: McpHandle,
         tools: Arc<Vec<ChatCompletionTool>>,
@@ -613,17 +613,6 @@ pub fn load_global_token() -> Result<String> {
         anyhow::bail!("env_error: GLOBAL_TOKEN is empty");
     }
     Ok(token)
-}
-
-/// Read `DATACENTER_MCP_URL`.
-pub fn load_mcp_url() -> Result<String> {
-    let url = std::env::var("DATACENTER_MCP_URL").context(
-        "env_error: DATACENTER_MCP_URL missing — start datacenter MCP server and point DATACENTER_MCP_URL at its /mcp endpoint",
-    )?;
-    if url.trim().is_empty() {
-        anyhow::bail!("env_error: DATACENTER_MCP_URL is empty");
-    }
-    Ok(url)
 }
 
 #[cfg(test)]

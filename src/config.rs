@@ -162,11 +162,13 @@ pub struct McpConfig {
     /// How long one `tools/call` may take, in milliseconds, before it fails as a timeout. Non-zero;
     /// default `60000`.
     ///
-    /// The same value bounds the whole startup handshake (`McpClient::connect_http`) and the whole
-    /// `tools/list` (`McpHandle::list_openrouter_tools`, all pages), and the MCP HTTP client's read
-    /// timeout is it plus 5 s; `McpClient::shutdown` is not bounded by it (rmcp bounds its session
-    /// `DELETE` at 5 s). One value on purpose: no separate key. It cuts total time, healthy or not:
-    /// a slow but healthy handshake, or a healthy paginated listing that takes longer, fails too.
+    /// The same value is the one overall boot deadline of `McpFleet::start` (every declared server's
+    /// handshake and whole `tools/list`, all pages, run concurrently within it), bounds each
+    /// server's close in `McpFleet::shutdown` (rmcp also bounds its session `DELETE` at 5 s), bounds
+    /// `McpClient::connect_http` and `McpHandle::list_openrouter_tools` when called on their own,
+    /// and the MCP HTTP client's read timeout is it plus 5 s. One value on purpose: no separate key.
+    /// It cuts total time, healthy or not: a slow but healthy handshake, or a healthy paginated
+    /// listing that takes longer, fails too.
     ///
     /// It bounds one call, not a stage. Each `McpTool` absorbs its own first failure and tool calls
     /// run one after another, so on a hung upstream a stage can take up to (granted data tools + 1)
@@ -174,6 +176,22 @@ pub struct McpConfig {
     /// `mcp_error_taint::a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`).
     #[serde(default = "default_tool_call_timeout_ms")]
     pub tool_call_timeout_ms: std::num::NonZeroU64,
+    /// `[mcp.servers.<name>]`: the MCP servers this deployment connects, keyed by server name.
+    /// Only the names of the environment variables holding the URL and token live here; their
+    /// rules are in [`crate::mcp_topology`]. Empty when absent, which boot rejects.
+    #[serde(default)]
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One `[mcp.servers.<name>]` declaration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// The environment variable holding the server's `/mcp` endpoint URL (`…_MCP_URL`).
+    pub url_env: String,
+    /// The environment variable holding its bearer token (`…_MCP_TOKEN`), if it takes one.
+    #[serde(default)]
+    pub token_env: Option<String>,
 }
 
 fn default_tool_call_timeout_ms() -> std::num::NonZeroU64 {
@@ -181,10 +199,11 @@ fn default_tool_call_timeout_ms() -> std::num::NonZeroU64 {
 }
 
 impl Default for McpConfig {
-    /// The absent-section shape: the default timeout.
+    /// The absent-section shape: the default timeout, no server.
     fn default() -> Self {
         Self {
             tool_call_timeout_ms: default_tool_call_timeout_ms(),
+            servers: BTreeMap::new(),
         }
     }
 }
