@@ -34,6 +34,8 @@ use tower::ServiceExt;
 use crate::agent::payload::{AgentError, ArtifactKey, Tool, ToolOutcome};
 use crate::agent::tools::McpTool;
 use crate::config::McpConfig;
+use crate::fault::FaultCode;
+use crate::fault_taint::{assert_fault_outward, Outward, SealLedger, Surface};
 use crate::mcp_client::{McpClient, ToolFailureKind, UPSTREAM_MESSAGE_MAX_CHARS};
 use crate::model::GenerationConfig;
 use crate::test_support::{
@@ -73,21 +75,26 @@ pub(crate) fn timeout_config(timeout: Duration) -> McpConfig {
     }
 }
 
-/// The summaries `McpTool`'s fatal error may name — the closed set `ToolCallError::summary`
-/// returns, listed literally so a changed summary fails here.
-const FATAL_SUMMARIES: &str = "the data server could not be reached|the data server did not \
-     answer in time|the data server reported an error|the data server lost the session|the data \
-     server refused the credentials|the data server failed with an error status|the data server \
-     returned an unusable response";
-
-/// The whole fatal sentence `McpTool` puts into `AgentError::Capability` for `tool`: wire name,
-/// count, one static summary, the ref — nothing else.
-fn fatal_sentence(tool: &str) -> regex::Regex {
-    regex::Regex::new(&format!(
-        r"mcp tool `{}` failed 2 times: ({FATAL_SUMMARIES}) \(error ref mcp-[0-9a-f]{{12}}\)",
-        regex::escape(tool)
-    ))
-    .expect("fatal pattern is valid")
+/// The whole fatal error `McpTool` returns for a repeated failure: the sealed fault it ADOPTED
+/// from the failing call's `ToolCallError` — code `upstream.error`, that call's `mcp-` ref, and
+/// nothing else.
+fn assert_fatal_fault(fatal: &AgentError) -> String {
+    let AgentError::Capability(fault) = fatal else {
+        panic!("the fatal error must be AgentError::Capability, got {fatal:?}");
+    };
+    assert_eq!(fault.code(), FaultCode::UpstreamError, "{fatal:?}");
+    let ref_id = fault.ref_id().as_str().to_string();
+    assert!(
+        regex::Regex::new(r"^mcp-[0-9a-f]{12}$")
+            .expect("valid")
+            .is_match(&ref_id),
+        "the fatal fault adopts the MCP client's ref, it does not mint its own: {ref_id}"
+    );
+    assert_eq!(
+        format!("{fatal}"),
+        format!("capability error: upstream.error (error ref {ref_id})")
+    );
+    ref_id
 }
 
 /// The tools the fake advertises — the report fetcher's grant, so the real pipelines run.
@@ -327,15 +334,14 @@ async fn tool_level_with(
         assert_clean(&format!("{label} ({failure:?}, {shape:?})"), text, &fake);
         refs.extend(ref_ids(text));
     }
-    // The fatal error is exactly the wire name, the count, the kind's static summary and the ref.
-    let fatal_text = format!("{fatal}");
-    let whole = regex::Regex::new(&format!(
-        "^capability error: {}$",
-        fatal_sentence("bill_revenue").as_str()
-    ))
-    .expect("valid");
-    assert!(whole.is_match(&fatal_text), "{fatal_text}");
-    assert!(fatal_text.contains(err.summary()), "{fatal_text}");
+    // The fatal error is the adopted fault: its ref is the second call's own, logged once.
+    let fatal_ref = assert_fatal_fault(&fatal);
+    assert!(refs.contains(&fatal_ref));
+    assert_ne!(
+        fatal_ref,
+        err.ref_id().as_str(),
+        "each call has its own ref"
+    );
     assert_log_correlates(&refs, &fake);
     // The logged kind is the returned kind, for every failure the artifacts referred to.
     let log = captured_log();
@@ -590,13 +596,12 @@ async fn the_rejection_names_the_advertised_tool_not_the_wire_name() {
             .call(serde_json::json!({}))
             .await
             .expect_err("the second failure is fatal");
-        let fatal = format!("{fatal}");
-        let whole = regex::Regex::new(&format!(
-            "^capability error: {}$",
-            fatal_sentence("bill_revenue").as_str()
-        ))
-        .expect("valid");
-        assert!(whole.is_match(&fatal), "{fatal}");
+        let fatal_ref = assert_fatal_fault(&fatal);
+        // The ref's log line names the WIRE tool (the operator's view); the client sees neither.
+        assert!(
+            detail_line_owned(&fatal_ref).contains("bill_revenue"),
+            "{fatal_ref}"
+        );
     })
     .await
 }
@@ -1655,56 +1660,54 @@ fn last_request_tool_messages(llm: &ScriptedChatCompletions) -> Vec<String> {
         .collect()
 }
 
-/// The `ResponseFailed` audit record(s) of a run.
-fn failed_audit(run: &HandlerRun) -> Vec<&String> {
-    run.audit
-        .iter()
-        .filter(|record| record.contains("response_failed"))
-        .collect()
-}
-
-fn assert_handler_run_clean(label: &str, run: &HandlerRun) -> Vec<String> {
-    assert_clean(&format!("{label} body"), &run.body, &run.fake);
-    for record in &run.audit {
-        assert_clean(&format!("{label} audit record"), record, &run.fake);
-    }
+/// One MCP-sourced failure through a real handler: every outward artifact passes
+/// [`assert_fault_outward`] for `upstream.error` (no fake marker, no internal vocabulary, the
+/// golden sentence plus a ref), the ref is an `mcp-` ref — ADOPTED from the failing call, not
+/// minted again — and it is the very ref on the one `MCP tools/call failed` line
+/// ([`assert_sealed_once`]), whose kind is `kind`. The model's tool messages are clean too.
+/// Returns the client's ref.
+fn assert_handler_run_clean(
+    label: &str,
+    run: &HandlerRun,
+    surface: Surface,
+    status: StatusCode,
+    kind: ToolFailureKind,
+) -> String {
     for message in &run.model_tool_messages {
         assert_clean(&format!("{label} model tool message"), message, &run.fake);
     }
-    let failed = failed_audit(run);
-    assert_eq!(
-        failed.len(),
-        1,
-        "{label}: one ResponseFailed audit: {:?}",
-        run.audit
-    );
-    // The body and the failure audit carry the same fatal sentence `McpTool` built — and the
-    // sentence is the whole of it (wire name, count, static summary, ref).
-    let sentence = regex::Regex::new(
-        r"mcp tool `[a-z_]+` failed 2 times: [^`(]*\(error ref mcp-[0-9a-f]{12}\)",
-    )
-    .expect("valid")
-    .find(&run.body)
-    .unwrap_or_else(|| panic!("{label}: no fatal sentence in the body: {}", run.body))
-    .as_str()
-    .to_string();
-    let tool = sentence
-        .split('`')
-        .nth(1)
-        .expect("the sentence names a tool");
-    assert!(
-        fatal_sentence(tool).find(&sentence).map(|m| m.as_str()) == Some(sentence.as_str()),
-        "{label}: the fatal sentence carries more than name, count, summary, ref: {sentence}"
+    let out = Outward {
+        status: run.status,
+        body: run.body.clone(),
+        audit: run.audit.clone(),
+    };
+    let markers = [
+        run.fake.path_marker.as_str(),
+        run.fake.token_marker.as_str(),
+    ];
+    let ref_id = assert_fault_outward(
+        label,
+        &out,
+        surface,
+        status,
+        "upstream.error",
+        true,
+        &markers,
     );
     assert!(
-        failed.iter().all(|record| record.contains(&sentence)),
-        "{label}: the failure audit does not carry the body's sentence `{sentence}`: {failed:?}"
+        ref_id.starts_with("mcp-"),
+        "{label}: an MCP failure keeps the client's ref, it is not sealed again: {ref_id}"
     );
-    let mut refs = ref_ids(&run.body);
-    refs.extend(failed.iter().flat_map(|record| ref_ids(record)));
+    let mut refs = vec![ref_id.clone()];
     refs.extend(run.model_tool_messages.iter().flat_map(|m| ref_ids(m)));
+    let mut ledger = SealLedger::new(&markers);
+    for model_ref in &refs[1..] {
+        ledger.also_logged(model_ref);
+    }
+    let line = ledger.sealed_once(&ref_id, "upstream.error");
+    assert_logged_kind(&line, kind);
     assert_log_correlates(&refs, &run.fake);
-    refs
+    ref_id
 }
 
 fn report_prompt_stream_body() -> serde_json::Value {
@@ -1723,20 +1726,13 @@ fn openai_body(stream: bool) -> serde_json::Value {
 async fn an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit() {
     guarded(async {
         let run = handler_run(&Failure::Gone, "/agent/stream", report_prompt_stream_body()).await;
-        assert_eq!(run.status, StatusCode::OK, "{}", run.body);
-        assert!(
-            run.body.contains("\"error\""),
-            "an SSE error frame: {}",
-            run.body
+        assert_handler_run_clean(
+            "/agent/stream",
+            &run,
+            Surface::SseFrame,
+            StatusCode::OK,
+            ToolFailureKind::Unreachable,
         );
-        assert!(run.body.contains("could not be reached"), "{}", run.body);
-        let refs = assert_handler_run_clean("/agent/stream", &run);
-        assert!(
-            !ref_ids(&run.body).is_empty(),
-            "the error frame names the ref: {}",
-            run.body
-        );
-        assert!(!refs.is_empty());
     })
     .await
 }
@@ -1745,14 +1741,13 @@ async fn an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit() {
 async fn an_unreachable_mcp_leaks_nothing_into_the_openai_error_object_or_audit() {
     guarded(async {
         let run = handler_run(&Failure::Gone, "/v1/chat/completions", openai_body(false)).await;
-        assert_eq!(run.status, StatusCode::BAD_GATEWAY, "{}", run.body);
-        let body: serde_json::Value = serde_json::from_str(&run.body).expect("OpenAI error JSON");
-        let message = body["error"]["message"]
-            .as_str()
-            .expect("an OpenAI error object");
-        assert!(message.contains("could not be reached"), "{message}");
-        assert!(!ref_ids(message).is_empty(), "{message}");
-        assert_handler_run_clean("/v1/chat/completions", &run);
+        assert_handler_run_clean(
+            "/v1/chat/completions",
+            &run,
+            Surface::OpenAiObject,
+            StatusCode::BAD_GATEWAY,
+            ToolFailureKind::Unreachable,
+        );
     })
     .await
 }
@@ -1761,10 +1756,13 @@ async fn an_unreachable_mcp_leaks_nothing_into_the_openai_error_object_or_audit(
 async fn an_unreachable_mcp_leaks_nothing_into_the_streamed_openai_error_or_audit() {
     guarded(async {
         let run = handler_run(&Failure::Gone, "/v1/chat/completions", openai_body(true)).await;
-        assert_eq!(run.status, StatusCode::OK, "{}", run.body);
-        assert!(run.body.contains("could not be reached"), "{}", run.body);
-        assert!(!ref_ids(&run.body).is_empty(), "{}", run.body);
-        assert_handler_run_clean("/v1/chat/completions stream", &run);
+        assert_handler_run_clean(
+            "/v1/chat/completions stream",
+            &run,
+            Surface::OpenAiStream,
+            StatusCode::OK,
+            ToolFailureKind::Unreachable,
+        );
     })
     .await
 }
@@ -1777,9 +1775,19 @@ async fn a_json_rpc_error_message_reaches_the_model_but_no_handler_artifact() {
             code: -32602,
             message,
         });
-        for (uri, body) in [
-            ("/agent/stream", report_prompt_stream_body()),
-            ("/v1/chat/completions", openai_body(false)),
+        for (uri, body, surface, status) in [
+            (
+                "/agent/stream",
+                report_prompt_stream_body(),
+                Surface::SseFrame,
+                StatusCode::OK,
+            ),
+            (
+                "/v1/chat/completions",
+                openai_body(false),
+                Surface::OpenAiObject,
+                StatusCode::BAD_GATEWAY,
+            ),
         ] {
             let run = handler_run(&failure, uri, body).await;
             assert!(
@@ -1807,12 +1815,13 @@ async fn a_json_rpc_error_message_reaches_the_model_but_no_handler_artifact() {
                 );
                 assert_clean(&format!("{uri} {label}"), text, &run.fake);
             }
-            assert!(
-                run.body.contains("reported an error"),
-                "{uri}: {}",
-                run.body
+            assert_handler_run_clean(
+                uri,
+                &run,
+                surface,
+                status,
+                ToolFailureKind::Protocol { code: -32602 },
             );
-            assert_eq!(failed_audit(&run).len(), 1, "{uri}: {:?}", run.audit);
         }
     })
     .await
@@ -1828,15 +1837,14 @@ async fn an_http_500_leaks_nothing_into_the_sse_error_frame_or_audit() {
             report_prompt_stream_body(),
         )
         .await;
-        assert_eq!(run.status, StatusCode::OK, "{}", run.body);
         assert!(run.fake.tool_calls() >= 2, "the 500s were really served");
-        assert!(
-            run.body.contains("failed with an error status"),
-            "{}",
-            run.body
+        assert_handler_run_clean(
+            "/agent/stream (500)",
+            &run,
+            Surface::SseFrame,
+            StatusCode::OK,
+            ToolFailureKind::ServerStatus { status: 500 },
         );
-        assert!(!ref_ids(&run.body).is_empty(), "{}", run.body);
-        assert_handler_run_clean("/agent/stream (500)", &run);
     })
     .await
 }
@@ -1863,8 +1871,13 @@ async fn a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls() {
         )
         .await;
         let elapsed = started.elapsed();
-        assert_eq!(run.status, StatusCode::BAD_GATEWAY, "{}", run.body);
-        assert!(run.body.contains("did not answer in time"), "{}", run.body);
+        assert_handler_run_clean(
+            "/v1/chat/completions (hung)",
+            &run,
+            Surface::OpenAiObject,
+            StatusCode::BAD_GATEWAY,
+            ToolFailureKind::Timeout,
+        );
         let rejected = &run.last_request_tool_messages;
         assert_eq!(
             rejected.len(),
@@ -1886,7 +1899,7 @@ async fn a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls() {
 
 /// A writer into a shared buffer, for a subscriber of one test's own.
 #[derive(Clone)]
-struct BufferWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct BufferWriter(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for BufferWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

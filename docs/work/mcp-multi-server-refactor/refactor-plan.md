@@ -291,6 +291,8 @@ pub fn seal(code: StableCode, detail: &dyn std::fmt::Display) -> ClientFault;
 
 `ref_id` 在最內層產生一次、一路帶出去，所以使用者回報的編號可以直接對到 server log 裡那一筆完整錯誤。`StableCode` 對應 [`codes.rs`](../../../src/server/codes.rs) 既有的常數，另加一個 `upstream.source_unavailable`。
 
+> **T3 實作後的實際形狀（2026-12-07，與上面的草圖不同之處）。** `ClientFault`、`StableCode`、`seal` 在 crate 根的 [`src/fault.rs`](../../../src/fault.rs)（`agent` 建構 fault，不能依賴 `server` 的 handler；唯一往 `server` 的邊是葉模組 `server::codes`）。`StableCode` 是 `codes.rs` 13 個常數的封閉 enum，用在 audit 的 `error_code`；`ClientFault` 與 `seal` 用的是更小的 `FaultCode`（`upstream.error`、`server.unavailable`、`server.internal`，第二輪加入），無損轉成 `StableCode`，其他 code 不能被 seal；`upstream.source_unavailable` **沒有加**（決定歸 T8，MCP 致命失敗維持 `upstream.error`）。除了 `seal` 還有第二個建構子 `ClientFault::from_tool_call(&ToolCallError)`：MCP 來源**沿用** `mcp_client` 已記 log 的 `mcp-` ref，不再記一次（`seal` 的 ref 是 `err-` 開頭，兩者一眼可分）。`AppError::BadGateway(String)` 換成 `AppError::Fault(ClientFault)`，不是 `Upstream`：status 由 code 決定（`upstream.error` 502、`server.unavailable` 503、`server.internal` 500），pipeline 建構失敗因此是 `500 server.internal`，不再是 502。`BadRequest`、`ServiceUnavailable` 留著，只放我們自己寫的文字；第二輪起它們與其他非 fault 的對外錯誤文字都是 `&'static str`（見 [`server.md`](../../reference/modules/server.md#對外錯誤邊界fault)）。`AgentError` 另有 `into_fault()`：`Mismatch` 封成 `server.internal`，`MissingArtifact`、`UnknownTool` 封成 `upstream.error`；`Orchestrator::run_emitting` 回 `Result<_, ClientFault>`，終端 `Error` 事件與回傳值是同一個 fault（同一個 ref）。`seal` 的 log 與 MCP 共用 `log_detail`（遮 URL、跳脫、限長）；LLM 錯誤記 `error_chain`（含 source）。另外兩件草圖沒寫到、實作時發現的：async-openai 自己會把 provider 回應本體原樣記 log（預設 filter 加 `async_openai=off`），以及 JSON extractor 的拒絕文字帶 serde 的型別名與 body 片段（改成每種拒絕一句固定文字）。
+
 ### 5.2 拓樸
 
 ```toml
@@ -754,13 +756,13 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 
 | # | 問題 | 在哪 | 影響 | 依據 | 修在 |
 |---|---|---|---|---|---|
-| B1 | MCP 連不上時，內部 URL（含路徑）被送給模型、HTTP client、audit | `main` | 內部端點外洩到 OpenRouter 與使用者端；URL 若帶 query string 憑證會一起漏 | 實測（附錄 A） | T1、T3（T1 已修 MCP 來源的三類出口，見表下） |
-| B2 | 同一條路徑在上游回非預期內容時，把 Rust 內部型別路徑送出去 | `main` | 資訊外洩，程度較輕 | 實測（附錄 A） | T1、T3（T1 已修 MCP 來源的三類出口，見表下） |
+| B1 | MCP 連不上時，內部 URL（含路徑）被送給模型、HTTP client、audit | `main` | 內部端點外洩到 OpenRouter 與使用者端；URL 若帶 query string 憑證會一起漏 | 實測（附錄 A） | T1、T3（已修，見表下 T01、T03 標記） |
+| B2 | 同一條路徑在上游回非預期內容時，把 Rust 內部型別路徑送出去 | `main` | 資訊外洩，程度較輕 | 實測（附錄 A） | T1、T3（已修，見表下 T01、T03 標記） |
 | B3 | 上游 MCP 重啟後，agent 的每次工具呼叫永久失敗，要重啟 agent | `main` | 上游每次部署都會造成 agent 中斷，直到有人發現並重啟 | 實測，真實 server（附錄 D） | T2 |
 | B4 | 工具呼叫沒有逾時，整輪也沒有 | `main` | 上游掛住時請求掛住 | 讀碼 | T1（工具呼叫逾時已修；整輪逾時未做，見表下） |
 | B5 | `/ready` 不看 MCP | `main` | B3、B4 發生時健康檢查仍然是綠的 | 讀碼 | T8 |
-| B6 | pipeline 建構錯誤與 LLM 錯誤用 `{e:#}` 放進 HTTP 回應本體（`handler.rs` 537、552、580、653、1423、1556） | `main` | 內部錯誤細節外洩；違反 FR-009 | 讀碼 | T3 |
-| B7 | audit 的 `error_code` 欄位裝的是錯誤訊息全文 | `main` | audit 含內部細節，違反 FR-007；欄位也無法拿來統計 | 讀碼 | T3 |
+| B6 | pipeline 建構錯誤與 LLM 錯誤用 `{e:#}` 放進 HTTP 回應本體（`handler.rs` 537、552、580、653、1423、1556） | `main` | 內部錯誤細節外洩；違反 FR-009 | 讀碼 | T3（已修，見表下 T03 標記） |
+| B7 | audit 的 `error_code` 欄位裝的是錯誤訊息全文 | `main` | audit 含內部細節，違反 FR-007；欄位也無法拿來統計 | 讀碼 | T3（已修，見表下 T03 標記） |
 | B8 | 上游廣告與內建同名的工具會被靜靜遮蔽；配預設的 `"*"` grant 會讓 fetcher 拿到內建的 chart sink | `main` | 上游可以靠取名字改變某個 stage 的能力。需要上游配合才會發生 | 讀碼 | T6 |
 | B9 | 開機完全取決於上游當下是否可用 | `main`（一台）、spike（兩台） | 上游故障期間 agent 無法重啟 | 讀碼 | T8 |
 | B10 | MCP 回 `is_error = true` 時 audit 仍記成功 | `main` | audit 的工具成功率不可信。`mcp-client.md` 已記錄 | 文件 | 範圍外 |
@@ -785,6 +787,12 @@ T02 標記（2026-12-07，證據在 [`implement-report.md`](implement-report.md#
 - **B3 已關閉**（rmcp 3.12.1，`reinit_on_expired_session(true)`）。測試：`cargo test --lib mcp_session_recovery`——`a_forgotten_session_is_re_established_and_the_next_call_succeeds`、`tools_list_recovers_after_a_forgotten_session_too`、`a_server_that_went_away_and_came_back_on_the_same_port_is_used_again`、`a_restart_during_a_call_fails_that_call_and_the_next_call_succeeds`、`a_re_handshake_that_never_answers_fails_as_session_lost`、`a_re_handshake_that_fails_reports_its_status_and_a_later_call_recovers`、`a_call_streaming_when_another_call_re_establishes_the_session_fails_as_session_lost`、`a_slow_call_on_the_old_session_fails_as_session_lost_when_another_call_re_establishes_it`；mutation T02-M1（關掉 `reinit_on_expired_session`）讓模組的八支全失敗（另有 `a_lost_session_leaks_nothing`、`the_default_log_filter_…`，共 10 支）。真的 datacenter-mcp：`examples/mcp_loopback_restart.rs`（同一個 client 在 server 被殺掉、同 port 重啟後列工具與呼叫都成功）。
 - **B19 已關閉**：`Cargo.toml` 的註解改成「client 版本不必與 server 相同」，依據同上的 example 與 `mcp_client::tests::connect_probes_server_discover_then_falls_back_to_the_initialize_handshake`（`ClientLifecycleMode::Auto` 對 0.17 式的 server 退回 `initialize`）。
 - T1 留給 T2 的 wedge 也關閉：`mcp_error_taint::one_hung_call_does_not_wedge_the_handle_after_the_upstream_recovers`、`more_hung_calls_than_the_in_flight_limit_do_not_wedge_the_handle`（取代 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers`；mutation T02-M2 讓兩支都失敗）。server 連取消都不回答時：header 前的 POST 由 client 立刻關掉（`stalled_posts_are_closed_by_the_client_even_when_the_server_stalls_cancellations`）；已開的 SSE 請求串流每 ≤ 5 秒放掉一條、server 恢復後全部放掉（`stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`，釘住 rmcp 的行為，不是我們的保證）。握手與 `tools/list` 整段在呼叫時限放棄（第三輪；對真的 server 只有這個界限有效：它在每條請求串流上送 keep-alive，read timeout 不會觸發）。
+
+T03 標記（2026-12-07，證據在 [`implement-report.md`](implement-report.md#t03-evidence)）：
+
+- **B1、B2 全部關閉**（T1 關了 MCP 來源，T3 關了其餘來源與型別面）：`AgentError::Capability`、`AgentEvent::Error`、`StreamFrame::Error`、`AppError::Fault` 都只裝 `ClientFault`（code + ref，沒有字串），由 `src/fault.rs`、`agent::payload`、`agent::events`、`server::error` 的成對 doctest 擋。MCP 來源的 handler 測試改用共用斷言：`mcp_error_taint::an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit`、`..._openai_error_object_or_audit`、`..._streamed_openai_error_or_audit`、`an_http_500_leaks_nothing_into_the_sse_error_frame_or_audit`、`a_json_rpc_error_message_reaches_the_model_but_no_handler_artifact`、`a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`（對外的 ref 是 `mcp-`，就是 `MCP tools/call failed` 那一行的 ref）。
+- **B6 已關閉**：pipeline 建構失敗（四個 selector 與 `/v1` 兩處）與 LLM 錯誤一律 `seal`。修法：`AppError::BadGateway(String)` → `AppError::Fault(ClientFault)`、`llm.rs` 九個建構點。測試：`fault_taint::every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing`（六個建構點）、`an_llm_http_500_with_a_hostile_body_leaks_nothing_and_cannot_forge_or_flood_the_log`、`an_llm_http_400_error_object_leaks_nothing`、`a_broken_llm_stream_frame_leaks_nothing`、`a_refused_llm_connection_leaks_nothing`（每支三個對外面：SSE frame、OpenAI 物件、OpenAI 串流），另有 prelude 與授權 audit 失敗（`a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing`、`a_failing_authorization_audit_is_server_unavailable_and_leaks_nothing`）、OpenAI middleware（`route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal`）、JSON 拒絕文字（`a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo`）。
+- **B7 已關閉**：`AuditEvent::ResponseFailed.error_code` 的型別是 `StableCode`。測試：`fault_taint::assert_fault_outward`（每支汙點測試：值屬於 `StableCode::ALL` 且等於預期 code）、`every_authored_code_keeps_its_status_through_the_router`（`authz.insufficient`）。
 
 B3 值得單獨確認一次：我測的是本機那支 2026-06-26 建的執行檔，行為由 `LocalSessionManager` 決定，線上版本的原始碼（`~/datacenter-mcp/src/main.rs`）也是這樣寫的。但線上是否曾經有人因為這個重啟過 agent，我不知道。如果有，那就是它。
 

@@ -433,11 +433,22 @@ pub struct ErrorRef(String);
 
 impl ErrorRef {
     fn generate() -> Self {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        Self(format!("mcp-{}", &id[..12]))
+        Self::with_prefix("mcp")
     }
 
-    /// The id as text (`mcp-` followed by 12 hex digits).
+    /// A fresh ref for a fault that did not start as a [`ToolCallError`]: `err-` followed by 12
+    /// hex digits. Only [`crate::fault::seal`] calls it; a tool-call failure keeps the ref its
+    /// [`ToolCallError`] was born with.
+    pub(crate) fn generate_sealed() -> Self {
+        Self::with_prefix("err")
+    }
+
+    fn with_prefix(prefix: &str) -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self(format!("{prefix}-{}", &id[..12]))
+    }
+
+    /// The id as text (`mcp-` or `err-`, followed by 12 hex digits).
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1062,8 +1073,9 @@ fn fail(
 }
 
 /// An error and its `source()` chain as one line, skipping a source whose text the line
-/// already contains (rmcp's `Display` impls often embed their inner error).
-fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+/// already contains (rmcp's `Display` impls often embed their inner error). Shared with the LLM
+/// adapter, whose async-openai errors keep the root cause (`Connection refused`) in a source.
+pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut line = err.to_string();
     if let Some(source) = err.source() {
         append_sources(&mut line, source);
@@ -1116,7 +1128,10 @@ fn is_unsafe_char(c: char) -> bool {
 }
 
 /// The logged form of an error chain: see [`log_safe`], capped at [`LOG_DETAIL_MAX_CHARS`].
-fn log_detail(raw: &str) -> String {
+///
+/// Shared with [`crate::fault::seal`]: every error detail this crate logs, whatever its source,
+/// goes through this one function.
+pub(crate) fn log_detail(raw: &str) -> String {
     log_safe(raw, LOG_DETAIL_MAX_CHARS)
 }
 

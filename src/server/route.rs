@@ -34,10 +34,12 @@ use tower_http::trace::TraceLayer;
 use std::sync::Arc;
 
 use super::auth::{require_bearer, require_bearer_openai};
+use super::error::fault_status;
 use super::handler;
 use super::identity;
 use super::rate_limit::{self, ErrorFamily, GlobalBurstLimiter, PerActorBurstLimiter};
 use super::{openai, AppState};
+use crate::fault::{seal, FaultCode};
 use crate::runtime::audit::{AuditSink, TracingAuditSink};
 
 /// Convert a middleware error on the OpenAI sub-router into the OpenAI **error envelope**
@@ -46,26 +48,25 @@ use crate::runtime::audit::{AuditSink, TracingAuditSink};
 /// the [`tower::timeout`] layer → `504`; any other error maps to `500`. Both are `server_error`, the
 /// same `type` the handler uses for its own 5xx (see [`openai::error_type_for_status`]).
 async fn handle_openai_middleware_error(err: BoxError) -> Response {
-    let (status, message) = if err.is::<tower::timeout::error::Elapsed>() {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            format!(
-                "request timed out after {}s",
-                OPENAI_REQUEST_TIMEOUT.as_secs()
-            ),
+    if err.is::<tower::timeout::error::Elapsed>() {
+        let status = StatusCode::GATEWAY_TIMEOUT;
+        return (
+            status,
+            Json(openai::OpenAiErrorBody::new(
+                openai::error_type_for_status(status.as_u16()),
+                OPENAI_TIMEOUT_MESSAGE,
+            )),
         )
-    } else {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("internal error: {err}"),
-        )
-    };
+            .into_response();
+    }
+    // Any other middleware error is internal: its text is logged under a ref, never served.
+    let fault = seal(
+        FaultCode::ServerInternal,
+        &format!("openai middleware: {err}"),
+    );
     (
-        status,
-        Json(openai::OpenAiErrorBody::new(
-            openai::error_type_for_status(status.as_u16()),
-            message,
-        )),
+        fault_status(fault.code()),
+        Json(openai::OpenAiErrorBody::from_fault(&fault)),
     )
         .into_response()
 }
@@ -81,7 +82,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// multi-stage sub-agent pipeline before it can return a `chat.completion`, which routinely runs
 /// past the standard 120 s and would otherwise be cut off as an empty `504` (finding #1). Streaming
 /// responses return their SSE handle promptly, so the request timeout never bites them either way.
-const OPENAI_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The one source of the `/v1` request timeout: both the layer's [`Duration`] and the client
+/// sentence are built from it at compile time, so they cannot disagree and nothing is formatted
+/// at run time.
+macro_rules! openai_request_timeout_secs {
+    () => {
+        600
+    };
+}
+
+const OPENAI_REQUEST_TIMEOUT: Duration = Duration::from_secs(openai_request_timeout_secs!());
+
+/// The `504` sentence of a `/v1` request timeout.
+const OPENAI_TIMEOUT_MESSAGE: &str = concat!(
+    "request timed out after ",
+    openai_request_timeout_secs!(),
+    "s"
+);
 
 pub fn build_router(state: AppState) -> Router {
     // Cross-cutting middleware shared by every route. The per-request timeout is applied per group
@@ -336,9 +353,50 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .expect("timeout body must be JSON (the OpenAI error envelope)");
         assert_eq!(v["error"]["type"], "server_error");
+        assert_eq!(v["error"]["code"], crate::server::codes::SERVER_UNAVAILABLE);
         assert!(
             v["error"]["message"].is_string(),
             "envelope must carry a message string, got {v}"
+        );
+    }
+
+    /// Any other middleware error on the OpenAI sub-router is internal: its text (here a URL with
+    /// a marker) is sealed — logged once under a ref — and the client gets `500 server.internal`,
+    /// the fixed sentence and that ref.
+    #[tokio::test]
+    async fn an_openai_middleware_internal_error_is_sealed_as_server_internal() {
+        use crate::fault_taint::{
+            assert_fault_outward, assert_sealed_once, marker, Outward, Surface,
+        };
+        crate::test_support::install_tracing_capture();
+        let secret = marker("middleware");
+        let err: BoxError = Box::new(std::io::Error::other(format!(
+            "layer {secret} exploded at http://internal.example/{secret}"
+        )));
+        let resp = handle_openai_middleware_error(err).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let out = Outward {
+            status,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
+            audit: Vec::new(),
+        };
+        let ref_id = assert_fault_outward(
+            "openai middleware",
+            &out,
+            Surface::OpenAiObject,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server.internal",
+            false,
+            &[secret.as_str()],
+        );
+        let line = assert_sealed_once(&ref_id, "server.internal", &[secret.as_str()]);
+        assert!(line.contains(&secret), "the detail is logged: {line}");
+        assert!(
+            !line.contains("internal.example"),
+            "the URL is redacted: {line}"
         );
     }
 

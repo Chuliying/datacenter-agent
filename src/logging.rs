@@ -28,16 +28,25 @@
 //! initialized as client". A failed tool call is still logged by `mcp_client` itself, once, as
 //! `MCP tools/call failed` with the error chain (URLs redacted) and the error ref; a failed
 //! handshake is the `connect_http` error.
+//!
+//! async-openai logs provider text itself: a 5xx is logged at WARN as `Server error: {status} -
+//! {body}` (the raw response body, client.rs), and an undecodable body at ERROR as `failed
+//! deserialization of: {body}` (error.rs). A hostile or misbehaving provider can put anything in
+//! that body — a forged log line, a multi-megabyte page. So the default filter turns
+//! `async_openai` off too. A failed LLM call is still logged once, sanitized and capped, by
+//! [`crate::fault::seal`] (`client fault sealed`, with the error ref the client was given).
 
 /// The `EnvFilter` directives `src/main.rs` uses when `RUST_LOG` is not set: `debug` is the
 /// binary's `--debug` flag.
 ///
 /// Enforced by `mcp_error_taint::the_default_log_filter_keeps_the_endpoint_out_of_every_log_line`,
-/// which drives the MCP failure modes under exactly these directives.
+/// which drives the MCP failure modes under exactly these directives, and by
+/// `fault_taint::the_default_log_filter_keeps_provider_text_out_of_the_log`, which drives the LLM
+/// failure modes under them.
 pub fn default_log_directives(debug: bool) -> &'static str {
     if debug {
-        "datacenter_agent=debug,tower_http=debug,axum=debug,info,hyper=warn,h2=warn,rustls=warn,rmcp=off"
+        "datacenter_agent=debug,tower_http=debug,axum=debug,info,hyper=warn,h2=warn,rustls=warn,rmcp=off,async_openai=off"
     } else {
-        "info,hyper=warn,h2=warn,rustls=warn,rmcp=off"
+        "info,hyper=warn,h2=warn,rustls=warn,rmcp=off,async_openai=off"
     }
 }

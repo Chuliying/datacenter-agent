@@ -17,6 +17,7 @@ use super::llm_normalizer::LlmInputNormalizer;
 use super::memory::context::build_filtered_session_memory_context;
 use super::memory::store::{SessionMemoryScope, SessionMemoryStore, SessionMemoryTurn};
 use super::schema::{AgentTurnFrame, AgentTurnInput, NormalizedInput};
+use crate::fault::{seal, ClientFault, FaultCode};
 use crate::llm_connector::{self, LlmEvent};
 use crate::mcp_client::McpHandle;
 use crate::model::GenerationConfig;
@@ -50,8 +51,8 @@ pub enum AgentTurnOutcome {
     },
     /// Request/upstream error.
     Error {
-        /// Stable error code.
-        code: String,
+        /// Stable error code (authored: a runtime code constant).
+        code: &'static str,
         /// HTTP-ish status for host mapping.
         status: u16,
     },
@@ -70,8 +71,8 @@ pub enum AgentTurnOutcome {
 pub enum StreamPlan {
     /// Pre-stream error (e.g. invalid prompt). Audit already written.
     Error {
-        /// Stable error code.
-        code: String,
+        /// Stable error code (authored: a runtime code constant, never failure text).
+        code: &'static str,
         /// HTTP-ish status for host mapping.
         status: u16,
     },
@@ -120,11 +121,27 @@ pub enum TurnEvent {
     Clear,
     /// Stream finished cleanly.
     Done,
-    /// Terminal error.
-    Error {
-        /// Error code/message.
-        data: String,
+    /// The prelude rejected the input (e.g. an empty prompt): an authored runtime code.
+    Rejected {
+        /// Runtime code constant (`input_required`, `input_too_long`, …).
+        code: &'static str,
     },
+    /// Terminal failure of the agent stream, sealed: only its code and error ref go outward. It
+    /// holds no text, so the port's error text cannot be emitted:
+    ///
+    /// ```compile_fail
+    /// use datacenter_agent::runtime::turn::TurnEvent;
+    /// let _ = TurnEvent::Error(String::from("upstream said: secret"));
+    /// ```
+    ///
+    /// Control — a sealed fault compiles:
+    ///
+    /// ```
+    /// use datacenter_agent::fault::{seal, FaultCode};
+    /// use datacenter_agent::runtime::turn::TurnEvent;
+    /// let _ = TurnEvent::Error(seal(FaultCode::UpstreamError, &"detail"));
+    /// ```
+    Error(ClientFault),
 }
 
 /// Injected event sink. REST passes a no-op; streaming pushes to SSE.
@@ -212,7 +229,7 @@ pub async fn run_agent_turn(
 ) -> RuntimeResult<AgentTurnOutcome> {
     match plan_stream_turn(input, audit_ctx, deps).await? {
         StreamPlan::Error { code, status } => {
-            (deps.emit)(TurnEvent::Error { data: code.clone() });
+            (deps.emit)(TurnEvent::Rejected { code });
             Ok(AgentTurnOutcome::Error { code, status })
         }
         StreamPlan::Refused { reason, copy } => {
@@ -282,7 +299,7 @@ pub async fn plan_stream_turn(
             )
             .await?;
         return Ok(StreamPlan::Error {
-            code: runtime_error_code(&err).to_string(),
+            code: runtime_error_code(&err),
             status: 400,
         });
     }
@@ -452,18 +469,22 @@ async fn stream_agent_response(
                 // completed (parity with TS source + spec-05 error table).
                 // Partial output is salvaged only on a clean stream truncation
                 // (the stream ends with no Done/Error frame, handled below).
-                (deps.emit)(TurnEvent::Error { data: data.clone() });
+                // The port's error text is internal: seal it (logged once under a ref) and send
+                // the client only the code's sentence plus that ref.
+                let fault = seal(FaultCode::UpstreamError, &data);
+                let error_code = fault.code().into();
+                (deps.emit)(TurnEvent::Error(fault));
                 deps.audit
                     .write(
                         audit_ctx,
                         AuditEvent::ResponseFailed {
-                            error_code: data,
+                            error_code,
                             duration_ms: started.elapsed().as_millis() as u64,
                         },
                     )
                     .await?;
                 return Ok(AgentTurnOutcome::Error {
-                    code: "upstream_error".to_string(),
+                    code: "upstream_error",
                     status: 502,
                 });
             }
@@ -1417,7 +1438,7 @@ mod tests {
         assert_eq!(
             outcome,
             AgentTurnOutcome::Error {
-                code: "input_required".into(),
+                code: "input_required",
                 status: 400,
             }
         );
@@ -1470,7 +1491,7 @@ mod tests {
             assert_eq!(
                 outcome,
                 AgentTurnOutcome::Error {
-                    code: "upstream_error".into(),
+                    code: "upstream_error",
                     status: 502,
                 }
             );
@@ -1835,6 +1856,34 @@ mod tests {
             .iter()
             .any(|event| matches!(event, TurnEvent::Token { data } if data == "hello")));
         assert_eq!(events.last(), Some(&TurnEvent::Done));
+    }
+
+    /// The port's error text never becomes an event: the terminal event is the sealed
+    /// `upstream.error` fault, and a prelude rejection is the authored runtime code.
+    #[tokio::test]
+    async fn an_upstream_error_frame_emits_the_sealed_fault_and_a_rejection_its_code() {
+        let events = emit_sequence_for(
+            turn_input("營收 收入 賺多少"),
+            vec![AgentTurnFrame::Error {
+                data: "upstream said: secret-turn-4f1a".into(),
+            }],
+        )
+        .await;
+        match events.last() {
+            Some(TurnEvent::Error(fault)) => {
+                assert_eq!(fault.code(), FaultCode::UpstreamError);
+                assert!(!format!("{fault:?}").contains("secret-turn-4f1a"));
+            }
+            other => panic!("expected the sealed terminal error, got {other:?}"),
+        }
+
+        let events = emit_sequence_for(turn_input("   "), Vec::new()).await;
+        assert_eq!(
+            events,
+            vec![TurnEvent::Rejected {
+                code: "input_required"
+            }]
+        );
     }
 
     #[tokio::test]

@@ -20,9 +20,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   U+061C, U+200B–U+200F, U+2028–U+202E, U+2060–U+2069, U+FEFF, U+E0000–U+E007F; nothing else)
   replaced by spaces, capped at 500 chars. The full chain, URLs redacted and the same characters
   escaped, is logged once in `mcp_client` under the same ref.
-- **Client-visible change: MCP failure text is now a fixed sentence plus an error ref** (for
-  example `… the data server could not be reached (error ref mcp-…)`) instead of the raw error
-  chain. Anything matching on the old message text must match on the ref or the sentence instead.
+- **No internal error text reaches a client or the audit record, whatever failed.** Beyond MCP,
+  an LLM failure (the provider's HTTP error body, an undecodable stream frame, a refused
+  connection with the provider URL and its query), a pipeline-construction failure (`anyhow`
+  chains naming headers and tools), a runtime-prelude or authorization-audit failure (the audit
+  sink's error, e.g. a DSN) and a malformed request body (serde's `expected struct
+  AgentRequest` and body fragments) used to be sent as text in the HTTP body, the SSE `error`
+  frame or the OpenAI error object, and the error text was written into the audit record's
+  `error_code`. Every such failure is now sealed (`fault::seal`): logged once — URLs redacted,
+  control characters escaped, length capped — under an error ref, and only a stable code, that
+  code's fixed sentence and the ref go out. `ResponseFailed.error_code` holds the stable code
+  only (`upstream.error`, `server.internal`, `authz.insufficient`).
+- **Client-visible change: error text is now a fixed sentence per code plus an error ref.** The
+  SSE `error` frame is `{"event":"error","data":"<sentence> (error ref <ref>)","code":"<code>"}`
+  and `code` is always present; the OpenAI `message` and the standard envelope's `error` are the
+  same sentence plus ref. An MCP failure keeps the ref minted by the MCP client (`mcp-…`); other
+  failures get an `err-…` ref. Anything matching on the old message text must match on `code`
+  instead. The model still gets the per-kind MCP sentence (`… could not be reached …`).
+- **Client-visible change: wiring failures are `500 server.internal`, not `502`.** On
+  `/v1/chat/completions` a pipeline-construction failure, an unknown pipeline, a stage handed a
+  payload it does not accept, a run that ends without a final result and a pipeline task panic
+  were `502 upstream_error`; they are now `500 server_error` / `server.internal`. On the SSE
+  routes a construction failure is `500 server.internal` (was `502 upstream.error`). LLM and MCP
+  failures stay `502 upstream.error`. A middleware error on the OpenAI sub-router other than the
+  request timeout is now `500 server.internal` (was `server.unavailable`); the timeout stays
+  `504`.
+- **The binary's default log filter turns off async-openai's own logs** (`async_openai=off`):
+  it logged a provider's 5xx body raw at WARN and an undecodable body at ERROR, so a provider
+  could forge log lines or flood the log. The failure is still logged once, sealed.
+- **An `/agent/stream` stage failure whose `error` event the bounded channel dropped is still
+  delivered** — the run's own result is now checked after the channel closes — and a
+  pipeline-construction failure on the SSE routes is now audited as `ResponseFailed`, like on
+  `/v1`. On the SSE routes a pipeline task panic and a run that ends without a final result now
+  end the stream with one `error` frame (`server.internal`) and one `ResponseFailed` audit; before,
+  a run without a final result ended the stream with neither.
+- **Client-visible change: the `503` for `RUNTIME_ENABLED=false` on the SSE routes no longer names
+  the route** (`… ; this route requires the runtime`).
 - **The MCP connect log field `url=` is now `endpoint=` and carries the origin only**
   (`scheme://host:port`), not the path or query.
 - **The agent recovers when the MCP server restarts.** With rmcp 0.17, the first `404` for the

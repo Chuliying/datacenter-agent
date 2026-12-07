@@ -229,18 +229,21 @@ GenerationConfig + discovered MCP tool schemas
 
 | Source | Mapping |
 |---|---|
-| `AppError::BadRequest` | 400 + `{ "error": ... }` |
-| `AppError::BadGateway` | 502 + error body |
-| `AppError::ServiceUnavailable` | 503 + error body |
+| `AppError::BadRequest` | 400 + `{ "error": <固定文字>, "code": "request.invalid" }`（文字是 `&'static str`） |
+| `AppError::ServiceUnavailable` | 503 + `{ "error": <固定文字>, "code": "server.unavailable" }`（文字是 `&'static str`） |
+| `AppError::Fault(ClientFault)` | status 由 code 決定（`upstream.error` 502、`server.unavailable` 503、`server.internal` 500，三值窮舉）+ `{ "error": "<固定句子> (error ref <ref>)", "code": <code> }` |
 | auth rejection（standard 群） | 418 + error body，繞過 `AppError` |
 | auth rejection（OpenAI 群） | 401 + OpenAI error envelope（`require_bearer_openai`） |
 | 未匹配路徑 | 404、空 body、與 Authorization 無關（outer fallback，見 §2.1） |
 | timeout before Response | 504（standard 空 body；OpenAI + envelope） |
-| runtime `InputRequired/InputTooLong` | 400 |
-| runtime `Upstream` | 502 |
-| other runtime errors | 503 |
+| runtime `InputRequired/InputTooLong`（prelude 的 `StreamPlan::Error`） | 400；`error`／`message` 是 runtime code 常數（`input_required`、`input_too_long`），`code` 是 `request.invalid` |
+| prelude 的其他 runtime error（audit sink、normalizer、pipeline contract……，含 `Upstream`） | sealed `server.unavailable`，503。`RuntimeError::Upstream` 只由 eval runner（CLI）產生，HTTP 路由沒有把它對到 502 的路徑 |
 
-完整 upstream error chain 目前可能進 502 body或 SSE error frame；這是現況，不是建議的安全目標。
+對外產物（回應本體、SSE `error` frame、OpenAI error 物件、audit `error_code`）只帶 stable code 與
+我們寫的固定文字。**sealed fault**（上表 `AppError::Fault` 與串流的 `error` frame／error 物件）的文字
+恰好是 code 的固定句子加 error ref，完整錯誤鏈只在 server log 以同一個 ref 記一筆（`fault::seal`，MCP
+來源時是 `mcp_client` 的那一筆）；其他列沒有 ref，帶的是各自的固定句子或 code 常數，由這些出口只收
+`&'static str` 的型別強制。見 [server · 對外錯誤邊界](../modules/server.md#對外錯誤邊界fault)。
 
 ## 8. Eval contract
 

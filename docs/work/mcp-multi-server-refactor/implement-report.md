@@ -717,3 +717,348 @@ T01 的 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_rec
 - 上游同時卡住 SSE 回應串流又不回 `notifications/cancelled` 時，被放棄的串流每 5 秒釋放一條，期間開著的數量沒有上限（handle 不會卡死）。T08 的 supervisor 設計時一併評估。
 - `src/main.rs` 是否真的使用 `logging::default_log_directives`、是否把 config 的時限傳進 `connect_http`，沒有測試：歸 T05。
 - `McpHandle::list_openrouter_tools` 仍回 `anyhow::Result`：歸 T06。
+
+## T03-EVIDENCE
+
+基底：`d97f20e`（T02），2026-12-07。執行者回報；編排者複跑與 reviewer 審查另記。設計與它和草圖的出入見 [`refactor-plan.md` §5.1 的 T3 註記](refactor-plan.md#51-兩道錯誤邊界)；不變量表在 [`server.md`](../../reference/modules/server.md#對外錯誤邊界fault)。
+
+**RED（改之前就失敗的紀錄）。** 先只加 `src/fault.rs`（未接線）與 `src/fault_taint.rs`，在 T02 的行為上跑 `cargo test --offline --lib fault_taint`：**6/6 失敗**。
+
+- `a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing`：`/agent/stream` 回 `{"error":"runtime prelude: audit sink failed: postgres://audit:<識別字串>@…","code":"server.unavailable"}`——DSN 連同密碼進了回應本體。
+- `every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing`：回 `502` 與 `{"error":"build report LLM: build streaming stage LLM: invalid OPENROUTER_APP_TITLE header value: …","code":"upstream.error"}`。
+- `a_broken_llm_stream_frame_leaks_nothing`、`an_llm_http_400_error_object_leaks_nothing`、`a_refused_llm_connection_leaks_nothing`、`an_llm_http_500_with_a_hostile_body_leaks_nothing_and_cannot_forge_or_flood_the_log`：SSE `error` frame 的 `data` 是 `"capability error: open chat stream: …"`，帶著 provider URL（路徑與 `token` query 的識別字串）、provider 回應本體，500 那支連同本體裡換行後偽造的 log 行。
+- 後加的三支在「把那一處改回去」時失敗（等同 RED，記在變異表）：`a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo`（M11）、`the_default_log_filter_keeps_provider_text_out_of_the_log`（M12）、`a_failing_authorization_audit_is_server_unavailable_and_leaks_nothing`（M13）、`route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal`（M14）。
+
+原始輸出：`/private/tmp/claude-502/s/018652824837/scratchpad/t3/red-fault-taint.txt`（沙箱 scratch，不版控）。
+
+**建構點表**（非測試程式碼裡建構 `ClientFault` 的每一處；`seal` 記一筆 log 並產生 `err-` ref，`from_tool_call` 沿用 MCP 的 `mcp-` ref）：
+
+| 檔案 | 建構點 | code | 數量 |
+|---|---|---|---|
+| `src/agent/llm.rs` | async-openai message builder、request builder | `server.internal` | 2 |
+| `src/agent/llm.rs` | `chat completion`、沒有 choice、`open chat stream`、`chat stream frame`、截斷、內容過濾、串流無結束 | `upstream.error` | 7 |
+| `src/agent/engine.rs` | 未知 pipeline（`run`、`run_emitting`） | `server.internal` | 2 |
+| `src/agent/payload.rs` | `into_fault`：`Mismatch` | `server.internal` | 1 |
+| `src/agent/payload.rs` | `into_fault`：`MissingArtifact`／`UnknownTool`；stage 步數用完 | `upstream.error` | 2 |
+| `src/agent/tools.rs` | `McpTool` 第二次失敗（`ClientFault::from_tool_call`，不記 log、不產生新 ref） | `upstream.error` | 1 |
+| `src/server/handler.rs` | 四個 pipeline selector（`select_agent_pipeline` 兩處、`select_ss_chat_pipeline`、`select_ss_report_pipeline`）、`/v1` 建構兩處（buffered、stream） | `server.internal` | 6 |
+| `src/server/handler.rs` | `resolve_outcome`（結束時不是 `Final`）、pipeline task panic（SSE、`/v1` buffered、`/v1` stream） | `server.internal` | 4 |
+| `src/server/handler.rs` | runtime prelude 失敗（SSE 群、`/v1`）、`PermissionDegraded` audit 寫入失敗（SSE 群、`/v1`） | `server.unavailable` | 4 |
+| `src/server/route.rs` | OpenAI sub-router 的非逾時 middleware 錯誤 | `server.internal` | 1 |
+| `src/runtime/turn.rs` | `run_agent_turn` 收到 port 的 `Error` frame（`TurnEvent::Error` 的 `data`） | `upstream.error` | 1 |
+
+各 code 合計：`server.internal` 16、`upstream.error` 11（其中 1 個是 `from_tool_call`）、`server.unavailable` 4；共 31。其餘 10 個 stable code（`auth.*`、`identity.*`、`authz.insufficient`、`rate_limit.*`、`request.invalid`）的文字是我們自己寫的常數，不經 `seal`。
+
+**對外產物表**：
+
+| 產物 | T03 之前 | 現在 | 型別擋還是測試擋 |
+|---|---|---|---|
+| HTTP 回應本體（標準 envelope `{"error","code"}`） | `AppError::BadGateway(format!("{e:#}"))`、`ServiceUnavailable(format!("runtime prelude: {e}"))`、`BadRequest(format!("invalid json: {rej}"))` | `AppError::Fault(ClientFault)` → `ErrorBody::from_fault`；`BadRequest`／`ServiceUnavailable` 只剩自寫文字 | `Fault` 型別擋（doctest）；`BadRequest`／`ServiceUnavailable` 還是 `String`，由測試擋（M1、M11、M13 被殺） |
+| SSE `error` frame | `StreamFrame::Error { data: String, code: String }`，`data` 是 `AgentError` 的 `Display` | `StreamFrame::Error(ClientFault)`，序列化成 `data`（句子 + ref）與 `code` | 型別擋（M2 編譯失敗 E0308） |
+| OpenAI error 物件（非串流與串流） | `openai_error(…, format!(…))`、`OpenAiErrorBody::new(ERR_UPSTREAM, message)` | `openai_fault(&fault)`／`OpenAiErrorBody::from_fault` | `OpenAiErrorBody::new` 仍收 `String`，由測試擋（M3、M14、M15 被殺） |
+| audit `ResponseFailed.error_code` | `String`，裝的是訊息全文 | `StableCode` | 型別擋（M4 編譯失敗 E0308）；序列化的值由測試擋（M9 被殺） |
+| `TurnEvent::Error.data`（`run_agent_turn`，目前沒有線上呼叫者） | port 的錯誤文字 | `fault.client_message()` | 呼叫點擋（`TurnEvent` 仍是 `String`），沒有測試，見「沒有涵蓋」 |
+
+**編譯期 doctest**（每個 `compile_fail` 都暫時改成一般 doctest 跑過一次，確認在那一行失敗；runner 在 repo 外，跑完從備份還原並 `touch`）：
+
+| 位置 | 擋住的寫法 | 改成一般 doctest 時的錯誤 |
+|---|---|---|
+| `src/fault.rs:173` | `ClientFault { code, ref_id }` | E0451（欄位私有） |
+| `src/fault.rs:194` | `ClientFault::new(code, text)` | E0599 |
+| `src/fault.rs:215` | `ClientFault::default()` | E0599 |
+| `src/fault.rs:236` | `text.into()`（`From<String>`） | E0277 |
+| `src/fault.rs:257` | 從 `anyhow::Result` 用 `?` | E0277（`?` couldn't convert the error to `ClientFault`） |
+| `src/fault.rs:278` | `anyhow::Error::from(fault)` | E0277（沒有 `std::error::Error`） |
+| `src/fault.rs:299` | `format!("{}", fault)` | E0277（沒有 `Display`） |
+| `src/agent/payload.rs:295` | `AgentError::Capability(detail)`，`detail: String` | E0308 |
+| `src/agent/events.rs:160` | `AgentEvent::Error { message: detail }` | E0559 |
+| `src/server/error.rs:71` | `AppError::Fault(format!("{err:#}"))` | E0308 |
+
+每個都有一個會編譯的對照組（同一位置的下一個 doctest）。輸出：`/private/tmp/claude-502/s/018652824837/scratchpad/t3/doctest-flips.txt`。
+
+**每個會產生的 stable code 的 handler 測試**（斷言 HTTP 狀態與 `code`，串流斷言 frame）：
+
+| code | 測試 |
+|---|---|
+| `auth.service_token_invalid` | `fault_taint::every_authored_code_keeps_its_status_through_the_router`（`/agent/stream` 418、`/v1` 401）；`auth::tests::openai_unauthorized_is_401_with_openai_envelope` |
+| `identity.header_missing`、`identity.token_refreshable`、`identity.token_terminal`、`identity.upstream_unavailable`、`identity.upstream_conflict` | `identity::tests::identity_middleware_distinguishes_missing_unauthorized_and_unavailable`（六種，狀態 + code）；`identity_uses_openai_error_envelope_for_v1_paths`、`v1_upstream_unavailable_uses_server_error_type`；`route::tests::identity_layer_only_covers_prompt_routes_and_returns_distinct_codes`（header 缺失，兩群） |
+| `authz.insufficient` | `fault_taint::every_authored_code_keeps_its_status_through_the_router`（`/ss-chat/stream` 200 + `{"event":"refusal","code":"authz.insufficient"}`、`/v1` 200 + `x_refusal_code`，audit `error_code` 屬於 stable code 集合） |
+| `rate_limit.global` | `rate_limit::tests::ac015_429_body_is_pinned_per_route_family`（兩群，本 task 補上 `code` 斷言） |
+| `rate_limit.actor` | `rate_limit::tests::per_actor_limiter_runs_after_identity_on_the_real_router` |
+| `request.invalid` | `fault_taint::a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo`（六種，400／415）、`every_authored_code_keeps_its_status_through_the_router`（prelude 拒空 prompt，400） |
+| `upstream.error` | `fault_taint` 的四支 LLM 測試（各三個面：SSE 200、`/v1` 502、`/v1` 串流 200）；`mcp_error_taint` 的六支 handler 測試 |
+| `server.unavailable` | `fault_taint::a_failing_audit_sink_…`、`a_failing_authorization_audit_…`（503）、`every_authored_code_…`（runtime 關閉，503）；`route::tests::openai_timeout_returns_openai_error_envelope`（504，本 task 補上 `code` 斷言） |
+| `server.internal` | `fault_taint::every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing`（六個建構點，500）；`route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal`（500）；`rate_limit::tests::the_per_actor_limiter_without_an_identity_answers_server_internal`（503，自寫文字，見偏離） |
+
+audit 的 `error_code` 在每支汙點測試由 `assert_fault_outward` 對 `StableCode::ALL`（即 `codes.rs` 的集合）比對，不是逐測試寫死字面值；字面值只在 `fault::tests::the_wire_strings_are_exactly_the_documented_ones` 寫一次。
+
+**變異**（原地套用、跑 `cargo test --offline --lib`（全部 lib 測試）、從備份還原並 `touch`；runner `/private/tmp/claude-502/s/018652824837/scratchpad/t3/mutate.py`，輸出 `mutations.txt` 同目錄）。M1–M10 是 DoD 要求的；M11–M16 是本 task 另加的（M11–M14 同時是後加測試的 RED）：
+
+| 變異 | 改法 | 結果 / 抓到的測試 |
+|---|---|---|
+| M1 HTTP 本體 | `/agent/stream` prelude 失敗改回 `AppError::ServiceUnavailable(format!("runtime prelude: {e:#}"))` | KILLED：`fault_taint::a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing` |
+| M2 SSE frame | `insight_frames` 改成 `StreamFrame::Error(format!("{fault:#?}"))` | KILLED：編譯失敗 E0308（`StreamFrame::Error` 只收 `ClientFault`）。header 送出後沒有任何文字能到 frame，所以沒有能編譯的「改回原樣」 |
+| M3 OpenAI 物件 | `/v1` prelude 失敗改回 `openai_error(503, ERR_SERVER, format!("runtime prelude: {e:#}"))` | KILLED：`a_failing_audit_sink_fails_the_prelude_…` |
+| M4 audit | SSE 結尾的 `ResponseFailed { error_code: format!("{fault:#?}") }` | KILLED：編譯失敗 E0308（`error_code: StableCode`） |
+| M5 `seal` 不記 log | 拿掉 `tracing::warn!` | KILLED：9 支（`fault_taint` 八支、`route::tests::an_openai_middleware_…`） |
+| M6 `seal` 記原文 | `detail = %format!("{detail:#}")`（不經 `log_detail`） | KILLED：7 支，含 `an_llm_http_500_with_a_hostile_body_…`（偽造的行）、`a_refused_llm_connection_…`（URL 沒遮）、`a_failing_audit_sink_…`（DSN 沒遮）、`the_default_log_filter_…`、`route::tests::an_openai_middleware_…`（URL 沒遮）。偽造的行進了共用的 log 擷取，連帶讓檢查「沒有偽造的行」的 `mcp_error_taint::an_is_error_result_is_ok_with_one_warning_and_no_forged_line` 與已知偶發的 `per_actor_rejection_…` 也失敗 |
+| M7 MCP 路徑產生第二個 ref | `McpTool` 改成 `seal(UpstreamError, &format!("{:?}", e))` | KILLED：21 支（`agent::tools::…::an_mcp_transport_failure_is_retryable_once_then_fatal`、`mcp_error_taint` 的 `tool_level` 全部、六支 handler 測試、`the_rejection_names_…`） |
+| M8 句子對調 | `upstream.error` 與 `server.internal` 的句子互換 | KILLED：14 支（`fault::tests::every_code_has_its_own_golden_sentence`、`a_sealed_fault_…`、`fault_taint` 與 `mcp_error_taint` 的 handler 測試） |
+| M9 audit 給句子 | `StableCode` 的 `Serialize` 寫 `sentence()` | KILLED：13 支（`the_wire_strings_are_exactly_the_documented_ones`、每支汙點測試的 audit 斷言、`every_authored_code_…`） |
+| M10 改 code 字串 | `codes.rs` 的 `UPSTREAM_ERROR` 改成 `"upstream.failed"` | KILLED：26 支（含 `the_wire_strings_are_exactly_the_documented_ones`） |
+| M11 | JSON 拒絕改回 `format!("invalid json: {rej}")` | KILLED：`a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo` |
+| M12 | 預設 log filter 拿掉 `async_openai=off`（兩處） | KILLED：`the_default_log_filter_keeps_provider_text_out_of_the_log` |
+| M13 | 授權 audit 失敗改回 `ServiceUnavailable(format!("audit authorization: {err}"))` | KILLED：`a_failing_authorization_audit_is_server_unavailable_and_leaks_nothing` |
+| M14 | OpenAI middleware 錯誤改回 `OpenAiErrorBody::new(ERR_SERVER, format!("internal error: {err}"))` | KILLED：`route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal` |
+| M15 | `/v1` buffered 建構失敗改回 `openai_error(502, ERR_UPSTREAM, format!("{e:#}"))` | KILLED：`every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing` |
+| M16 | `open chat stream` 錯誤封成 `server.internal` | KILLED：4 支（`an_llm_http_400_…`、`a_refused_llm_connection_…`、`an_llm_http_500_…`、`the_default_log_filter_…`） |
+
+沒有存活的變異。還原後 `src/agent/tools.rs` 的 `from_tool_call(&e)`、`codes.rs` 的 `"upstream.error"` 各恰一處；之後的全套 gate 是在還原後的檔案上跑的。
+
+**Gates**（`CARGO_TARGET_DIR=/private/tmp/claude-502/s/018652824837/scratchpad/t3/target`，在全部變異還原之後跑）：
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt -- --check` | exit 0 |
+| `cargo clippy --offline --all-targets --all-features -- -D warnings` | exit 0 |
+| `cargo test --offline` | exit 0。lib **423** passed（HEAD `d97f20e` 的 lib 是 408，本 task +15；`fault_taint` 10、`fault::tests` 3、`mcp_error_taint` 39、`mcp_session_recovery` 8）；`src/bin/eval.rs` 4；`deployment_contract` 1、`eval_cli` 1、`route_contract` 2、`runtime_contract` 5、`runtime_store_sqlite` 23、`ss_report_render` 4；doctest **44** passed / 1 ignored（22 個 `compile_fail`，其中 10 個是本 task 的）；七個 live 測試 ignored |
+| `cargo run --offline --bin eval -- --pipeline-only` | `passed=3, failed=0` |
+| `cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json` | `passed=2, failed=0` |
+| `bash scripts/check-doc-links.sh` | 直接跑：`FAIL（2 條）`，兩條都是「`src/fault.rs` 未版控」（新檔，依指示不 commit）。用暫時的 index（`GIT_INDEX_FILE` 指到 scratch 的複本、`git add -N src/fault.rs src/fault_taint.rs`，真正的 index 沒動）再跑：`doc link gate: PASS（92 檔）` |
+
+**穩定性。** lib 測試執行檔 10 次、6 個並行（bash 3.2，以 `jobs` 計數限流）：10/10 exit 0，每次 423 passed，共 33 秒。已知偶發的 `server::rate_limit::tests::per_actor_rejection_audits_the_actor_without_leaking_network_metadata` 在這 10 次裡沒有失敗（它只在 M6 下失敗：偽造的行進了共用的 log 擷取）。新測試都包在 `guarded`（30 秒 `TEST_GUARD`）裡；`route::tests::an_openai_middleware_…` 與 `rate_limit::tests::the_per_actor_limiter_without_an_identity_…` 沒有包，它們只讀記憶體裡的回應本體。
+
+**偏離（與 brief／草圖不同的地方，含依據）。**
+
+- `AppError::BadGateway(String)` 換成 `AppError::Fault(ClientFault)`，不是草圖的 `Upstream(ClientFault)`：status 由 code 決定（`fault_status`），同一個變體也裝 `server.internal`／`server.unavailable`。依據：`server::error` 的 doctest 與 `fault_taint` 的 status 斷言。
+- **對外 status 的改變**（code 改了，status 跟著改；不是「既有 code 的 status」改變）：pipeline 建構失敗在 SSE 群從 `502 upstream.error` 變成 `500 server.internal`；`/v1` 的建構失敗、未知 pipeline、`Mismatch`、結束時不是 `Final`、task panic 從 `502 upstream_error` 變成 `500 server_error`／`server.internal`。LLM 與 MCP 失敗仍是 `502 upstream.error`。依據：`every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing`。
+- 新的行為（brief 沒要求、修的是同一條路徑上的洞）：SSE 群在 channel 關閉後檢查 run 的回傳值——有損 channel 丟掉 `Error` 事件時仍送出 frame（同一個 fault、同一個 ref）；SSE 群的 pipeline 建構失敗也寫 `ResponseFailed`（之前只有 `/v1` 寫）；`run_emitting` 遇到未知 pipeline 也發 `Error` 事件。前兩項沒有直接的測試（見「沒有涵蓋」）。
+- 新增 `async_openai=off`：設計沒寫到，實作時讀 async-openai 0.40.3 原始碼發現它自己記 provider 回應本體（client.rs 的 `Server error: {status} - {message}`、error.rs 的 `failed deserialization of: {}`），測試的前置條件也確認了偽造的行。
+- JSON 拒絕的文字改成每種一句固定文字：serde 的訊息帶 `AgentRequest`／`ChatCompletionRequest` 與 body 片段。status 不變（`/agent/stream` 400；`/v1` 413／415／400）。
+- `seal` 的 LLM detail 用 `mcp_client::error_chain`（改成 `pub(crate)`）：async-openai 的 `Display` 不含 source，沒有它 log 裡看不到 `Connection refused`。
+- 沒有改的、仍帶 `String` 的出口：`AppError::BadRequest`／`ServiceUnavailable`、`OpenAiErrorBody::new`／`with_code`、`ErrorBody::with_code`、`TurnEvent::Error`。它們目前只收自寫文字，型別擋不住，由 M1、M3、M11、M13–M15 的測試擋。
+- 兩個保留原樣、和 `fault_status` 不一致的既有組合：per-actor limiter 找不到 identity 時是 `503` + `server.internal`（自寫文字，接線錯誤的防呆，真的 router 走不到）；OpenAI 逾時是 `504` + `server.unavailable`（`OpenAiErrorBody::new` 的預設 code）。brief 要求既有 code 的 status 不變，所以沒動。
+
+**沒有涵蓋**（第一輪的清單；第二輪更新後的清單見 [T03 第二輪](#t03-第二輪)）。
+
+- SSE 群「channel 丟掉 `Error` 事件時由 run 的回傳值補送 frame」與 task panic 的 `server.internal`：沒有測試能可靠地讓 8192 格的 channel 滿、或讓 pipeline task panic。
+- SSE 群建構失敗的 `ResponseFailed` audit：`every_pipeline_construction_site_…` 對 SSE 的四個點斷言了 audit（`audited=true`），但沒有獨立的「拿掉這筆 audit」變異。
+- `run_agent_turn` 的 `TurnEvent::Error`（`runtime/turn.rs`）：目前沒有線上呼叫者（handler 自己驅動 pipeline），只改了呼叫點，沒有測試。
+- `chat response had no choices`、截斷、內容過濾、async-openai builder 拒絕這幾個 `seal` 點：只有 code 由型別決定，沒有逐一驅動的汙點測試（它們的 detail 是固定字串或 builder 的錯誤）；`ensure_stream_completed` 的 code 由 `llm::tests::empty_finish_less_stream_is_a_capability_error_not_a_blank_message` 釘住。
+- `AppError::BadRequest(code)` 帶的 runtime error code（例如 `input_required`）是 `error` 欄位的值，不是固定句子；這是既有行為，`code` 欄位是 `request.invalid`。
+- `ToolCallError::summary()` 已沒有正式呼叫者（只剩測試與 doctest）。
+- `/greeting` 的失敗在背景 task 裡只記 log，不對外，不在本 task 範圍。
+- 多台 MCP（T5 之後）時 `from_tool_call` 的 ref 仍只有一種前綴 `mcp-`。
+
+**falcon-client 要調整的地方**（唯讀查過 `/Users/liying.chu/falcon-client`）：
+
+- `src/components/chief-of-staff/useChiefOfStaffStream.ts` 的 `errorMessageForCode`：error frame 的 `code` 現在一定在，值是 `upstream.error`（LLM／MCP 失敗）或 `server.internal`（接線錯誤、task panic）。兩者目前都落到 `default` 的泛用文案。建議 `upstream.error` 對到 `COS_COPY.error.upstreamError`，`server.internal`／`server.unavailable` 對到泛用文案或另一句。（`streamError = event.code ?? event.data` 不用改：`code` 一定在。）
+- error frame 的 `data` 與非串流 envelope 的 `error`（`agent-client.ts` 的 `upstreamError` 把它放進 `AgentClientError.message`）現在是「固定英文句子 (error ref err-…/mcp-…)」。若要讓使用者回報時附上編號，可從字串尾端解析 `error ref` 並顯示或寫進 BFF 的 audit；目前只用 code，不顯示 message，所以不改也不會壞。
+- `agentErrorInfo` 以 status 分流：`/agent/stream` 的建構失敗從 502 變成 500，仍落在 `error.upstream && status >= 500` → `AGENT_UPSTREAM_ERROR`，行為不變。
+- `report.data_unavailable` 的對應：這個 branch 的 runtime 不會產生這個 code（`codes.rs` 沒有）。
+
+### T03 第二輪
+
+2026-12-07，回應協調者第二輪的 I1–I4 與其他項目。工作仍未 commit。編排者的檔案 `plan.md`、`journal.md` 沒有動。
+
+**各項改了什麼。**
+
+- **I4：新增 `FaultCode`。** `src/fault.rs` 加了 `FaultCode`，只有三個值：`upstream.error`、`server.unavailable`、`server.internal`。它有：
+  - `as_str()`、`sentence()`、`stable()`；
+  - `From<FaultCode> for StableCode`，轉換不會丟資訊。
+
+  `seal`、`ClientFault::code()`、`fault_status` 都改用 `FaultCode`。`fault_status` 對三個值逐一列出，沒有萬用分支，`request.invalid` 那一支已刪。`StableCode::sentence()` 刪了，因為沒有路徑會送出其他 code 的句子。`StableCode` 只留給 audit 的 `error_code`，audit 寫入時用 `fault.code().into()`。
+  - 新增成對 doctest：`seal(StableCode::AuthzInsufficient, …)` 編譯不過，對照組 `seal(FaultCode::ServerInternal, …)` 可以編譯。
+  - 新增測試 `fault::tests::every_fault_code_is_a_stable_code_with_the_same_wire_string`。原本的句子測試改名為 `every_fault_code_has_its_own_golden_sentence`，只涵蓋三個 fault code。
+  - `fault_taint` 的 golden 句子表刪掉了 `request.invalid`，因為沒有路徑送出它。
+- **I3：作者寫的對外文字從頭到尾都是 `&'static str`。**
+  - `AppError::BadRequest(&'static str)`、`ServiceUnavailable(&'static str)`。
+  - `ErrorBody` 與 `OpenAiErrorBody`/`OpenAiError` 的欄位改成私有。建構子 `new`、`with_code` 只收 `&'static str`；`from_fault` 收 sealed fault；`rate_limited(code, u64)` 只收整數。
+  - `openai_error(status, &'static str, &'static str)`、`identity_error(…, &'static str, &'static str)`、`status_to_app_error(u16, &'static str)`、`MapError::to_openai() -> (u16, &'static str, &'static str)`。
+  - `StreamPlan::Error.code` 與 `AgentTurnOutcome::Error.code` 改成 `&'static str`。
+  - rate-limit 的 body 改由 `rate_limit_message(u64)` 產生。文件記載的句子是 `rate limited: retry after <n>s`（`agent-stream.md`），唯一的變數是整數，所以保留。
+  - `/v1` 逾時的句子是 `OPENAI_TIMEOUT_MESSAGE`。它和 `OPENAI_REQUEST_TIMEOUT` 都從同一個 `openai_request_timeout_secs!()` 在編譯期組出來（`concat!` / `Duration::from_secs`），執行期不再格式化。
+  - SSE 路由在 runtime 關閉時的 503 句子不再帶 route。原本是 `format!` 出來的，現在改成固定句子 `this route requires the runtime`，CHANGELOG 有記。
+  - `TurnEvent::Error(ClientFault)` 裝的是 fault。prelude 的拒絕改用新變體 `TurnEvent::Rejected { code: &'static str }`。
+  - 新增成對 doctest：
+    - `AppError::BadRequest(format!(…))`；
+    - `AppError::ServiceUnavailable(&format!(…))`；
+    - `ErrorBody::with_code(…, &format!(…))`；
+    - `OpenAiErrorBody::new(…, &format!(…))`；
+    - `TurnEvent::Error(String::from(…))`。
+  - `run_agent_turn` **沒有線上呼叫者**。它只在 `runtime/turn.rs` 的測試裡被呼叫；`LlmAgentPort` 從來沒被建構過（見 `llm_connector/mod.rs` 的模組註解）。依指示沒有刪它。
+- **I1：每個 seal 點都有測試釘住 code。** 見下面的「seal 點 → 測試」表。新增的 seam 有兩個：
+  - `/v1` 的 `chat_completions` 改成只呼叫 `run_chat_completions(state, identity, req, build_openai_pipeline)`，pipeline builder 是參數（型別 `OpenAiPipelineBuilder`）。測試因此能用真的 handler 本體去跑一個會 panic 或結束時不是 `Final` 的 pipeline。
+  - `llm.rs` 的兩個 request builder 錯誤收進同一個 `request_build_error`。
+
+  `FailingChatCompletions` 新增兩種模式：`NoChoices`、`StreamStoppedBy(reason)`。
+- **I2：SSE 路由上結束時不是 `Final` 的 run。** channel 關閉後，若 run 回 `Ok` 但 payload 不是 `Final`，而且還沒送出過 `done` 或 `error` frame（`terminal_sent = failure.is_some() || completed`），就送一個 sealed `server.internal` frame，寫一筆 `ResponseFailed`。
+  - 被丟掉的 `Error` 與 task panic 兩支也加上同樣的 `!terminal_sent` 條件。
+  - 已送出終結 frame 之後才 panic 的情況，只記一行 warn。
+  - `Final` 的 `Finished` event 被 channel 丟掉的情況沒有處理，列為後續工作。
+- **`assert_sealed_once` 改成計數的 `SealLedger`。** 一支測試裡用的識別字串只屬於這支測試，所以同一個 process 的其他測試不會干擾計數。每個 client 收到的 ref 必須在 log 裡恰好有一行。本 crate 每一行帶識別字串的 log，都必須是某個 client 收到的 ref 的那一行，否則測試失敗。同一個失敗被 seal 兩次時，會多出一行 client 沒收到的 ref，測試因此失敗（R6）。
+  - MCP 的 handler 測試裡，模型在 tool message 看到的 ref 用 `also_logged` 登記。
+- **其他。**
+  - `AgentEvent::Error` 的 compile_fail doctest 改成 `AgentEvent::Error(detail)`，其中 `detail: String`，錯誤碼 E0308。
+  - 新增 `runtime::audit::tests::the_tracing_sink_logs_error_code_as_the_code_string`，斷言 log 寫的是 `error_code="upstream.error"`。
+  - `FailingChatCompletions` 讀 request 時設了 5 秒的 read timeout。
+  - 文件：
+    - `server.md`：一一對應只對 sealed fault 成立；列出其他出口帶什麼、由什麼強制；寫明 channel 丟事件時的補送規則與已知缺口。
+    - `spec.md` §7：修正 `AppError::Fault` 的 status，以及「runtime `Upstream` | 502」那一列。`RuntimeError::Upstream` 只有 eval runner 會產生；prelude 的 runtime error 一律是 sealed `server.unavailable`。
+    - `agent-stream.md`、`refactor-plan.md` 的 §5.1 註記。
+    - CHANGELOG：
+      - `ResponseFailed.error_code` 的值刪掉了 `server.unavailable`。prelude 與授權 audit 失敗都不寫 `ResponseFailed`，沒有路徑會寫這個值。
+      - 補上 `/v1` 非逾時 middleware 錯誤的 code 改變：`server.unavailable` → `server.internal`。
+      - 補上 SSE 的 panic 與非 `Final` 補送。
+      - 補上 503 句子的改變。
+  - T03-EVIDENCE 裡的前次 lib 數更正為 408（HEAD `d97f20e`）。
+
+**seal 點 → 釘住它的測試**（「router」＝經 `build_router` 的真請求；「handler 本體」＝直接呼叫 `run_chat_stream`／`run_chat_completions`，略過 router 與 identity middleware；「單元」＝直接呼叫該函式）：
+
+| seal 點 | code | 測試 | 層級 |
+|---|---|---|---|
+| `llm.rs` `request_build_error`（message builder、request builder 共用） | `server.internal` | `agent::llm::tests::a_rejected_request_build_is_server_internal` | 單元。兩個 builder 在本模組永遠設好的欄位下不會失敗，執行期走不到；共用函式是 code 唯一所在，繞過它直接在某個 builder 寫 seal 的改法不會被抓 |
+| `llm.rs` buffered `chat completion`、沒有 choice | `upstream.error` | `agent::llm::tests::the_buffered_client_seals_provider_failures_as_upstream_error`（本機 HTTP stub：400、`NoChoices`；並以 log 行的 context 確認打到的是該點） | 單元。`OpenAiLlm` 在 handler 路徑上沒有使用者（`/v1` buffered 也走串流 client） |
+| `llm.rs` `open chat stream` | `upstream.error` | `fault_taint` 的四支 LLM 測試（router，三個面）；`the_streaming_client_seals_provider_failures_as_upstream_error` | router + 單元 |
+| `llm.rs` `chat stream frame` | `upstream.error` | `fault_taint::a_broken_llm_stream_frame_leaks_nothing`（router）；同上單元 | router + 單元 |
+| `llm.rs` 截斷、內容過濾 | `upstream.error` | `the_streaming_client_seals_provider_failures_as_upstream_error`（`StreamStoppedBy("length")`、`("content_filter")`） | 單元 |
+| `llm.rs` 串流無結束 | `upstream.error` | `llm::tests::empty_finish_less_stream_is_a_capability_error_not_a_blank_message` | 單元 |
+| `payload.rs` `into_fault`：`MissingArtifact`／`UnknownTool`；`Mismatch` | `upstream.error`；`server.internal` | `agent::payload::tests::into_fault_seals_each_cause_under_its_code`；`Mismatch` 另有 `engine::tests::run_emitting_marks_a_failed_stage_then_emits_a_terminal_error` | 單元 |
+| `payload.rs` 步數用完且沒有產物 | `upstream.error` | `agent::payload::tests::a_step_capped_stage_that_produced_nothing_is_upstream_error` | 單元 |
+| `engine.rs` `Orchestrator::run` 未知 pipeline | `server.internal` | `agent::engine::tests::an_unknown_pipeline_is_server_internal_on_both_run_paths` | 單元（`run` 在 handler 上沒有呼叫者） |
+| `engine.rs` `run_emitting` 未知 pipeline（含 `Error` event） | `server.internal` | 同上；`server::handler::tests::sealed_exits::an_unknown_pipeline_is_one_sealed_server_internal_frame` | 單元 + handler 本體 |
+| `tools.rs` `from_tool_call` | `upstream.error`（`mcp-` ref） | `mcp_error_taint` 的 handler 測試、`agent::tools::…::an_mcp_transport_failure_is_retryable_once_then_fatal` | router + 單元 |
+| `turn.rs` `run_agent_turn` 的 `Error` frame | `upstream.error` | `runtime::turn::tests::an_upstream_error_frame_emits_the_sealed_fault_and_a_rejection_its_code` | 單元（沒有線上呼叫者） |
+| `route.rs` 非逾時 middleware 錯誤 | `server.internal` | `server::route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal` | 單元（handler 函式本身） |
+| `handler.rs` 四個 selector、`/v1` 建構兩處 | `server.internal` | `fault_taint::every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing` | router |
+| `handler.rs` prelude 失敗（SSE、`/v1`）；授權 audit 失敗（SSE、`/v1`） | `server.unavailable` | `fault_taint::a_failing_audit_sink_…`、`a_failing_authorization_audit_…` | router |
+| `handler.rs` SSE task panic | `server.internal` | `sealed_exits::a_panicking_pipeline_task_is_one_sealed_server_internal_frame` | handler 本體 |
+| `handler.rs` SSE 非 `Final`（I2） | `server.internal` | `sealed_exits::a_run_without_a_final_payload_is_one_sealed_server_internal_frame`；對照組 `a_final_run_ends_with_done_and_no_error` | handler 本體 |
+| `handler.rs` SSE 被丟掉的 `Error`（沿用 run 的 fault） | `upstream.error` | `sealed_exits::a_dropped_error_event_still_ends_the_stream_with_one_sealed_frame`（9000 個 delta，500 ms 後才讀 body；斷言 token frame 少於 9000，證明確實溢出）、`a_failed_stage_yields_exactly_one_error_frame` | handler 本體 |
+| `handler.rs` `resolve_outcome`（`/v1` 非 `Final`）、`/v1` buffered 與 stream 的 task panic | `server.internal` | `sealed_exits::v1_task_panic_and_non_final_run_are_sealed_server_internal`（buffered 500、stream 200 in-band）；`resolve_outcome_reads_answer_and_failures_from_the_run_result` | handler 本體 + 單元 |
+| `/v1` 串流 in-band error 物件的 `type` | 依 code | `fault_taint` 的 LLM 測試（`upstream_error`）、上一列（`server_error`） | router + handler 本體 |
+
+**仍是 `String` 的出口與原因**：
+
+| 欄位 | 原因 | 釘住的測試 |
+|---|---|---|
+| `ErrorBody.error`、`OpenAiError.message`（私有） | 要裝 `client_message()`（句子 + 執行期產生的 ref）與 rate-limit 句子；外部只能經 `&'static str`／fault／`u64` 的建構子寫入 | 成對 doctest；`assert_fault_outward`；`rate_limit::tests::ac015_429_body_is_pinned_per_route_family` |
+| `rate_limit_message(u64) -> String` | 文件記載的句子帶秒數，唯一變數是整數 | `ac015_429_body_is_pinned_per_route_family`；R7（改成收文字 → E0308） |
+| `StreamFrame::Refusal { code: String }` | 值是 `codes::AUTHZ_INSUFFICIENT.to_string()`，不是錯誤文字；沒改型別以免動到 dto | `fault_taint::every_authored_code_keeps_its_status_through_the_router` |
+| `StreamFrame::Token`／`TurnEvent::Token`／`insufficient_permission_copy`／`permission_degradation_prefix`／refusal copy | 回答本體與自寫文案（主題標籤來自設定），不是錯誤出口 | 既有的授權與 refusal 測試 |
+| audit `InputRejected { code, reason }` 的 `reason` | `RuntimeError` 的 `Display`，只會是 `InputRequired`／`InputTooLong(n)` 的自寫句子；不是 `error_code` | `runtime::turn::tests::rejected_request_is_audited`（只斷言事件存在）；沒有逐字測試，列為後續 |
+
+**RED。** 新測試在「把那一處改回第二輪之前／拿掉」時失敗，記在變異表：
+- R4（還原 I2）→ `a_run_without_a_final_payload_…` 失敗；
+- R1（拿掉補送）→ `a_dropped_error_event_…` 失敗；
+- R3 → panic 測試失敗；
+- R6（seal 兩次）→ 兩支 LLM 汙點測試失敗。舊的 `assert_sealed_once` 用 `is_sealed_line` 排除所有 sealed 行，這個改法在舊 helper 下會存活（reviewer 的觀察）；
+- A1 → tracing sink 測試失敗。
+
+依賴 `LlmFailure::NoChoices`／`StreamStoppedBy` 的 llm 測試，在 L1–L4 下各自失敗。
+
+**變異**（runner `/private/tmp/claude-502/s/018652824837/scratchpad/t3/mutate2.py`，輸出同目錄的 `mutations2.txt`；每次跑全部 lib 測試，跑完從備份還原並 `touch`）：
+
+| 變異 | 結果 |
+|---|---|
+| R1 SSE 補送拿掉 | KILLED：`sealed_exits::a_dropped_error_event_…` |
+| R2 SSE 補送變成無條件 | KILLED：9 支（四支 LLM 汙點測試、`mcp_error_taint` 的 SSE handler 測試、`a_failed_stage_yields_exactly_one_error_frame` 等） |
+| R3 SSE panic 改成 `upstream.error` | KILLED：`a_panicking_pipeline_task_…` |
+| R4 I2 還原 | KILLED：`a_run_without_a_final_payload_…` |
+| R5 I2 不加條件（`Final` 也觸發） | KILLED：`a_final_run_ends_with_done_and_no_error`、`ss_chat_two_turn_memory_survives_the_replay_filter` |
+| R6 `llm.rs` stream-open seal 兩次 | KILLED：`an_llm_http_400_…`、`an_llm_http_500_…`（`SealLedger` 改成預先編譯 regex 之後重跑，仍 KILLED） |
+| S6 runtime 關閉的句子加 `current_dir`（`format!`） | KILLED：編譯失敗 E0308 |
+| S6b 同上，用 `&format!` | KILLED：E0716 |
+| S6c 同上，用 `format!(…).leak()` | 測試存活；`clippy.toml` 的 `disallowed-methods`（`String::leak`、`Box::leak`）讓 clippy gate 失敗（「use of a disallowed method `alloc::string::String::leak`」） |
+| S7 wiring guard 加 `{:?}` headers（`&format!`）／S7b（`format!`） | KILLED：E0716／E0308 |
+| T1 `TurnEvent::Error { data: data.clone() }`／T2 `TurnEvent::Error(data.clone())` | KILLED：E0559／E0308 |
+| A1 tracing sink 以 `?error_code` 記錄 | KILLED：`the_tracing_sink_logs_error_code_as_the_code_string` |
+| P1／P2／P3 `into_fault` 兩種 code 互換、步數用完改 code | KILLED |
+| E1／E2／E3 未知 pipeline 改 code（兩條路）、不發 `Error` event | KILLED |
+| H1／H2／H3 `/v1` buffered panic、stream panic、`resolve_outcome` 改 code | KILLED |
+| H4 in-band error 物件不走 `from_fault` | KILLED：6 支 |
+| H5 OpenAI `type` 不由 status 決定 | KILLED：5 支 |
+| L1–L7 llm 各 seal 點改 code | KILLED |
+| F1 `fault_status` 讓 `upstream.error` 回 500 | KILLED：9 支 |
+| F2 `FaultCode`→`StableCode` 不保真 | KILLED：3 支 |
+| R7 rate-limit body 改回收文字 | KILLED：E0308 |
+| R8 `/v1` 逾時句子在執行期格式化 | KILLED：E0716 |
+
+**compile_fail doctest**（`/private/tmp/claude-502/s/018652824837/scratchpad/t3/flip_doctests2.py`，輸出 `doctest-flips2.txt`；每個都暫時改成一般 doctest，確認會在那一行失敗）：
+
+| 位置 | 擋住的寫法 | 錯誤碼 |
+|---|---|---|
+| `fault.rs:147` | 用 `StableCode::AuthzInsufficient` 去 `seal` | E0308 |
+| `fault.rs` 第一輪那 7 個 | — | 與第一輪相同 |
+| `payload.rs:295` | — | E0308 |
+| `events.rs:160` | `AgentEvent::Error(detail)`，`detail` 是 `String` | E0308 |
+| `error.rs:32` | `ErrorBody::with_code(…, &format!)` | E0716 |
+| `error.rs:100` | `AppError::Fault(format!)` | E0308 |
+| `error.rs:108` | `AppError::BadRequest(format!)` | E0308 |
+| `error.rs:116` | `AppError::ServiceUnavailable(&format!)` | E0716 |
+| `openai.rs:389` | `OpenAiErrorBody::new(…, &format!)` | E0716 |
+| `turn.rs:132` | `TurnEvent::Error(String::from(…))` | E0308 |
+
+**Gates**（全部變異還原、`SealLedger` 修正之後）：
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt -- --check` | exit 0 |
+| `cargo clippy --offline --all-targets --all-features -- -D warnings` | exit 0（含新的 `clippy.toml`） |
+| `cargo test --offline` | exit 0。lib **439**（第一輪 423，+16）；`eval` 4；`deployment_contract` 1、`eval_cli` 1、`route_contract` 2、`runtime_contract` 5、`runtime_store_sqlite` 23、`ss_report_render` 4；doctest **54** passed、1 ignored；七個 live 測試 ignored |
+| `cargo run --offline --bin eval -- --pipeline-only` | `passed=3, failed=0` |
+| `cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json` | `passed=2, failed=0` |
+| `bash scripts/check-doc-links.sh`（暫時 index，`add -N src/fault.rs src/fault_taint.rs clippy.toml`） | `PASS（92 檔）` |
+
+**穩定性。** lib 執行檔跑 10 次、6 個並行，共跑了三輪：
+
+1. 第一輪：10/10 失敗，但這是**我自己引入的問題**。`sealed_ref` 每一行 log 都重新編譯一次 regex，`SealLedger` 又要掃整個 process 的 log，所以在 6 個並行下，`v1_task_panic_…`（10/10）和 `every_pipeline_construction_site_…`（7/10）都超過 30 秒的 `TEST_GUARD`；單獨循序跑時，整個 lib 也從 14 秒拖慢到 24–27 秒。修法：regex 用 `OnceLock` 只編譯一次，並先用 `contains(ref_id)` 篩選。
+2. 修正後第二輪：9/10 exit 0，每次 439 passed，共 34 秒。失敗的那 1 次是 T02 的計時測試 `mcp_error_taint::a_handshake_the_server_never_answers_ends_at_the_call_timeout`，它在 1 秒時限下 1.487 秒才結束，屬於並行負載下的精度問題，不是本輪改到的路徑。
+3. 第三輪：10/10 exit 0，每次 439 passed，共 34 秒。
+
+**偏離（附依據）。**
+- rate-limit 句子保留秒數。`agent-stream.md` 記載了 `rate limited: retry after <n>s`，所以沒有改成純 `&'static str`。它的唯一入口是 `rate_limit_message(u64)`。
+- `/v1` 加了 `OpenAiPipelineBuilder` 參數，`chat_completions` 改成一層薄包裝。這是讓 `/v1` 的 panic 與非 `Final` 路徑能用 handler 本體測試的最小 seam。
+- `&'static str` 擋不住 `String::leak`（S6c 在測試下存活）。我新增了 repo 根目錄的 `clippy.toml`（`disallowed-methods`），由 clippy gate 擋住；這一項不在協調者的指示裡。
+- 已經送出終結 frame 之後才發生的 task panic，只記一行 warn，不 seal、不送 frame，因為「一個回應最多一個終結 frame」。
+- `AgentTurnOutcome::Error.code` 也改成 `&'static str`。`run_agent_turn` 的 prelude 拒絕改發 `TurnEvent::Rejected { code }`；原本這條路發的是 `TurnEvent::Error { data: code }`。
+
+**沒有涵蓋（更新後）。**
+- `Final` 的 `Finished` event 被有損 channel 丟掉：client 收不到 `done` 與答案，也沒有 audit。依指示不修，列為後續工作。
+- `request_build_error` 的兩個呼叫點只在型別層面共用同一個函式。如果有人在某個 builder 裡直接 seal、繞過這個函式，測試抓不到，因為 builder 本身不會失敗。
+- `OpenAiLlm`（buffered）與 `Orchestrator::run` 在 handler 上沒有呼叫者，只有單元測試。
+- `run_agent_turn` 沒有線上呼叫者，只有單元測試，沒有刪。
+- 非 fault 出口的固定句子（identity、auth、JSON 拒絕、runtime 關閉、greeting、逾時）型別已經擋住執行期文字，但句子本身沒有逐字的 golden 測試。
+- audit `InputRejected.reason` 仍是 `String`（`RuntimeError` 的 `Display`，目前只有兩個自寫句子）。
+- `/greeting` 的背景失敗只記 log，不在範圍內。多台 MCP 時 `from_tool_call` 的 ref 前綴仍只有 `mcp-`。
+
+### T03 編排者複驗（2026-12-07，第二輪之後）
+
+依 2026-12-07 的新節奏（`plan/journal.md`）：gate 綠就 commit，審查與 mutation 的結果以後續 commit 疊上去。
+
+- 第一輪：一位全新 reviewer（opus／high）完整審查。沒有洩漏、沒有偽造的 log 行；四項 Important（各 seal 出口的 code 沒被測試釘住、SSE 非 `Final` 結果不送任何 frame、`String` 型別的對外出口沒有守衛、文件敘述不實）全部進第二輪。編排者自己的 48 個 mutation 在第一輪的樹上存活 18 個，全屬同樣幾類。
+- 第二輪後的共用 gate（`gate.sh`，含 lib 套件 10 次、6 個平行）：
+
+```text
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+test result: ok. 439 passed; 0 failed; 0 ignored（lib）
+test result: ok. 54 passed; 0 failed; 1 ignored（doctest）
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### stability :: 10/10 green
+### GATE PASS
+```
+
+- 編排者逐行讀過第二輪相對第一輪的差異（`src` 約 1,570 行）。對外型別上還留著 `String` 的只有 `ErrorBody.error` 與 `OpenAiError.message`（私有欄位，建構子只收 `&'static str`、sealed fault 或一個整數）。
+- 接受的偏離：rate-limit 句子保留秒數（文件化的契約，變數只有一個整數）；`/v1` 多一個只供測試換 pipeline 的 builder 參數；repo 根目錄的 `clippy.toml` 禁用 `String::leak`／`Box::leak`（這是把執行期文字變成 `&'static str` 最省事的路）。
+- 尚未完成、結果會另外補上：第二輪樹上的固定 mutation 清單（53 個）；只審第二輪行為差異的 reviewer。
+
+#### T09 待辦（文件、註解與測試健康度，不擋後續步驟）
+
+- `run_chat_stream` 的 `Err(join)`（terminal frame 之後）那一行 `warn!` 直接印 `{join}`，沒有經過共用的 `log_detail`。
+- `mcp_session_recovery` 的 `a_handshake_the_server_never_answers_ends_at_the_call_timeout` 在 6 個平行的負載下偶爾超過上界（執行者的穩定性重跑 1/20）；`server::rate_limit::tests::per_actor_rejection_audits_the_actor_without_leaking_network_metadata` 約 2%。
+- T03 的 `docs/reference` 敘述與第 12 節標記要對著最終程式再核一次。
+

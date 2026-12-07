@@ -111,7 +111,7 @@ fn summarize(ev: &AgentEvent) -> String {
         AgentEvent::Finished { assistant } => {
             format!("[finished] {} chars", assistant.chars().count())
         }
-        AgentEvent::Error { message } => format!("[error] {message}"),
+        AgentEvent::Error(fault) => format!("[error] {} {}", fault.code().as_str(), fault.ref_id()),
     }
 }
 
@@ -246,7 +246,7 @@ async fn agent_pipeline_fetch_analyse_chart_finalize_against_the_datacenter() {
     // SSE consumer likewise stops on the terminal frame.
     let mut events = Vec::new();
     while let Some(ev) = rx.recv().await {
-        let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error { .. });
+        let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error(_));
         match &ev {
             AgentEvent::ContentDelta { text } => eprint!("{text}"),
             other => eprintln!("\n{}", summarize(other)),

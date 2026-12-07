@@ -31,7 +31,7 @@ use crate::runtime::audit::{AuditCtx, AuditEvent, AuditSink};
 use super::codes::{RATE_LIMIT_ACTOR, RATE_LIMIT_GLOBAL, SERVER_INTERNAL};
 use super::error::ErrorBody;
 use super::identity::IdentityContext;
-use super::openai::{OpenAiErrorBody, ERR_RATE_LIMIT};
+use super::openai::OpenAiErrorBody;
 
 /// Which pinned `429` envelope a route family answers with (AC-015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,8 +126,7 @@ pub async fn enforce(
         tracing::error!(error = %err, "rate-limit audit write failed; rejection continues");
     }
 
-    let message = format!("rate limited: retry after {retry_after_secs}s");
-    let body = rate_limit_body(family, RATE_LIMIT_GLOBAL, message);
+    let body = rate_limit_body(family, RATE_LIMIT_GLOBAL, retry_after_secs);
     let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -298,10 +297,9 @@ pub async fn enforce_actor(
         tracing::error!(error = %err, "actor rate-limit audit write failed; rejection continues");
     }
 
-    let message = format!("rate limited: retry after {retry_after_secs}s");
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
-        rate_limit_body(family, RATE_LIMIT_ACTOR, message),
+        rate_limit_body(family, RATE_LIMIT_ACTOR, retry_after_secs),
     )
         .into_response();
     response.headers_mut().insert(
@@ -315,13 +313,21 @@ pub async fn enforce_actor(
     response
 }
 
-fn rate_limit_body(family: ErrorFamily, code: &str, message: String) -> Response {
+fn rate_limit_body(family: ErrorFamily, code: &'static str, retry_after_secs: u64) -> Response {
     match family {
-        ErrorFamily::Standard => Json(ErrorBody::with_code(code, message)).into_response(),
+        ErrorFamily::Standard => {
+            Json(ErrorBody::rate_limited(code, retry_after_secs)).into_response()
+        }
         ErrorFamily::OpenAi => {
-            Json(OpenAiErrorBody::with_code(code, ERR_RATE_LIMIT, message)).into_response()
+            Json(OpenAiErrorBody::rate_limited(code, retry_after_secs)).into_response()
         }
     }
+}
+
+/// The documented rate-limit sentence (`rate limited: retry after <n>s`). Its one variable part
+/// is the integer `Retry-After` value, so it takes a `u64`, never text.
+pub(crate) fn rate_limit_message(retry_after_secs: u64) -> String {
+    format!("rate limited: retry after {retry_after_secs}s")
 }
 
 #[cfg(test)]
@@ -547,13 +553,53 @@ mod tests {
             body["error"].is_string(),
             "standard: {{\"error\": string}}, got {body}"
         );
+        assert_eq!(body["code"], RATE_LIMIT_GLOBAL, "standard: {body}");
 
         let openai = app.oneshot(authed("/v1/chat/completions")).await.unwrap();
         assert_eq!(openai.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_429_headers(&openai);
         let body = body_json(openai).await;
         assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["code"], RATE_LIMIT_GLOBAL, "openai: {body}");
         assert!(body["error"]["message"].is_string(), "got {body}");
+    }
+
+    /// The per-actor limiter's wiring guard: without an identity on the request (the identity
+    /// layer missing or mis-ordered) it answers `503` with `server.internal` and a fixed sentence,
+    /// in each family's envelope. `per_actor_limiter_runs_after_identity_on_the_real_router` pins
+    /// that the real router never reaches this branch.
+    #[tokio::test]
+    async fn the_per_actor_limiter_without_an_identity_answers_server_internal() {
+        for family in [ErrorFamily::Standard, ErrorFamily::OpenAi] {
+            let sink = Arc::new(CapturingSink::default());
+            let limiter = Arc::new(PerActorBurstLimiter::new(
+                &actor_policy(1, 4),
+                sink as Arc<dyn AuditSink>,
+            ));
+            let app = Router::new()
+                .route("/expensive", post(|| async { "ok" }))
+                .layer(middleware::from_fn(move |req: Request, next: Next| {
+                    let limiter = limiter.clone();
+                    async move { enforce_actor(limiter, family, req, next).await }
+                }));
+            let resp = app
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/expensive")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{family:?}");
+            let body = body_json(resp).await;
+            let code = match family {
+                ErrorFamily::Standard => &body["code"],
+                ErrorFamily::OpenAi => &body["error"]["code"],
+            };
+            assert_eq!(code, SERVER_INTERNAL, "{family:?}: {body}");
+        }
     }
 
     #[derive(Debug, Default)]

@@ -33,7 +33,7 @@ use super::dto::{
     AgentRequest, GreetingResponse, IntentResolvedData, ReadyBody, ReadyChecks, StageData,
     StagePhase, StreamFrame, ToolArgsData, ToolCallData, UsageData,
 };
-use super::error::AppError;
+use super::error::{fault_status, json_rejection_message, AppError};
 use super::identity::IdentityContext;
 use super::identity::{parse_bearer, FALCON_AUTHORIZATION_HEADER};
 use super::openai;
@@ -42,13 +42,14 @@ use crate::agent::clock::{Clock, SystemClock};
 use crate::agent::config::PipelineId;
 use crate::agent::engine::Orchestrator;
 use crate::agent::events::{AgentEvent, ChannelSink, EventSink, StageOutcome};
-use crate::agent::payload::{AgentError, AgentPayload, Exchange, InitialPrompt};
+use crate::agent::payload::{AgentPayload, Exchange, InitialPrompt};
 use crate::agent::pipeline::{
     agent_pipeline_id, report_pipeline_id, ss_chat_pipeline_id, ss_report_pipeline_id,
 };
 use crate::agent::wiring::{
     build_insight_pipeline, build_report_pipeline, build_ss_chat_pipeline, build_ss_report_pipeline,
 };
+use crate::fault::{seal, ClientFault, FaultCode, StableCode};
 use crate::runtime::audit::{hash_identifier, AuditCtx, AuditEvent, AuditWriter};
 use crate::runtime::guardrails::answer_policy::{AlwaysAnswerPolicy, AnswerPolicy};
 use crate::runtime::schema::{AgentTurnFrame, AgentTurnInput, NormalizedInput};
@@ -207,7 +208,7 @@ pub async fn greeting(
             capabilities,
         })),
         None => Err(AppError::ServiceUnavailable(
-            "greeting not ready, retry shortly".into(),
+            "greeting not ready, retry shortly",
         )),
     }
 }
@@ -264,7 +265,7 @@ fn permission_degradation_prefix(decision: &AuthorizationDecision) -> String {
 
 /// Map the runtime's HTTP-ish status onto the host error contract for a
 /// pre-stream [`StreamPlan::Error`] (e.g. an invalid prompt).
-fn status_to_app_error(status: u16, code: String) -> AppError {
+fn status_to_app_error(status: u16, code: &'static str) -> AppError {
     match status {
         400..=499 => AppError::BadRequest(code),
         _ => AppError::ServiceUnavailable(code),
@@ -436,7 +437,7 @@ type PipelineSelector = fn(
     &NormalizedInput,
     &AuthorizationDecision,
     Arc<dyn EventSink>,
-) -> Result<(Orchestrator, PipelineId), AppError>;
+) -> Result<(Orchestrator, PipelineId), ClientFault>;
 
 /// Per-route authorization gate, run after the prelude resolves the intent and before any
 /// pipeline (and therefore any LLM or MCP call) is built. Both prompt routes carry one; a route
@@ -503,7 +504,7 @@ fn select_agent_pipeline(
     normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
-) -> Result<(Orchestrator, PipelineId), AppError> {
+) -> Result<(Orchestrator, PipelineId), ClientFault> {
     let resolved = state.llm.resolved();
     if wants_report_pipeline(normalized) {
         let orch = build_report_pipeline(
@@ -518,7 +519,7 @@ fn select_agent_pipeline(
             state.report_template.clone(),
             Some(sink),
         )
-        .map_err(|e| AppError::BadGateway(format!("{e:#}")))?;
+        .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
         Ok((orch, report_pipeline_id()))
     } else {
         let orch = build_insight_pipeline(
@@ -533,7 +534,7 @@ fn select_agent_pipeline(
             &resolved,
             Some(sink),
         )
-        .map_err(|e| AppError::BadGateway(format!("{e:#}")))?;
+        .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
         Ok((orch, agent_pipeline_id()))
     }
 }
@@ -548,7 +549,7 @@ fn select_ss_chat_pipeline(
     _normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
-) -> Result<(Orchestrator, PipelineId), AppError> {
+) -> Result<(Orchestrator, PipelineId), ClientFault> {
     let orch = build_ss_chat_pipeline(
         state.mcp.clone(),
         &state.tools,
@@ -561,7 +562,7 @@ fn select_ss_chat_pipeline(
         &state.llm.resolved(),
         Some(sink),
     )
-    .map_err(|e| AppError::BadGateway(format!("{e:#}")))?;
+    .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
     Ok((orch, ss_chat_pipeline_id()))
 }
 
@@ -620,7 +621,7 @@ fn select_ss_report_pipeline(
     normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
-) -> Result<(Orchestrator, PipelineId), AppError> {
+) -> Result<(Orchestrator, PipelineId), ClientFault> {
     let orch = build_ss_report_pipeline(
         state.mcp.clone(),
         &state.tools,
@@ -634,7 +635,7 @@ fn select_ss_report_pipeline(
         state.ss_report_template.clone(),
         Some(sink),
     )
-    .map_err(|e| AppError::BadGateway(format!("{e:#}")))?;
+    .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
     Ok((orch, ss_report_pipeline_id()))
 }
 
@@ -659,15 +660,14 @@ async fn run_chat_stream(
     route_authz: RouteAuthz,
     select_pipeline: PipelineSelector,
 ) -> Result<Response, AppError> {
-    let runtime = state
-        .runtime
-        .clone()
-        .filter(|rt| rt.enabled)
-        .ok_or_else(|| {
-            AppError::ServiceUnavailable(format!(
-                "runtime disabled (RUNTIME_ENABLED=false); {route} requires the runtime"
-            ))
-        })?;
+    let runtime =
+        state
+            .runtime
+            .clone()
+            .filter(|rt| rt.enabled)
+            .ok_or(AppError::ServiceUnavailable(
+                "runtime disabled (RUNTIME_ENABLED=false); this route requires the runtime",
+            ))?;
 
     // ── runtime prelude: audit, guardrails, intent, answer policy, memory ──
     // Reuses the runtime turn's synchronous prelude verbatim. The dummy port +
@@ -725,7 +725,12 @@ async fn run_chat_stream(
         };
         plan_stream_turn(input, &audit_ctx, deps)
             .await
-            .map_err(|e| AppError::ServiceUnavailable(format!("runtime prelude: {e}")))?
+            .map_err(|e| {
+                AppError::Fault(seal(
+                    FaultCode::ServerUnavailable,
+                    &format!("runtime prelude: {e}"),
+                ))
+            })?
     };
 
     // ── act on the plan ──
@@ -761,7 +766,7 @@ async fn run_chat_stream(
             .write(
                 &audit_ctx,
                 AuditEvent::ResponseFailed {
-                    error_code: crate::server::codes::AUTHZ_INSUFFICIENT.to_string(),
+                    error_code: StableCode::AuthzInsufficient,
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
             )
@@ -790,14 +795,41 @@ async fn run_chat_stream(
                 },
             )
             .await
-            .map_err(|err| AppError::ServiceUnavailable(format!("audit authorization: {err}")))?;
+            .map_err(|err| {
+                AppError::Fault(seal(
+                    FaultCode::ServerUnavailable,
+                    &format!("audit authorization: {err}"),
+                ))
+            })?;
     }
 
     // ── build the route's pipeline (streaming) ──
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(INSIGHT_STREAM_BUFFER);
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
-    let (orchestrator, pipeline_id) =
-        select_pipeline(&state, &normalized, &decision, sink.clone())?;
+    let (orchestrator, pipeline_id) = match select_pipeline(
+        &state,
+        &normalized,
+        &decision,
+        sink.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(fault) => {
+            // A pipeline-construction failure is a ResponseFailed too (parity with `/v1`).
+            if let Err(err) = audit
+                .write(
+                    &audit_ctx,
+                    AuditEvent::ResponseFailed {
+                        error_code: fault.code().into(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                )
+                .await
+            {
+                warn!(error = %err, %route, "chat stream: audit ResponseFailed (pipeline build) failed");
+            }
+            return Err(AppError::Fault(fault));
+        }
+    };
     // The pipeline that actually ran, not the top intent: the memory replay filter keys its
     // stricter report rule off this (a mixed-topic report can be stored under a topic intent).
     let ran_report_pipeline =
@@ -844,7 +876,7 @@ async fn run_chat_stream(
         }
 
         let mut response = String::new();
-        let mut failure: Option<String> = None;
+        let mut failure: Option<ClientFault> = None;
         let mut completed = false;
 
         while let Some(event) = rx.recv().await {
@@ -860,7 +892,7 @@ async fn run_chat_stream(
                     };
                     completed = true;
                 }
-                AgentEvent::Error { message } => failure = Some(message.clone()),
+                AgentEvent::Error(fault) => failure = Some(fault.clone()),
                 _ => {}
             }
             // The degradation notice must survive the terminal `clear`, so it rides on the
@@ -878,20 +910,45 @@ async fn run_chat_stream(
             }
         }
 
-        // Channel closed → the run finished. A stage failure already surfaced as
-        // an `error` frame during draining; only a task panic needs a fallback.
-        if let Err(join) = run.await {
-            yield Ok::<_, Infallible>(sse_event(StreamFrame::Error {
-                data: format!("agent task failed: {join}"),
-                code: crate::server::codes::SERVER_INTERNAL.to_string(),
-            }));
+        // Channel closed → the run finished. A stage failure normally surfaced as an `error`
+        // frame during draining; the run's own result covers what the lossy channel or the
+        // pipeline itself can leave without a terminal frame — a dropped `Error` event (the fault
+        // is the same one, same ref), a task panic, and a run that ended without a `Final`
+        // payload. Each adds the one terminal `error` frame (and so the one `ResponseFailed`
+        // audit below), and only when no `done` / `error` frame went out already.
+        let terminal_sent = failure.is_some() || completed;
+        match run.await {
+            Ok(Err(fault)) if !terminal_sent => {
+                yield Ok::<_, Infallible>(sse_event(StreamFrame::Error(fault.clone())));
+                failure = Some(fault);
+            }
+            Ok(Ok(payload)) if !terminal_sent && !matches!(payload, AgentPayload::Final(_)) => {
+                let fault = seal(
+                    FaultCode::ServerInternal,
+                    &format!("pipeline produced no final result (got {:?})", payload.kind()),
+                );
+                yield Ok::<_, Infallible>(sse_event(StreamFrame::Error(fault.clone())));
+                failure = Some(fault);
+            }
+            Err(join) if !terminal_sent => {
+                let fault = seal(FaultCode::ServerInternal, &format!("agent task failed: {join}"));
+                yield Ok::<_, Infallible>(sse_event(StreamFrame::Error(fault.clone())));
+                failure = Some(fault);
+            }
+            Err(join) => {
+                // The client already has its terminal frame; the failure is only logged.
+                warn!(%route, "chat stream: agent task failed after the terminal frame: {join}");
+            }
+            // A `Final` whose `Finished` event the lossy channel dropped ends with no terminal
+            // frame and no audit — a known gap, not handled here.
+            Ok(_) => {}
         }
 
         // ── post-stream side effects (parity with the runtime turn) ──
         let duration_ms = started.elapsed().as_millis() as u64;
-        if let Some(error_code) = failure {
+        if let Some(fault) = failure {
             if let Err(e) = audit
-                .write(&audit_ctx, AuditEvent::ResponseFailed { error_code, duration_ms })
+                .write(&audit_ctx, AuditEvent::ResponseFailed { error_code: fault.code().into(), duration_ms })
                 .await
             {
                 warn!(error = %e, %route, "chat stream: audit ResponseFailed failed");
@@ -945,10 +1002,20 @@ fn sse_event(frame: StreamFrame) -> Event {
 ///
 /// Unlike [`AppError`] (which serializes to the host's flat `{"error": "..."}`), this emits the
 /// OpenAI envelope `{"error": {"message", "type"}}` an OpenAI client / agentgateway expects.
-fn openai_error(status: StatusCode, error_type: &str, message: impl Into<String>) -> Response {
+fn openai_error(status: StatusCode, error_type: &'static str, message: &'static str) -> Response {
     (
         status,
         Json(openai::OpenAiErrorBody::new(error_type, message)),
+    )
+        .into_response()
+}
+
+/// The OpenAI error [`Response`] of a sealed fault: the status its code maps to, and the envelope
+/// with the code's fixed sentence plus the error ref.
+fn openai_fault(fault: &ClientFault) -> Response {
+    (
+        fault_status(fault.code()),
+        Json(openai::OpenAiErrorBody::from_fault(fault)),
     )
         .into_response()
 }
@@ -997,16 +1064,17 @@ fn with_prefix(prefix: &str, answer: String) -> String {
 /// are read off the channel, where a dropped event merely under-counts tokens.
 ///
 /// - a `Final` payload → its `assistant` text is the answer;
-/// - any other terminal payload → a wiring fault (the pipeline ended without a final result);
-/// - an [`AgentError`] → its `Display` is the failure message.
-fn resolve_outcome(outcome: Result<AgentPayload, AgentError>) -> Result<String, String> {
+/// - any other terminal payload → a wiring fault (the pipeline ended without a final result),
+///   sealed as `server.internal`;
+/// - a [`ClientFault`] → the run's own sealed fault, passed through (its ref already logged).
+fn resolve_outcome(outcome: Result<AgentPayload, ClientFault>) -> Result<String, ClientFault> {
     match outcome {
         Ok(AgentPayload::Final(result)) => Ok(result.assistant),
-        Ok(other) => Err(format!(
-            "pipeline produced no final result (got {:?})",
-            other.kind()
+        Ok(other) => Err(seal(
+            FaultCode::ServerInternal,
+            &format!("pipeline produced no final result (got {:?})", other.kind()),
         )),
-        Err(err) => Err(err.to_string()),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -1076,6 +1144,25 @@ pub async fn chat_completions(
     Extension(identity): Extension<IdentityContext>,
     req: Result<Json<openai::ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    run_chat_completions(state, identity, req, build_openai_pipeline).await
+}
+
+/// Builds `/v1`'s pipeline: [`build_openai_pipeline`] in production. A parameter only so a test can
+/// drive the real handler body over a pipeline that panics or ends without a `Final` payload.
+type OpenAiPipelineBuilder = fn(
+    &AppState,
+    bool,
+    &[String],
+    Option<Arc<dyn EventSink>>,
+) -> anyhow::Result<(Orchestrator, PipelineId)>;
+
+/// The body of [`chat_completions`], over the pipeline `build` returns.
+async fn run_chat_completions(
+    state: AppState,
+    identity: IdentityContext,
+    req: Result<Json<openai::ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
+    build: OpenAiPipelineBuilder,
+) -> Response {
     // ── parse body (ERR2: malformed JSON / missing fields) ──
     let Json(req) = match req {
         Ok(json) => json,
@@ -1087,7 +1174,7 @@ pub async fn chat_completions(
             return openai_error(
                 status,
                 openai::error_type_for_status(status.as_u16()),
-                format!("invalid request body: {rejection}"),
+                json_rejection_message(&rejection),
             );
         }
     };
@@ -1180,11 +1267,10 @@ pub async fn chat_completions(
         match plan_stream_turn(input, &audit_ctx, deps).await {
             Ok(plan) => plan,
             Err(e) => {
-                return openai_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    openai::ERR_SERVER,
-                    format!("runtime prelude: {e}"),
-                );
+                return openai_fault(&seal(
+                    FaultCode::ServerUnavailable,
+                    &format!("runtime prelude: {e}"),
+                ));
             }
         }
     };
@@ -1242,7 +1328,7 @@ pub async fn chat_completions(
             .write(
                 &audit_ctx,
                 crate::runtime::audit::AuditEvent::ResponseFailed {
-                    error_code: crate::server::codes::AUTHZ_INSUFFICIENT.to_string(),
+                    error_code: StableCode::AuthzInsufficient,
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
             )
@@ -1271,11 +1357,10 @@ pub async fn chat_completions(
             )
             .await
         {
-            return openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                openai::ERR_SERVER,
-                format!("audit authorization: {err}"),
-            );
+            return openai_fault(&seal(
+                FaultCode::ServerUnavailable,
+                &format!("audit authorization: {err}"),
+            ));
         }
     }
 
@@ -1290,6 +1375,7 @@ pub async fn chat_completions(
     if stream {
         openai_stream_response(
             &state,
+            build,
             report,
             initial,
             prefix,
@@ -1307,6 +1393,7 @@ pub async fn chat_completions(
     } else {
         openai_buffered_response(
             &state,
+            build,
             report,
             initial,
             &prefix,
@@ -1378,6 +1465,7 @@ fn openai_refusal(
 #[allow(clippy::too_many_arguments)]
 async fn openai_buffered_response(
     state: &AppState,
+    build: OpenAiPipelineBuilder,
     report: bool,
     initial: AgentPayload,
     prefix: &str,
@@ -1393,7 +1481,7 @@ async fn openai_buffered_response(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(INSIGHT_STREAM_BUFFER);
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
 
-    let (orchestrator, pipeline_id) = match build_openai_pipeline(
+    let (orchestrator, pipeline_id) = match build(
         state,
         report,
         effective_data_grant,
@@ -1404,13 +1492,13 @@ async fn openai_buffered_response(
             // Finding #6: a pipeline-construction failure is a ResponseFailed too — audit it before
             // the 502, so this early return has the same audit trail as a stage failure below
             // (warn-only, parity with the success/failure paths).
-            let message = format!("{e:#}");
+            let fault = seal(FaultCode::ServerInternal, &format!("{e:#}"));
             let duration_ms = started.elapsed().as_millis() as u64;
             if let Err(err) = audit
                 .write(
                     &audit_ctx,
                     AuditEvent::ResponseFailed {
-                        error_code: message.clone(),
+                        error_code: fault.code().into(),
                         duration_ms,
                     },
                 )
@@ -1418,7 +1506,7 @@ async fn openai_buffered_response(
             {
                 warn!(error = %err, "chat_completions: audit ResponseFailed (pipeline build) failed");
             }
-            return openai_error(StatusCode::BAD_GATEWAY, openai::ERR_UPSTREAM, message);
+            return openai_fault(&fault);
         }
     };
 
@@ -1454,7 +1542,10 @@ async fn openai_buffered_response(
     // Channel closed → the run finished. Its result is authoritative for the answer / failure.
     let result = match run.await {
         Ok(inner) => resolve_outcome(inner),
-        Err(join) => Err(format!("agent task failed: {join}")),
+        Err(join) => Err(seal(
+            FaultCode::ServerInternal,
+            &format!("agent task failed: {join}"),
+        )),
     };
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1479,14 +1570,14 @@ async fn openai_buffered_response(
             }
             Json(openai::build_response(&answer, id, model, created, usage)).into_response()
         }
-        Err(message) => {
-            // A stage failed (ERR5), the pipeline produced no final result, or the task panicked
-            // (parity with the stream path: surfaced as an upstream error).
+        Err(fault) => {
+            // A stage failed (ERR5, `upstream.error` → 502), the pipeline produced no final
+            // result, or the task panicked (`server.internal` → 500). The code decides the status.
             if let Err(e) = audit
                 .write(
                     &audit_ctx,
                     AuditEvent::ResponseFailed {
-                        error_code: message.clone(),
+                        error_code: fault.code().into(),
                         duration_ms,
                     },
                 )
@@ -1494,7 +1585,7 @@ async fn openai_buffered_response(
             {
                 warn!(error = %e, "chat_completions: audit ResponseFailed failed");
             }
-            openai_error(StatusCode::BAD_GATEWAY, openai::ERR_UPSTREAM, message)
+            openai_fault(&fault)
         }
     }
 }
@@ -1511,6 +1602,7 @@ async fn openai_buffered_response(
 #[allow(clippy::too_many_arguments)]
 async fn openai_stream_response(
     state: &AppState,
+    build: OpenAiPipelineBuilder,
     report: bool,
     initial: AgentPayload,
     prefix: String,
@@ -1527,7 +1619,7 @@ async fn openai_stream_response(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(INSIGHT_STREAM_BUFFER);
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
 
-    let (orchestrator, pipeline_id) = match build_openai_pipeline(
+    let (orchestrator, pipeline_id) = match build(
         state,
         report,
         effective_data_grant,
@@ -1537,13 +1629,13 @@ async fn openai_stream_response(
         Err(e) => {
             // Finding #6: audit the pipeline-construction failure before the 502, matching the
             // buffered path and the stage-failure audit at the stream's tail (warn-only).
-            let message = format!("{e:#}");
+            let fault = seal(FaultCode::ServerInternal, &format!("{e:#}"));
             let duration_ms = started.elapsed().as_millis() as u64;
             if let Err(err) = audit
                 .write(
                     &audit_ctx,
                     AuditEvent::ResponseFailed {
-                        error_code: message.clone(),
+                        error_code: fault.code().into(),
                         duration_ms,
                     },
                 )
@@ -1551,7 +1643,7 @@ async fn openai_stream_response(
             {
                 warn!(error = %err, "chat_completions stream: audit ResponseFailed (pipeline build) failed");
             }
-            return openai_error(StatusCode::BAD_GATEWAY, openai::ERR_UPSTREAM, message);
+            return openai_fault(&fault);
         }
     };
 
@@ -1588,7 +1680,10 @@ async fn openai_stream_response(
         // Channel closed → the run finished. Its result is authoritative for the answer / failure.
         let result = match run.await {
             Ok(inner) => resolve_outcome(inner),
-            Err(join) => Err(format!("agent task failed: {join}")),
+            Err(join) => Err(seal(
+                FaultCode::ServerInternal,
+                &format!("agent task failed: {join}"),
+            )),
         };
 
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -1632,7 +1727,7 @@ async fn openai_stream_response(
                 }
                 yield Ok::<_, Infallible>(Event::default().data("[DONE]"));
             }
-            Err(message) => {
+            Err(fault) => {
                 // A stage failed (ERR5), the pipeline produced no final result, or the task
                 // panicked. Response headers are already `200` (SSE), so surface the failure in-band
                 // as an OpenAI error object, then `[DONE]`.
@@ -1640,7 +1735,7 @@ async fn openai_stream_response(
                     .write(
                         &audit_ctx,
                         AuditEvent::ResponseFailed {
-                            error_code: message.clone(),
+                            error_code: fault.code().into(),
                             duration_ms,
                         },
                     )
@@ -1648,7 +1743,7 @@ async fn openai_stream_response(
                 {
                     warn!(error = %e, "chat_completions stream: audit ResponseFailed failed");
                 }
-                let body = openai::OpenAiErrorBody::new(openai::ERR_UPSTREAM, message);
+                let body = openai::OpenAiErrorBody::from_fault(&fault);
                 yield Ok::<_, Infallible>(
                     Event::default()
                         .json_data(&body)
@@ -1730,10 +1825,7 @@ fn insight_frames(event: AgentEvent) -> Vec<StreamFrame> {
             StreamFrame::Token { data: assistant },
             StreamFrame::Done,
         ],
-        AgentEvent::Error { message } => vec![StreamFrame::Error {
-            data: message,
-            code: crate::server::codes::UPSTREAM_ERROR.to_string(),
-        }],
+        AgentEvent::Error(fault) => vec![StreamFrame::Error(fault)],
         // Internal framing (stage produced, tool execution, reasoning deltas) is not surfaced to
         // the browser yet.
         _ => vec![],
@@ -1858,14 +1950,10 @@ mod tests {
                 StreamFrame::Done,
             ]
         );
+        let fault = seal(FaultCode::UpstreamError, &"boom");
         assert_eq!(
-            insight_frames(AgentEvent::Error {
-                message: "boom".into()
-            }),
-            vec![StreamFrame::Error {
-                data: "boom".into(),
-                code: crate::server::codes::UPSTREAM_ERROR.into(),
-            }]
+            insight_frames(AgentEvent::Error(fault.clone())),
+            vec![StreamFrame::Error(fault)]
         );
         // Internal framing (stage produced) surfaces nothing on the wire for now.
         assert!(insight_frames(AgentEvent::StageProduced {
@@ -1913,11 +2001,11 @@ mod tests {
     #[test]
     fn status_to_app_error_maps_4xx_to_bad_request_else_unavailable() {
         assert!(matches!(
-            status_to_app_error(400, "input_required".into()),
+            status_to_app_error(400, "input_required"),
             AppError::BadRequest(_)
         ));
         assert!(matches!(
-            status_to_app_error(500, "boom".into()),
+            status_to_app_error(500, "boom"),
             AppError::ServiceUnavailable(_)
         ));
     }
@@ -2226,13 +2314,9 @@ mod tests {
         }));
         assert_eq!(resolve_outcome(final_ok), Ok("THE ANSWER".into()));
 
-        // A capability error (incl. the unknown-pipeline early return, which emits NO Error event)
-        // surfaces its Display as the failure — the drain-only path would have missed it entirely.
-        let cap_err = Err(AgentError::Capability("unknown pipeline: p".into()));
-        assert_eq!(
-            resolve_outcome(cap_err),
-            Err("capability error: unknown pipeline: p".into())
-        );
+        // The run's own fault passes through untouched — same code, same ref (no second seal).
+        let fault = seal(FaultCode::UpstreamError, &"stage failed");
+        assert_eq!(resolve_outcome(Err(fault.clone())), Err(fault));
 
         // A non-Final terminal payload is a wiring fault, not a silent success.
         let now2 = now;
@@ -2241,7 +2325,8 @@ mod tests {
             history: vec![],
             now: now2,
         }));
-        assert!(resolve_outcome(not_final).is_err());
+        let wiring = resolve_outcome(not_final).expect_err("a non-final payload is a failure");
+        assert_eq!(wiring.code(), FaultCode::ServerInternal);
     }
 
     /// Collect the payloads of every `data: <payload>` line of an SSE body, in order.
@@ -2397,5 +2482,438 @@ mod tests {
         assert!(is_ss_route("/ss-report"));
         assert!(!is_ss_route("/agent/stream"));
         assert!(!is_ss_route("/v1/chat/completions"));
+    }
+
+    /// The exits of a run that do not come from a stage's own `Error` event — a dropped event, a
+    /// task panic, an unknown pipeline, a run without a `Final` payload — driven through the real
+    /// handler bodies ([`run_chat_stream`], [`run_chat_completions`]) over scripted pipelines.
+    /// Each ends in exactly one sealed terminal (frame or object), one `ResponseFailed` audit with
+    /// that code, and one sealed log line under the ref the client saw.
+    mod sealed_exits {
+        use super::*;
+        use crate::agent::config::SubAgentId;
+        use crate::agent::engine::SubAgent;
+        use crate::agent::payload::{AgentError, FinalResult, PayloadKind};
+        use crate::fault_taint::{
+            assert_fault_outward, state_with, Outward, SealLedger, Surface, INSIGHT_PROMPT,
+            STARCHARGER_FINANCE,
+        };
+        use crate::mcp_error_taint::{guarded, DATA_TOOLS};
+        use crate::server::actor::ActorKey;
+        use crate::server::falcon::Permissions;
+
+        const FLOOD_SECRET: &str = "sealedexitflood5d1c0e";
+        const FAST_SECRET: &str = "sealedexitfast93be27";
+        const PANIC_SECRET: &str = "sealedexitpanic0a7f41";
+        /// Each test's markers are its own: tests share the process-wide log capture.
+        const V1_PANIC_SECRET: &str = "sealedexitv1panic6e2b90";
+        const UNKNOWN_SECRET: &str = "sealedexitunknownc2d9b8";
+        /// More deltas than the channel holds ([`INSIGHT_STREAM_BUFFER`]), so with the body not
+        /// yet read the stage's terminal `Error` event is dropped.
+        const FLOOD: usize = 9000;
+
+        enum Behavior {
+            FloodThenFail,
+            Fail,
+            Panic(&'static str),
+            PassThrough,
+            Final,
+        }
+
+        struct ScriptedStage {
+            id: SubAgentId,
+            behavior: Behavior,
+            sink: Arc<dyn EventSink>,
+        }
+
+        #[async_trait::async_trait]
+        impl SubAgent for ScriptedStage {
+            fn id(&self) -> &SubAgentId {
+                &self.id
+            }
+            fn accepts(&self) -> &'static [PayloadKind] {
+                &[PayloadKind::Initial]
+            }
+            async fn run(&self, input: AgentPayload) -> Result<AgentPayload, AgentError> {
+                match self.behavior {
+                    Behavior::FloodThenFail => {
+                        for _ in 0..FLOOD {
+                            self.sink
+                                .emit(AgentEvent::ContentDelta { text: "x".into() });
+                        }
+                        Err(AgentError::Capability(seal(
+                            FaultCode::UpstreamError,
+                            &format!("stage failed: {FLOOD_SECRET}"),
+                        )))
+                    }
+                    Behavior::Fail => Err(AgentError::Capability(seal(
+                        FaultCode::UpstreamError,
+                        &format!("stage failed: {FAST_SECRET}"),
+                    ))),
+                    Behavior::Panic(secret) => panic!("stage blew up: {secret}"),
+                    Behavior::PassThrough => Ok(input),
+                    Behavior::Final => {
+                        let AgentPayload::Initial(initial) = input else {
+                            unreachable!("accepts Initial only")
+                        };
+                        Ok(AgentPayload::Final(FinalResult {
+                            user: initial.prompt,
+                            assistant: "the answer".into(),
+                            now: initial.now,
+                            artifacts: Default::default(),
+                        }))
+                    }
+                }
+            }
+        }
+
+        fn pipeline_of(behavior: Behavior, sink: Arc<dyn EventSink>) -> (Orchestrator, PipelineId) {
+            let id = PipelineId("scripted".into());
+            let mut orch = Orchestrator::new();
+            orch.insert(
+                id.clone(),
+                vec![Arc::new(ScriptedStage {
+                    id: SubAgentId("scripted".into()),
+                    behavior,
+                    sink,
+                })],
+            );
+            (orch, id)
+        }
+
+        // `PipelineSelector`s (SSE routes) — fn pointers, so each behavior is its own fn.
+        type Selected = Result<(Orchestrator, PipelineId), ClientFault>;
+        fn flood_then_fail(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_of(Behavior::FloodThenFail, sink))
+        }
+        fn fail(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_of(Behavior::Fail, sink))
+        }
+        fn panics(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_of(Behavior::Panic(PANIC_SECRET), sink))
+        }
+        fn not_final(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_of(Behavior::PassThrough, sink))
+        }
+        fn final_answer(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_of(Behavior::Final, sink))
+        }
+        fn unknown_pipeline(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            _: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok((Orchestrator::new(), PipelineId(UNKNOWN_SECRET.into())))
+        }
+
+        // `OpenAiPipelineBuilder`s (`/v1`).
+        type Built = anyhow::Result<(Orchestrator, PipelineId)>;
+        fn build_panics(
+            _: &AppState,
+            _: bool,
+            _: &[String],
+            sink: Option<Arc<dyn EventSink>>,
+        ) -> Built {
+            Ok(pipeline_of(
+                Behavior::Panic(V1_PANIC_SECRET),
+                sink.expect("a sink"),
+            ))
+        }
+        fn build_not_final(
+            _: &AppState,
+            _: bool,
+            _: &[String],
+            sink: Option<Arc<dyn EventSink>>,
+        ) -> Built {
+            Ok(pipeline_of(Behavior::PassThrough, sink.expect("a sink")))
+        }
+
+        fn allow_all(
+            _: &AppState,
+            _: &IdentityContext,
+            _: &NormalizedInput,
+        ) -> AuthorizationDecision {
+            AuthorizationDecision {
+                allowed: true,
+                ..Default::default()
+            }
+        }
+
+        fn identity() -> IdentityContext {
+            IdentityContext {
+                actor_key: ActorKey::derive(123, b"0123456789abcdef0123456789abcdef")
+                    .expect("test actor key"),
+                permissions: Permissions {
+                    user_id: 123,
+                    codes: [STARCHARGER_FINANCE.to_string()].into_iter().collect(),
+                },
+            }
+        }
+
+        /// `/agent/stream`'s body over `select`; the body is read `read_after` after the response.
+        async fn sse_run(select: PipelineSelector, read_after: Duration) -> Outward {
+            let llm = crate::test_support::ScriptedChatCompletions::start();
+            let (state, _mcp, audit) =
+                state_with(&llm.base_url, DATA_TOOLS, &[STARCHARGER_FINANCE]).await;
+            let response = run_chat_stream(
+                state,
+                identity(),
+                AgentRequest {
+                    history: vec![],
+                    prompt: INSIGHT_PROMPT.into(),
+                    session_id: None,
+                    option_id: None,
+                },
+                "/agent/stream",
+                None,
+                allow_all,
+                select,
+            )
+            .await
+            .expect("the stream opens");
+            tokio::time::sleep(read_after).await;
+            let status = response.status();
+            let body = body_string(response).await;
+            assert_eq!(llm.requests(), 0, "the scripted pipeline calls no LLM");
+            Outward {
+                status,
+                body,
+                audit: audit.records(),
+            }
+        }
+
+        /// `/v1/chat/completions`'s body over `build`.
+        async fn v1_run(build: OpenAiPipelineBuilder, stream: bool) -> Outward {
+            let llm = crate::test_support::ScriptedChatCompletions::start();
+            let (state, _mcp, audit) =
+                state_with(&llm.base_url, DATA_TOOLS, &[STARCHARGER_FINANCE]).await;
+            let req: openai::ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test/model",
+                "messages": [{"role": "user", "content": INSIGHT_PROMPT}],
+                "stream": stream,
+            }))
+            .expect("a request");
+            let response = run_chat_completions(state, identity(), Ok(Json(req)), build).await;
+            let status = response.status();
+            let body = body_string(response).await;
+            Outward {
+                status,
+                body,
+                audit: audit.records(),
+            }
+        }
+
+        fn frames(body: &str, event: &str) -> usize {
+            sse_data_lines(body)
+                .iter()
+                .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                .filter(|frame| frame["event"] == event)
+                .count()
+        }
+
+        /// A stage floods the channel past its buffer, then fails: its `Error` event is dropped.
+        /// The run's own result adds the one `upstream.error` frame (same fault, same ref) and
+        /// the one audit.
+        #[tokio::test]
+        async fn a_dropped_error_event_still_ends_the_stream_with_one_sealed_frame() {
+            guarded(async {
+                let out = sse_run(flood_then_fail, Duration::from_millis(500)).await;
+                assert!(
+                    frames(&out.body, "token") < FLOOD,
+                    "the flood must overflow the channel, or this test is not about a dropped event"
+                );
+                let ref_id = assert_fault_outward(
+                    "dropped Error event",
+                    &out,
+                    Surface::SseFrame,
+                    StatusCode::OK,
+                    "upstream.error",
+                    true,
+                    &[FLOOD_SECRET],
+                );
+                assert_eq!(frames(&out.body, "done"), 0);
+                SealLedger::new(&[FLOOD_SECRET]).sealed_once(&ref_id, "upstream.error");
+            })
+            .await
+        }
+
+        /// A fast failure: the stage's own `Error` event arrives, and the run's result must not
+        /// add a second frame or a second audit.
+        #[tokio::test]
+        async fn a_failed_stage_yields_exactly_one_error_frame() {
+            guarded(async {
+                let out = sse_run(fail, Duration::ZERO).await;
+                let ref_id = assert_fault_outward(
+                    "fast failure",
+                    &out,
+                    Surface::SseFrame,
+                    StatusCode::OK,
+                    "upstream.error",
+                    true,
+                    &[FAST_SECRET],
+                );
+                SealLedger::new(&[FAST_SECRET]).sealed_once(&ref_id, "upstream.error");
+            })
+            .await
+        }
+
+        /// The pipeline task panics: one sealed `server.internal` frame and audit; the panic text
+        /// only on the sealed line.
+        #[tokio::test]
+        async fn a_panicking_pipeline_task_is_one_sealed_server_internal_frame() {
+            guarded(async {
+                let out = sse_run(panics, Duration::ZERO).await;
+                let ref_id = assert_fault_outward(
+                    "task panic",
+                    &out,
+                    Surface::SseFrame,
+                    StatusCode::OK,
+                    "server.internal",
+                    true,
+                    &[PANIC_SECRET],
+                );
+                let line = SealLedger::new(&[PANIC_SECRET]).sealed_once(&ref_id, "server.internal");
+                assert!(line.contains(PANIC_SECRET), "the panic is logged: {line}");
+            })
+            .await
+        }
+
+        /// An unknown pipeline id: `run_emitting` emits the sealed `server.internal` fault as its
+        /// `Error` event and returns the same fault — one frame, one audit.
+        #[tokio::test]
+        async fn an_unknown_pipeline_is_one_sealed_server_internal_frame() {
+            guarded(async {
+                let out = sse_run(unknown_pipeline, Duration::ZERO).await;
+                let ref_id = assert_fault_outward(
+                    "unknown pipeline",
+                    &out,
+                    Surface::SseFrame,
+                    StatusCode::OK,
+                    "server.internal",
+                    true,
+                    &[UNKNOWN_SECRET],
+                );
+                SealLedger::new(&[UNKNOWN_SECRET]).sealed_once(&ref_id, "server.internal");
+            })
+            .await
+        }
+
+        /// A run that ends without a `Final` payload sends no `done` and no answer: the client
+        /// gets the one sealed `server.internal` frame and the turn its one `ResponseFailed`.
+        #[tokio::test]
+        async fn a_run_without_a_final_payload_is_one_sealed_server_internal_frame() {
+            guarded(async {
+                let out = sse_run(not_final, Duration::ZERO).await;
+                let ref_id = assert_fault_outward(
+                    "non-Final run",
+                    &out,
+                    Surface::SseFrame,
+                    StatusCode::OK,
+                    "server.internal",
+                    true,
+                    &[],
+                );
+                assert_eq!(frames(&out.body, "done"), 0);
+                SealLedger::new(&[]).sealed_once(&ref_id, "server.internal");
+            })
+            .await
+        }
+
+        /// The control: a `Final` run ends with `done`, no `error` frame and no `ResponseFailed`.
+        #[tokio::test]
+        async fn a_final_run_ends_with_done_and_no_error() {
+            guarded(async {
+                let out = sse_run(final_answer, Duration::ZERO).await;
+                assert_eq!(out.status, StatusCode::OK);
+                assert_eq!(frames(&out.body, "done"), 1, "{}", out.body);
+                assert_eq!(frames(&out.body, "error"), 0, "{}", out.body);
+                assert!(
+                    out.audit
+                        .iter()
+                        .all(|record| !record.contains("response_failed")),
+                    "{:?}",
+                    out.audit
+                );
+                assert!(
+                    out.audit
+                        .iter()
+                        .any(|record| record.contains("response_completed")),
+                    "{:?}",
+                    out.audit
+                );
+            })
+            .await
+        }
+
+        /// `/v1`, buffered and streamed: a pipeline task panic and a run without a `Final` payload
+        /// are each one sealed `server.internal` error object (`500`, or in-band on the `200`
+        /// stream with `type` `server_error`) and one audit.
+        #[tokio::test]
+        async fn v1_task_panic_and_non_final_run_are_sealed_server_internal() {
+            guarded(async {
+                for (label, build, markers) in [
+                    (
+                        "panic",
+                        build_panics as OpenAiPipelineBuilder,
+                        &[V1_PANIC_SECRET][..],
+                    ),
+                    (
+                        "non-Final",
+                        build_not_final as OpenAiPipelineBuilder,
+                        &[][..],
+                    ),
+                ] {
+                    let mut ledger = SealLedger::new(markers);
+                    for (stream, surface, status) in [
+                        (
+                            false,
+                            Surface::OpenAiObject,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        ),
+                        (true, Surface::OpenAiStream, StatusCode::OK),
+                    ] {
+                        let out = v1_run(build, stream).await;
+                        let label = format!("/v1 {label} stream={stream}");
+                        let ref_id = assert_fault_outward(
+                            &label,
+                            &out,
+                            surface,
+                            status,
+                            "server.internal",
+                            true,
+                            markers,
+                        );
+                        ledger.sealed_once(&ref_id, "server.internal");
+                    }
+                }
+            })
+            .await
+        }
     }
 }

@@ -99,7 +99,7 @@ fn summarize(ev: &AgentEvent) -> String {
         AgentEvent::Finished { assistant } => {
             format!("[finished] {} chars", assistant.chars().count())
         }
-        AgentEvent::Error { message } => format!("[error] {message}"),
+        AgentEvent::Error(fault) => format!("[error] {} {}", fault.code().as_str(), fault.ref_id()),
     }
 }
 
@@ -227,7 +227,7 @@ async fn terminal_stage_streams_its_answer_from_the_datacenter() {
     // socket close.
     let mut events = Vec::new();
     while let Some(ev) = rx.recv().await {
-        let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error { .. });
+        let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error(_));
         // Stream answer tokens inline; put structural events (incl. the terminal one, which
         // `summarize` renders as `[finished] N chars`) on their own lines.
         match &ev {

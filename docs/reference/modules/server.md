@@ -68,18 +68,58 @@ Kubernetes probe 可配置 headers；實際相容性取決於 deployment profile
 
 ## 錯誤映射
 
-`AppError`（`BadRequest 400` / `BadGateway 502` / `ServiceUnavailable 503`）為 HTTP 對外錯誤；
-runtime 內部的 `RuntimeError` 經 `runtime_error_to_app_error` 轉成 `AppError`。
-sub-agent 層的 `AgentError` 在 `/agent/stream` 由 `resolve_outcome` 收斂成 SSE `error` frame；
-在 `/v1/chat/completions` 收斂成 OpenAI envelope。原本把它映射成 HTTP status 的
-`insight_error_to_app_error`（`Capability` → 502、其餘 → 503）隨非串流端點一併移除。
+`AppError` 是 host 路由的 HTTP 對外錯誤：`BadRequest`（400，`request.invalid`）與
+`ServiceUnavailable`（503，`server.unavailable`）只裝 `&'static str`——**我們自己寫的**固定句子或
+runtime error code 常數，執行期組出來的字串放不進去；任何來自失敗的東西都走
+`AppError::Fault(ClientFault)`，status 由 code 決定（`fault_status`，對三個 fault code 窮舉：
+`upstream.error` 502、`server.unavailable` 503、`server.internal` 500）。
+sub-agent 層的失敗在 `/agent/stream` 是 SSE `error` frame，在 `/v1/chat/completions` 是 OpenAI
+error 物件，兩者都從同一個 `ClientFault` 產生。
 
-`JsonRejection` 的處理**兩端點群不同**：
+`JsonRejection` 的 status **兩端點群不同**（文字則相同，見下表）：
 
 - `/agent/stream`：經 `impl From<JsonRejection> for AppError` 一律轉 **400**，
   因此 >64 KiB body 也是 400 而非 413（掩蓋了 extractor 的原始 status）。
 - `/v1/chat/completions`：經 `json_rejection_status` 依 extractor 自己的 status
   分流成 413 / 415 / 400。
+
+## 對外錯誤邊界（`fault`）
+
+[`src/fault.rs`](../../../src/fault.rs) 是第二道錯誤邊界（第一道是
+[`mcp_client` 的 `ToolCallError`](./mcp-client.md#工具呼叫的錯誤邊界)）。對外產物——HTTP 回應本體、
+SSE `error` frame、OpenAI error 物件、audit 的 `error_code`——只能帶 stable code、該 code 的固定句子、
+error ref。內部文字（`anyhow` 鏈、provider 回應本體、URL、型別名）只在失敗被 `seal` 的那一刻連同
+ref 記一筆 log。
+
+| 不變量 | 由什麼強制 |
+|---|---|
+| `ClientFault` 只有 `code: FaultCode`（`upstream.error`、`server.unavailable`、`server.internal` 三個值的封閉 enum；其他 stable code 不可能被 seal，`seal(StableCode::AuthzInsufficient, …)` 編譯不過）與 `ref_id: ErrorRef` 兩個私有欄位；沒有 `Display`、沒有 `std::error::Error`、沒有 `From<String>`、沒有 `From<anyhow::Error>`、沒有 `Default`、沒有 `new`：struct literal、`ClientFault::new`、`ClientFault::default()`、`text.into()`、從 `anyhow::Result` 用 `?`、`anyhow::Error::from(fault)`、`format!("{}", fault)` 都編譯不過 | `src/fault.rs` 的成對 doctest（`compile_fail` + 會編譯的對照組），`cargo test --doc fault` |
+| 建構 `ClientFault` 只有兩條路：`seal(code, &detail)`（新的 `err-` ref），與 `ClientFault::from_tool_call(&ToolCallError)`（**沿用** MCP client 已記 log 的 `mcp-` ref，不再記一次、不產生第二個 ref） | 型別本身（欄位私有）；`mcp_error_taint` 的 `assert_handler_run_clean`（MCP 來源時對外的 ref 是 `mcp-` 開頭，且就是那一筆 `MCP tools/call failed` 的 ref）、`agent::tools::tests::an_mcp_transport_failure_is_retryable_once_then_fatal` 與 `mcp_error_taint` 的 `tool_level`（致命錯誤的 ref 是 `mcp-`，不是新的） |
+| `AgentError::Capability`、`AgentEvent::Error`、`TurnEvent::Error`、`StreamFrame::Error`、`AppError::Fault` 都裝 `ClientFault`，不裝 `String`：`AgentError::Capability(format!(…))`、`AgentEvent::Error(String::from(…))`、`TurnEvent::Error(String::from(…))`、`AppError::Fault(format!(…))` 編譯不過 | `agent::payload`、`agent::events`、`runtime::turn`、`server::error` 的成對 doctest |
+| 不是 fault 的對外錯誤文字都是 `&'static str`：`AppError::BadRequest`／`ServiceUnavailable`、`ErrorBody::new`／`with_code`、`OpenAiErrorBody::new`／`with_code`（兩個 body 的欄位都私有）、`openai_error`、`identity_error`、`status_to_app_error`、`StreamPlan::Error.code`、`MapError::to_openai`、`TurnEvent::Rejected.code`；`/v1` 逾時句子是編譯期 `concat!` 出來的常數（與 `Duration` 同源）；rate-limit 句子唯一的變數是 `u64` 秒數（`rate_limit_message`）。`AppError::BadRequest(format!(…))`、`ErrorBody::with_code(…, &format!(…))`、`OpenAiErrorBody::new(…, &format!(…))` 編譯不過 | `server::error`、`server::openai` 的成對 doctest；型別本身 |
+| `seal` 記**恰好一筆** WARN log（`client fault sealed`，target `datacenter_agent::fault`，帶 `code=`、`error_ref=`、`detail=`）；`detail` 走與 MCP 同一個 `log_detail`：`scheme://…` 整段換成 `[redacted-url]`、控制與 bidi 字元跳脫成 `\u{…}`、上限 2000 字元（` …[cut]`）。LLM 錯誤記的是 `error_chain`（含 reqwest 的 source，例如 `Connection refused`） | `fault_taint::SealLedger`（每個 client 收到的 ref 恰好一行、level `WARN`、`code=` 對；而且本 crate 每一行帶識別字串的 log 都必須是某個 client 收到的 ref 的那一行——同一個失敗 seal 兩次會多出一行沒人收到的 ref，因此失敗）；`fault_taint::an_llm_http_500_with_a_hostile_body_leaks_nothing_and_cannot_forge_or_flood_the_log`（換行被跳脫、沒有偽造的行、300 KB 被截在 2600 字元內）、`a_refused_llm_connection_leaks_nothing`（URL 被遮、`refused` 在）、`a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing`（DSN 被遮） |
+| **sealed fault**（`AppError::Fault`、SSE `error` frame、OpenAI error 物件的 fault 形態）的句子與 code 一一對應：SSE frame 的 `data`、OpenAI 的 `message`、標準 envelope 的 `error` 都恰好是 `"<固定句子> (error ref <ref>)"`；frame 的 key 恰好是 `event`、`data`、`code`；OpenAI 物件恰好是 `message`、`type`、`code`。其他出口（`request.invalid` 的 JSON 拒絕與 `MapError`、`identity.*`、`auth.*`、`rate_limit.*`、runtime disabled／greeting 未就緒的 503、`/v1` 逾時 504、`StreamPlan::Error` 的 runtime code、`authz.insufficient` 的 `refusal` frame）**沒有 ref**，帶的是各自的固定句子或 code 常數——由上一列的 `&'static str` 型別強制，句子本身沒有逐字的 golden 測試 | `fault::tests::every_fault_code_has_its_own_golden_sentence`（句子逐字寫在測試裡）、`fault_taint::assert_fault_outward`（逐字比對句子、key 集合、code、`type`）、`tests/runtime_contract.rs` 的 `an_error_frame_carries_the_fixed_sentence_with_its_ref_and_the_stable_code` |
+| audit `ResponseFailed.error_code` 是 `StableCode`，不是 `String`：裝不進訊息全文 | 型別本身；`fault_taint::assert_fault_outward`（值屬於 `StableCode::ALL`，且等於預期 code）、`every_authored_code_keeps_its_status_through_the_router`（`authz.insufficient`） |
+| code 字串逐字固定 | `fault::tests::the_wire_strings_are_exactly_the_documented_ones` |
+| 對外產物上的 ref 就是 log 那一行的 ref（MCP 與非 MCP 來源都是） | `fault_taint::SealLedger`（以對外的 ref 找 log 行）；MCP 來源見 `mcp_error_taint::assert_handler_run_clean` |
+| async-openai 自己會把 provider 回應本體原樣記 log（5xx 在 WARN：`Server error: … - <body>`；解不開的 frame 在 ERROR），binary 的預設 log filter 因此加了 `async_openai=off` | `fault_taint::the_default_log_filter_keeps_provider_text_out_of_the_log`（前置條件：沒有這條 directive 時確實有偽造的行；有時只有 sealed 行帶識別字串） |
+| JSON extractor 的拒絕文字（serde 會寫出 `expected struct AgentRequest` 並回顯 body）換成每種拒絕一句固定文字（`json_rejection_message`），兩端點群相同 | `fault_taint::a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo` |
+
+**code 怎麼選**（`seal` 呼叫點的決定）：
+
+| 失敗 | code | HTTP（非串流）|
+|---|---|---|
+| LLM 呼叫失敗：HTTP 錯誤、frame 解不開、連不上、沒有 choice、被截斷、被內容過濾、串流無結束；MCP 工具連續失敗；stage 缺必要產物（`MissingArtifact`）、模型叫了沒授權的工具（`UnknownTool`）、stage 步數用完 | `upstream.error` | 502 |
+| pipeline 建構失敗（四個 selector、`/v1` 兩處）、未知 pipeline、stage 收到不接受的 payload（`Mismatch`）、pipeline 結束時不是 `Final`（`/v1` 與 SSE 路由都是）、pipeline task panic、async-openai 的 request／message builder 拒絕、OpenAI sub-router 的非逾時 middleware 錯誤 | `server.internal` | 500 |
+| runtime prelude 失敗（audit sink 等）、`PermissionDegraded` audit 寫入失敗 | `server.unavailable` | 503 |
+
+串流端點（`/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1` 的 `stream=true`）在 header 送出後失敗時一律是 `200` + 帶 code 的 frame／error 物件；在 header 之前（建構、prelude、授權 audit）失敗時與非串流相同。
+
+SSE 路由的 event channel 是有損的（`try_send`），所以 stage 的 `Error` event 可能被丟掉。channel 關閉後
+handler 讀 pipeline task 自己的結果補上**唯一**的終結 frame：被丟掉的 `Error`（同一個 fault、同一個
+ref）、task panic、不是 `Final` 的結束，各補一個 sealed `error` frame 與一筆 `ResponseFailed`；已經送出
+`done` 或 `error` frame 就不補。已知缺口：`Final` 的 `Finished` event 被丟掉時，client 收不到 `done` 也
+沒有 audit（未處理）。由 `server::handler::tests::sealed_exits` 經真的 handler 本體固定。
 
 詳見 [runtime error](./runtime-error.md)。
 

@@ -44,7 +44,7 @@ use rmcp::service::{RequestContext, RoleServer, RunningService};
 use rmcp::{RoleClient, ServerHandler, ServiceExt};
 use tokio::sync::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Layer as _, SubscriberExt};
 
 use crate::appstate::{AppRuntime, AppState, LlmDefaults, PromptBank};
 use crate::config::{AppConfig, InsightGrants};
@@ -1296,10 +1296,17 @@ pub(crate) fn install_tracing_capture() -> Arc<StdMutex<Vec<u8>>> {
         let writer = SharedTracingWriter {
             buffer: buffer.clone(),
         };
+        // async-openai's own lines print a provider's raw error body (`Server error: …`) and a
+        // raw unparsable stream frame; production turns them off (`logging`, `async_openai=off`,
+        // pinned by `fault_taint::the_default_log_filter_keeps_provider_text_out_of_the_log`).
+        // The capture drops them the same way, so the taint tests see the lines production keeps.
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .with_writer(writer),
+                .with_writer(writer)
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    !metadata.target().starts_with("async_openai")
+                })),
         );
         let _ = tracing::subscriber::set_global_default(subscriber);
     });
@@ -1870,6 +1877,191 @@ fn usage_chunk() -> serde_json::Value {
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         "system_fingerprint": null
     })
+}
+
+/// How a [`FailingChatCompletions`] answers every `chat/completions` request.
+#[derive(Clone, Debug)]
+pub(crate) enum LlmFailure {
+    /// This HTTP error status with this body (e.g. an OpenAI-style `{"error": {"message": …}}`,
+    /// whose text the provider wrote).
+    HttpError {
+        /// The status line's code.
+        status: u16,
+        /// The response body, sent as `application/json`.
+        body: String,
+    },
+    /// `200 text/event-stream` whose first `data:` frame is this text — not a chunk, so the
+    /// client's frame parse fails (and quotes the frame).
+    BrokenFrame(String),
+    /// `200 application/json`: a well-formed buffered completion with an empty `choices` array.
+    NoChoices,
+    /// `200 text/event-stream`: one content chunk that stops with this `finish_reason`
+    /// (`length`, `content_filter`), then `[DONE]`.
+    StreamStoppedBy(&'static str),
+}
+
+/// A local `chat/completions` endpoint that fails every request the way [`LlmFailure`] says, for
+/// taint tests of the LLM error path. Its base URL carries a path marker and a `token` query
+/// marker, so a transport error that prints the URL is caught too.
+pub(crate) struct FailingChatCompletions {
+    pub(crate) base_url: String,
+    requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FailingChatCompletions {
+    pub(crate) fn start(failure: LlmFailure, path_marker: &str, token_marker: &str) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind failing LLM listener");
+        listener
+            .set_nonblocking(true)
+            .expect("failing listener should be nonblocking");
+        let address = listener.local_addr().expect("failing listener address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = requests.clone();
+        let thread_stop = stop.clone();
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        thread_requests.fetch_add(1, Ordering::SeqCst);
+                        stream
+                            .set_nonblocking(false)
+                            .expect("failing connection should be blocking");
+                        // A client that never finishes its request must not hang this thread
+                        // (and with it the test's `Drop`).
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("failing connection read timeout");
+                        let _ = read_http_body(&mut stream);
+                        let response = match &failure {
+                            LlmFailure::HttpError { status, body } => format!(
+                                "HTTP/1.1 {status} Failed\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            ),
+                            LlmFailure::BrokenFrame(frame) => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                 Cache-Control: no-cache\r\nConnection: close\r\n\r\n\
+                                 data: {frame}\n\n"
+                            ),
+                            LlmFailure::NoChoices => {
+                                let body = serde_json::json!({
+                                    "id": "chatcmpl-empty",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": "test/model",
+                                    "choices": [],
+                                    "usage": null
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            LlmFailure::StreamStoppedBy(reason) => {
+                                let chunk = serde_json::json!({
+                                    "id": "chatcmpl-stopped",
+                                    "object": "chat.completion.chunk",
+                                    "created": 1,
+                                    "model": "test/model",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"role": "assistant", "content": "partial"},
+                                        "finish_reason": reason
+                                    }],
+                                    "usage": null,
+                                    "system_fingerprint": null
+                                });
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                     Cache-Control: no-cache\r\nConnection: close\r\n\r\n\
+                                     data: {chunk}\n\ndata: [DONE]\n\n"
+                                )
+                            }
+                        };
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{address}/{path_marker}/v1?token={token_marker}"),
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// A base URL of the same shape on a loopback port nothing listens on: every connect is
+    /// refused, and the client's error prints the URL.
+    pub(crate) fn refused_base_url(path_marker: &str, token_marker: &str) -> String {
+        let port = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a port to free");
+            listener.local_addr().expect("local addr").port()
+        };
+        format!("http://127.0.0.1:{port}/{path_marker}/v1?token={token_marker}")
+    }
+
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FailingChatCompletions {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// An audit sink whose every write fails with this text (an internal error: a path, a DSN) —
+/// under the runtime's fail-closed policy the turn fails before any pipeline runs.
+pub(crate) struct FailingAuditSink(pub(crate) String);
+
+#[async_trait]
+impl crate::runtime::audit::AuditSink for FailingAuditSink {
+    async fn write(
+        &self,
+        _ctx: &crate::runtime::audit::AuditCtx,
+        _seq: u64,
+        _event: crate::runtime::audit::AuditEvent,
+    ) -> crate::runtime::error::RuntimeResult<()> {
+        Err(crate::runtime::error::RuntimeError::AuditSink(
+            self.0.clone(),
+        ))
+    }
+}
+
+/// An audit sink that records nothing and fails only the `PermissionDegraded` write, with this
+/// text — the authorization-audit failure after a successful prelude.
+pub(crate) struct FailingDegradedAuditSink(pub(crate) String);
+
+#[async_trait]
+impl crate::runtime::audit::AuditSink for FailingDegradedAuditSink {
+    async fn write(
+        &self,
+        _ctx: &crate::runtime::audit::AuditCtx,
+        _seq: u64,
+        event: crate::runtime::audit::AuditEvent,
+    ) -> crate::runtime::error::RuntimeResult<()> {
+        match event {
+            crate::runtime::audit::AuditEvent::PermissionDegraded { .. } => Err(
+                crate::runtime::error::RuntimeError::AuditSink(self.0.clone()),
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A loopback address whose TCP connect never completes, for connect-timeout tests: a listener

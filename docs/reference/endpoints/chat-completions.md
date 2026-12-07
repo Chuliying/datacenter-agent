@@ -75,12 +75,15 @@ drain 出來的。answer policy 要求 disclaimer 時，disclaimer 會被 prepen
 | Falcon timeout／連線失敗／5xx／畸形 200 | 503 | `server_error` / `identity.upstream_unavailable` |
 | Falcon 400 `auth.conflicting_credentials` | 500 | `server_error` / `identity.upstream_conflict`（runtime 端請求建構錯誤；告警且不寫負向 cache）|
 | `messages` 無 user message | 400 | `invalid_request_error` / `request.invalid` |
-| malformed JSON | 400 | `invalid_request_error` |
-| 缺少或錯誤 content-type | 415 | `invalid_request_error` |
-| body > 64 KiB | 413 | `invalid_request_error` |
-| `RUNTIME_ENABLED=false` | 503 | `server_error` |
-| 逾時（600 s） | 504 | `server_error` |
-| 其他 middleware 錯誤 | 500 | `server_error` |
+| malformed JSON | 400 | `invalid_request_error` / `request.invalid`（每種拒絕一句固定文字，不含 serde 的型別名與 body 片段）|
+| 缺少或錯誤 content-type | 415 | `invalid_request_error` / `request.invalid` |
+| body > 64 KiB | 413 | `invalid_request_error` / `request.invalid` |
+| `RUNTIME_ENABLED=false` | 503 | `server_error` / `server.unavailable` |
+| runtime prelude 失敗（audit sink 等）、授權 audit（`PermissionDegraded`）寫入失敗 | 503 | `server_error` / `server.unavailable`（sealed） |
+| stage 失敗：LLM 或 MCP 錯誤、缺必要產物、模型叫了沒授權的工具 | 502 | `upstream_error` / `upstream.error`（sealed） |
+| pipeline 建構失敗、pipeline 接線錯誤（未知 pipeline、`Mismatch`、結束時不是 `Final`）、task panic | 500 | `server_error` / `server.internal`（sealed） |
+| 逾時（600 s） | 504 | `server_error` / `server.unavailable` |
+| 其他 middleware 錯誤 | 500 | `server_error` / `server.internal`（sealed） |
 | global／per-actor limiter 拒絕 | 429 | `rate_limit_error` / `rate_limit.global` 或 `rate_limit.actor` |
 
 `authz.insufficient` 不是 HTTP error：它是 `200` 的正常 assistant refusal，buffered response
@@ -94,6 +97,15 @@ burst limiter 的 `429`：`type` 固定為 `rate_limit_error`，並帶整數秒
 不消耗 bucket。詳見 `docs/work/runtime-user-session-rate-limit/runbook.md`。
 
 `JsonRejection` 依 extractor 自己的 status 分流成 413 / 415 / 400，不像其他端點一律壓成 400。
+
+標 sealed 的列：`message` 恰好是 `"<code 的固定句子> (error ref <ref>)"`，內部錯誤文字（provider
+回應本體、URL、`anyhow` 鏈）只在 server log 那一筆 `client fault sealed`（MCP 來源時是
+`MCP tools/call failed`）裡，以同一個 ref 找得到。`stream=true` 時，header 已送出後的失敗以同形的
+error 物件作為一行 `data:` 送出，接著 `data: [DONE]`。見
+[server · 對外錯誤邊界](../modules/server.md#對外錯誤邊界fault)。
+
+> **T03 之前的行為**：pipeline 建構失敗、接線錯誤與 task panic 都回 `502 upstream_error`，
+> `message` 是內部錯誤全文。現在建構與接線錯誤是 `500 server.internal`。
 
 ## 未接線的欄位
 

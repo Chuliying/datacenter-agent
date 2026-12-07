@@ -176,7 +176,7 @@
 
 ### T03 | client-fault-boundary
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T01]
 
 #### Intent
@@ -192,7 +192,8 @@
 - 開工前在 `main` 基底上重新數一次建構點（文件寫的 17 與 4 是 spike 工作區的數字，`handler.rs` 在 `main` 上不同）。
 - 編譯期：`ClientFault` 沒有 `String` 欄位、沒有 `From<String>`、沒有 `From<anyhow::Error>`，成對 doctest 釘住。
 - 汙點測試擴大：加「LLM 回錯誤」與「pipeline 建構失敗」兩種來源，同一組對外產物、同一組斷言。
-- 每個 stable code 至少一支 handler 測試斷言 HTTP 狀態與 `code`。
+- 每個**產生得出來的** stable code 至少一支 handler 測試斷言 HTTP 狀態與 `code`。`upstream.source_unavailable` 不在這一步加（沒有產生者，見 `journal.md` 2026-12-07），由 T08 連同產生者一起加。
+- 對外產物裡的 ref 與 log 行裡的 ref 是同一個（MCP 來源沿用 T01 的 ref，不另外產生）；`seal` 的 log 行與 T01 共用同一套跳脫、`scheme://` 遮蔽與限長。
 - audit 測試：`error_code` 的值屬於 `codes.rs` 的常數集合。
 - 每一條都有對應的變異會失敗。
 - `refactor-plan.md` 第 12 節 B1、B2、B6、B7 標記並附測試名稱。
@@ -203,7 +204,7 @@
 - cargo clippy --all-targets --all-features -- -D warnings
 - cargo test
 - cargo test --doc
-- cargo test --test mcp_error_taint
+- cargo test --lib mcp_error_taint
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh

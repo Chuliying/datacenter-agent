@@ -382,33 +382,75 @@ pub const ERR_RATE_LIMIT: &str = "rate_limit_error";
 ///
 /// Every non-2xx response from `/v1/chat/completions` uses this shape (not the host's flat
 /// `{"error": "..."}`) so an OpenAI client / agentgateway parses it as a standard error.
+///
+/// The fields are private and every constructor takes authored text only (a `&'static str`, a
+/// sealed fault, or a retry-after integer), so a failure's own text cannot become `message`:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::openai::{OpenAiErrorBody, ERR_SERVER};
+/// fn leak(err: anyhow::Error) -> OpenAiErrorBody {
+///     OpenAiErrorBody::new(ERR_SERVER, &format!("{err:#}"))
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — an authored sentence compiles:
+///
+/// ```
+/// use datacenter_agent::server::openai::{OpenAiErrorBody, ERR_SERVER};
+/// let _ = OpenAiErrorBody::new(ERR_SERVER, "a fixed sentence");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenAiErrorBody {
-    pub error: OpenAiError,
+    error: OpenAiError,
 }
 
 /// The inner object of an [`OpenAiErrorBody`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenAiError {
-    pub message: String,
+    message: String,
     #[serde(rename = "type")]
-    pub error_type: String,
-    pub code: String,
+    error_type: &'static str,
+    code: &'static str,
 }
 
 impl OpenAiErrorBody {
-    /// Build an error envelope from an OpenAI `type` and a human message.
-    pub fn new(error_type: &str, message: impl Into<String>) -> Self {
+    /// Build an error envelope from an OpenAI `type` and an authored message.
+    pub fn new(error_type: &'static str, message: &'static str) -> Self {
         Self::with_code(default_code_for_error_type(error_type), error_type, message)
     }
 
+    /// The envelope of a sealed fault: the code's fixed sentence plus the error ref as `message`,
+    /// the stable code as `code`, and the `type` the fault's HTTP status maps to.
+    pub fn from_fault(fault: &crate::fault::ClientFault) -> Self {
+        let status = crate::server::error::fault_status(fault.code());
+        Self::build(
+            fault.code().as_str(),
+            error_type_for_status(status.as_u16()),
+            fault.client_message(),
+        )
+    }
+
     /// Build an error envelope with the runtime's stable machine-readable code.
-    pub fn with_code(code: &str, error_type: &str, message: impl Into<String>) -> Self {
+    pub fn with_code(code: &'static str, error_type: &'static str, message: &'static str) -> Self {
+        Self::build(code, error_type, message.to_string())
+    }
+
+    /// The envelope of a rate-limit rejection: the only variable part is an integer.
+    pub(crate) fn rate_limited(code: &'static str, retry_after_secs: u64) -> Self {
+        Self::build(
+            code,
+            ERR_RATE_LIMIT,
+            crate::server::rate_limit::rate_limit_message(retry_after_secs),
+        )
+    }
+
+    fn build(code: &'static str, error_type: &'static str, message: String) -> Self {
         Self {
             error: OpenAiError {
-                message: message.into(),
-                error_type: error_type.to_string(),
-                code: code.to_string(),
+                message,
+                error_type,
+                code,
             },
         }
     }
@@ -427,12 +469,12 @@ impl MapError {
     /// Map a mapping failure onto `(http_status, openai_error_type, message)`.
     ///
     /// Every mapping failure is a client error (ERR2 → HTTP 400 `invalid_request_error`).
-    pub fn to_openai(&self) -> (u16, &'static str, String) {
+    pub fn to_openai(&self) -> (u16, &'static str, &'static str) {
         match self {
             MapError::NoUserMessage => (
                 400,
                 ERR_INVALID_REQUEST,
-                "`messages` must contain at least one `user` message".to_string(),
+                "`messages` must contain at least one `user` message",
             ),
         }
     }

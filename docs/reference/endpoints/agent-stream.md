@@ -97,7 +97,7 @@ identity 後的 per-actor bucket。bucket 耗盡時，
 | `usage` | `{"event":"usage","data":{"prompt":N,"completion":N,"reasoning":N,"total":N}}` | 一次 LLM turn 的 token 用量；一個 stage 可能報多次 |
 | `clear` | `{"event":"clear"}` | 清掉先前串流的預覽 |
 | `done` | `{"event":"done"}` | 乾淨結束，關連線 |
-| `error` | `{"event":"error","data":"<message>"}` | 終止性錯誤，關連線 |
+| `error` | `{"event":"error","data":"<固定句子> (error ref <ref>)","code":"upstream.error"}` | 終止性錯誤，關連線。`code` 一定在（`upstream.error`：LLM／MCP 失敗；`server.internal`：pipeline 接線錯誤、task panic，或 pipeline 結束時沒有最終答案）；一次回應最多一個 `error` frame，且不會跟在 `done` 之後；`data` 是該 code 的固定句子加 error ref，**不含**內部錯誤文字。ref 可在 server log 找到完整錯誤（見 [server · 對外錯誤邊界](../modules/server.md#對外錯誤邊界fault)） |
 | `refusal` | `{"event":"refusal","code":"authz.insufficient"}` | `200` 的終端授權拒答，不是 upstream error |
 
 `phase` 值為 `started` / `success` / `failure`（`rename_all = "lowercase"`），足以驅動
@@ -128,7 +128,7 @@ identity 後的 per-actor bucket。bucket 耗盡時，
 
 串流結束後複製 runtime turn 的兩個副作用：
 
-1. **Audit**：成功寫 `ResponseCompleted`、失敗寫 `ResponseFailed`（帶 `error_code`、`duration_ms`）。
+1. **Audit**：成功寫 `ResponseCompleted`、失敗寫 `ResponseFailed`（帶 `error_code`、`duration_ms`；`error_code` 是 stable code 字串，例如 `upstream.error`，不是錯誤訊息）。
 2. **Session memory**：`append_memory_turn_if_enabled`，用保留了 `raw_input` 的 `agent_input`。
 
 兩者失敗都只 `warn!` 記錄，不影響已送出的串流。

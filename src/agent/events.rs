@@ -37,6 +37,7 @@
 
 use crate::agent::config::SubAgentId;
 use crate::agent::payload::{ArtifactKey, PayloadKind};
+use crate::fault::ClientFault;
 
 /// The outcome of a completed stage — the signal a UI turns into a success/failure indicator
 /// (e.g. a green vs. red dot next to the sub-agent).
@@ -151,10 +152,30 @@ pub enum AgentEvent {
         assistant: String,
     },
     /// The run failed. A *deliverable* frame — never merely a dropped connection.
-    Error {
-        /// The error message.
-        message: String,
-    },
+    ///
+    /// It carries a sealed [`ClientFault`] (a stable code and an error ref), never text: the
+    /// detail was logged once where the fault was sealed, so nothing internal can ride this event
+    /// out to a stream frame.
+    ///
+    /// ```compile_fail
+    /// use datacenter_agent::agent::events::AgentEvent;
+    /// fn forge(detail: String) -> AgentEvent {
+    ///     AgentEvent::Error(detail)
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Control — the same event built from a sealed fault compiles:
+    ///
+    /// ```
+    /// use datacenter_agent::agent::events::AgentEvent;
+    /// use datacenter_agent::fault::{seal, FaultCode};
+    /// fn build(detail: String) -> AgentEvent {
+    ///     AgentEvent::Error(seal(FaultCode::UpstreamError, &detail))
+    /// }
+    /// # fn main() { let _ = build(String::new()); }
+    /// ```
+    Error(ClientFault),
 }
 
 /// The injected sink: sync, fire-and-forget (mirroring the runtime's `TurnEmit`).

@@ -46,6 +46,7 @@ use crate::agent::payload::{
 };
 use crate::agent::report::ReportData;
 use crate::agent::ss_report::SsReportData;
+use crate::fault::ClientFault;
 use crate::mcp_client::McpHandle;
 
 // ===========================================================================
@@ -756,12 +757,9 @@ impl Tool for McpTool {
                         error_ref = %e.ref_id(),
                         "mcp tool failed repeatedly — failing the stage"
                     );
-                    return Err(AgentError::Capability(format!(
-                        "mcp tool `{}` failed {seen} times: {} (error ref {})",
-                        self.mcp_name,
-                        e.summary(),
-                        e.ref_id()
-                    )));
+                    // The fault ADOPTS the ref minted (and logged) inside `mcp_client`: one
+                    // failure, one ref, so the client's ref finds the full error in the log.
+                    return Err(AgentError::Capability(ClientFault::from_tool_call(&e)));
                 }
                 tracing::warn!(
                     tool = %self.name,
@@ -859,6 +857,7 @@ impl Tool for StreamingTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::FaultCode;
     use serde::{Deserialize, Serialize};
 
     // ── the "chart protocol" (a shared serde + schemars type) ──
@@ -1045,9 +1044,13 @@ mod tests {
 
         // Second failure of the same tool: fatal, so the stage fails loudly.
         match tool.call(serde_json::json!({})).await {
-            Err(AgentError::Capability(message)) => {
-                assert!(message.contains("bill_revenue"), "message: {message}");
-                assert!(message.contains("failed 2 times"), "message: {message}");
+            Err(AgentError::Capability(fault)) => {
+                assert_eq!(fault.code(), FaultCode::UpstreamError);
+                assert!(
+                    fault.ref_id().as_str().starts_with("mcp-"),
+                    "the fatal fault must adopt the MCP client's ref, got {}",
+                    fault.ref_id()
+                );
             }
             other => panic!("a repeated transport failure must be fatal, got {other:?}"),
         }

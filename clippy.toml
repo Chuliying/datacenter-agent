@@ -1,0 +1,7 @@
+# Outward error text is `&'static str` by type (see docs/reference/modules/server.md, 對外錯誤邊界).
+# Leaking a run-time string is the one way to manufacture a `&'static str` from failure text, so
+# the lint gate refuses it everywhere.
+disallowed-methods = [
+    { path = "alloc::string::String::leak", reason = "turns run-time text into &'static str; outward error text must be authored" },
+    { path = "alloc::boxed::Box::leak", reason = "turns run-time data into &'static; outward error text must be authored" },
+]

@@ -55,6 +55,8 @@ use crate::agent::events::{AgentEvent, EventSink};
 use crate::agent::payload::{
     AgentError, LlmCapability, LlmMessage, LlmResponse, ToolCall, ToolSchema,
 };
+use crate::fault::{seal, FaultCode};
+use crate::mcp_client::error_chain;
 
 /// An [`LlmCapability`] backed by an OpenAI-compatible endpoint (OpenRouter, Ollama, or any
 /// `Custom`).
@@ -124,9 +126,8 @@ impl OpenAiLlm {
 ///
 /// - [`AgentError::Capability`] — async-openai's message builder rejected the content.
 fn to_request_message(message: &LlmMessage) -> Result<ChatCompletionRequestMessage, AgentError> {
-    let build_err = |e: async_openai::error::OpenAIError| {
-        AgentError::Capability(format!("build chat message: {e}"))
-    };
+    let build_err =
+        |e: async_openai::error::OpenAIError| request_build_error("build chat message", &e);
     match message {
         LlmMessage::System(content) => Ok(ChatCompletionRequestSystemMessageArgs::default()
             .content(content.clone())
@@ -321,7 +322,18 @@ fn build_request(
 
     builder
         .build()
-        .map_err(|e| AgentError::Capability(format!("build chat request: {e}")))
+        .map_err(|e| request_build_error("build chat request", &e))
+}
+
+/// The one fault both request builders ([`to_request_message`], [`build_request`]) fail with: a
+/// request this service assembled was rejected by async-openai's builder — our bug, not the
+/// provider's, so `server.internal`. Neither builder can fail with the fields this module always
+/// sets, so this function is where their code is pinned.
+fn request_build_error(context: &'static str, e: &async_openai::error::OpenAIError) -> AgentError {
+    AgentError::Capability(seal(
+        FaultCode::ServerInternal,
+        &format!("{context}: {}", error_chain(e)),
+    ))
 }
 
 /// Parses a tool-call argument string, leniently.
@@ -390,12 +402,12 @@ impl LlmCapability for OpenAiLlm {
             tools,
         )?;
 
-        let response = self
-            .client
-            .chat()
-            .create(request)
-            .await
-            .map_err(|e| AgentError::Capability(format!("chat completion: {e}")))?;
+        let response = self.client.chat().create(request).await.map_err(|e| {
+            AgentError::Capability(seal(
+                FaultCode::UpstreamError,
+                &format!("chat completion: {}", error_chain(&e)),
+            ))
+        })?;
 
         // Token accounting for this turn (the buffered path has no sink, so this is log-only).
         if let Some(usage) = &response.usage {
@@ -406,7 +418,12 @@ impl LlmCapability for OpenAiLlm {
             .choices
             .into_iter()
             .next()
-            .ok_or_else(|| AgentError::Capability("chat response had no choices".into()))?
+            .ok_or_else(|| {
+                AgentError::Capability(seal(
+                    FaultCode::UpstreamError,
+                    &"chat response had no choices",
+                ))
+            })?
             .message;
 
         // Tool calls take precedence over any content: this turn is a tool round-trip.
@@ -609,7 +626,12 @@ impl LlmCapability for StreamingOpenAiLlm {
             .chat()
             .create_stream(request)
             .await
-            .map_err(|e| AgentError::Capability(format!("open chat stream: {e}")))?;
+            .map_err(|e| {
+                AgentError::Capability(seal(
+                    FaultCode::UpstreamError,
+                    &format!("open chat stream: {}", error_chain(&e)),
+                ))
+            })?;
 
         let sink = &*self.sink;
         let mut acc = StreamAccumulator::default();
@@ -617,8 +639,12 @@ impl LlmCapability for StreamingOpenAiLlm {
         let mut usage: Option<CompletionUsage> = None;
 
         while let Some(frame) = stream.next().await {
-            let chunk =
-                frame.map_err(|e| AgentError::Capability(format!("chat stream frame: {e}")))?;
+            let chunk = frame.map_err(|e| {
+                AgentError::Capability(seal(
+                    FaultCode::UpstreamError,
+                    &format!("chat stream frame: {}", error_chain(&e)),
+                ))
+            })?;
             // The usage chunk arrives last, with an empty `choices` array — capture it before the
             // choice check (which would otherwise skip that chunk entirely).
             if let Some(u) = chunk.usage {
@@ -644,14 +670,16 @@ impl LlmCapability for StreamingOpenAiLlm {
         // A truncated / filtered turn is a fatal capability error, not a silently-partial answer.
         match finish_reason {
             Some(FinishReason::Length) => {
-                return Err(AgentError::Capability(
-                    "chat response truncated at token limit".into(),
-                ))
+                return Err(AgentError::Capability(seal(
+                    FaultCode::UpstreamError,
+                    &"chat response truncated at token limit",
+                )))
             }
             Some(FinishReason::ContentFilter) => {
-                return Err(AgentError::Capability(
-                    "chat response blocked by content filter".into(),
-                ))
+                return Err(AgentError::Capability(seal(
+                    FaultCode::UpstreamError,
+                    &"chat response blocked by content filter",
+                )))
             }
             _ => {}
         }
@@ -679,10 +707,10 @@ fn ensure_stream_completed(
     acc: &StreamAccumulator,
 ) -> Result<(), AgentError> {
     if finish_reason.is_none() && acc.is_empty() {
-        return Err(AgentError::Capability(
-            "chat stream ended without a completion (no content, no tool call, no finish_reason)"
-                .into(),
-        ));
+        return Err(AgentError::Capability(seal(
+            FaultCode::UpstreamError,
+            &"chat stream ended without a completion (no content, no tool call, no finish_reason)",
+        )));
     }
     Ok(())
 }
@@ -905,7 +933,10 @@ mod tests {
         // No frame ever arrived and no stop reason was seen: the upstream failed silently.
         let acc = StreamAccumulator::default();
         let err = ensure_stream_completed(None, &acc).expect_err("must reject an empty stream");
-        assert!(matches!(err, AgentError::Capability(m) if m.contains("without a completion")));
+        assert!(
+            matches!(&err, AgentError::Capability(fault) if fault.code() == FaultCode::UpstreamError),
+            "an empty stream is an upstream failure, got {err:?}"
+        );
     }
 
     #[test]
@@ -981,6 +1012,119 @@ mod tests {
                 assert_eq!(calls[0].arguments, serde_json::json!({}));
             }
             other => panic!("expected ToolCalls, got {other:?}"),
+        }
+    }
+
+    // ──── every LLM seal site, pinned to its code ────
+
+    /// One sealed fault's log line: the line under its ref must name `site` (the context the seal
+    /// site writes), so each case below is known to have reached the site it is about.
+    fn assert_sealed_at(fault: &crate::fault::ClientFault, code: FaultCode, site: &str) {
+        assert_eq!(fault.code(), code, "{site}: code");
+        let log = crate::mcp_error_taint::captured_log();
+        let ref_id = fault.ref_id().as_str().to_string();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains(&ref_id) && line.contains("client fault sealed"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "{site}: one sealed line under {ref_id}: {lines:#?}"
+        );
+        assert!(lines[0].contains(site), "{site}: {}", lines[0]);
+    }
+
+    fn resolved_at(base_url: &str) -> ResolvedLlm {
+        ResolvedLlm {
+            base_url: base_url.to_string(),
+            ..resolved()
+        }
+    }
+
+    fn capability_fault(err: AgentError) -> crate::fault::ClientFault {
+        match err {
+            AgentError::Capability(fault) => fault,
+            other => panic!("expected a capability fault, got {other:?}"),
+        }
+    }
+
+    /// The buffered client (`OpenAiLlm`): a provider HTTP error and a completion without choices
+    /// are both `upstream.error`, each sealed at its own site.
+    #[tokio::test]
+    async fn the_buffered_client_seals_provider_failures_as_upstream_error() {
+        use crate::test_support::{install_tracing_capture, FailingChatCompletions, LlmFailure};
+        install_tracing_capture();
+        for (failure, site) in [
+            (
+                LlmFailure::HttpError {
+                    status: 400,
+                    body: r#"{"error":{"message":"bad"}}"#.into(),
+                },
+                "chat completion:",
+            ),
+            (LlmFailure::NoChoices, "chat response had no choices"),
+        ] {
+            let server = FailingChatCompletions::start(failure, "p", "t");
+            let llm = OpenAiLlm::from_resolved(&resolved_at(&server.base_url)).unwrap();
+            let err = llm
+                .chat(&[LlmMessage::User("hi".into())], &[])
+                .await
+                .expect_err("the provider failed");
+            assert_sealed_at(&capability_fault(err), FaultCode::UpstreamError, site);
+        }
+    }
+
+    /// The streaming client (`StreamingOpenAiLlm`): opening the stream fails, a frame is broken, a
+    /// turn stops at the token limit or is filtered — all `upstream.error`, each at its own site.
+    #[tokio::test]
+    async fn the_streaming_client_seals_provider_failures_as_upstream_error() {
+        use crate::test_support::{install_tracing_capture, FailingChatCompletions, LlmFailure};
+        install_tracing_capture();
+        for (failure, site) in [
+            (
+                LlmFailure::HttpError {
+                    status: 400,
+                    body: r#"{"error":{"message":"bad"}}"#.into(),
+                },
+                "open chat stream:",
+            ),
+            (
+                LlmFailure::BrokenFrame("not json".into()),
+                "chat stream frame:",
+            ),
+            (
+                LlmFailure::StreamStoppedBy("length"),
+                "chat response truncated at token limit",
+            ),
+            (
+                LlmFailure::StreamStoppedBy("content_filter"),
+                "chat response blocked by content filter",
+            ),
+        ] {
+            let server = FailingChatCompletions::start(failure, "p", "t");
+            let sink: Arc<dyn EventSink> = Arc::new(CollectingSink::new());
+            let llm =
+                StreamingOpenAiLlm::from_resolved(&resolved_at(&server.base_url), sink).unwrap();
+            let err = llm
+                .chat(&[LlmMessage::User("hi".into())], &[])
+                .await
+                .expect_err("the provider failed");
+            assert_sealed_at(&capability_fault(err), FaultCode::UpstreamError, site);
+        }
+    }
+
+    /// Both request builders fail through [`request_build_error`]: a request this service built is
+    /// ours to fix — `server.internal`, with the builder's context on the sealed line.
+    #[test]
+    fn a_rejected_request_build_is_server_internal() {
+        crate::test_support::install_tracing_capture();
+        for context in ["build chat message", "build chat request"] {
+            let err = request_build_error(
+                context,
+                &async_openai::error::OpenAIError::InvalidArgument("x".into()),
+            );
+            assert_sealed_at(&capability_fault(err), FaultCode::ServerInternal, context);
         }
     }
 }

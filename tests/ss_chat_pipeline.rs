@@ -166,7 +166,7 @@ fn summarize(ev: &AgentEvent) -> String {
         AgentEvent::Finished { assistant } => {
             format!("[finished] {} chars", assistant.chars().count())
         }
-        AgentEvent::Error { message } => format!("[error] {message}"),
+        AgentEvent::Error(fault) => format!("[error] {} {}", fault.code().as_str(), fault.ref_id()),
     }
 }
 
@@ -258,7 +258,7 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
         let mut tools_called: Vec<String> = Vec::new();
         let mut content_deltas = 0usize;
         while let Some(ev) = rx.recv().await {
-            let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error { .. });
+            let terminal = matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Error(_));
             match &ev {
                 AgentEvent::ContentDelta { text } => {
                     content_deltas += 1;

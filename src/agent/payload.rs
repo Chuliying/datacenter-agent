@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::fault::{seal, ClientFault, FaultCode};
+
 // ===========================================================================
 // Data model (normative): the value every agent consumes and produces
 // ===========================================================================
@@ -281,6 +283,33 @@ impl AgentPayload {
 /// # References
 ///
 /// - Payload contract — the falling convention
+///
+/// # What leaves the agent
+///
+/// `Capability` carries a [`ClientFault`] — a stable code and an error ref, no text: the failing
+/// site [`seal`]ed it (logging the detail once) or adopted an MCP tool call's ref. The other
+/// variants carry internal detail (payload kinds, an artifact key, a model-supplied tool name);
+/// none of it may reach a client, so the only way out of the agent is [`AgentError::into_fault`],
+/// which seals them. A `String` no longer fits into `Capability`:
+///
+/// ```compile_fail
+/// use datacenter_agent::agent::payload::AgentError;
+/// fn fail(detail: String) -> usize {
+///     let len = detail.len();
+///     let _err = AgentError::Capability(detail);
+///     len
+/// }
+/// ```
+///
+/// Control — the same code minus the construction line, which compiles:
+///
+/// ```
+/// use datacenter_agent::agent::payload::AgentError;
+/// fn fail(detail: String) -> usize {
+///     let len = detail.len();
+///     len
+/// }
+/// ```
 #[derive(Debug)]
 pub enum AgentError {
     Mismatch {
@@ -290,11 +319,33 @@ pub enum AgentError {
     MissingArtifact(ArtifactKey),
     /// The LLM tried to call a tool this agent does not expose (isolation, at dispatch).
     UnknownTool(String),
-    /// An underlying capability (LLM transport / tool) failed. EXTEND with a taxonomy.
-    Capability(String),
+    /// An underlying capability (LLM transport / tool) failed; already sealed or adopted.
+    Capability(ClientFault),
+}
+
+impl AgentError {
+    /// The form in which this error may leave the agent.
+    ///
+    /// `Capability` already is one (sealed where it happened). The others are sealed here, which
+    /// logs their detail once under a fresh ref: `Mismatch` (a wiring bug) as
+    /// [`FaultCode::ServerInternal`]; `MissingArtifact` and `UnknownTool` (the model did not
+    /// produce its required output, or called a tool it does not hold) as
+    /// [`FaultCode::UpstreamError`].
+    pub fn into_fault(self) -> ClientFault {
+        match &self {
+            AgentError::Capability(fault) => fault.clone(),
+            AgentError::Mismatch { .. } => seal(FaultCode::ServerInternal, &self),
+            AgentError::MissingArtifact(_) | AgentError::UnknownTool(_) => {
+                seal(FaultCode::UpstreamError, &self)
+            }
+        }
+    }
 }
 
 impl fmt::Display for AgentError {
+    /// Internal detail, for this crate's log and tests — never a client (see
+    /// [`AgentError::into_fault`]). `Capability` shows only its code and ref: its detail was
+    /// logged where it was sealed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AgentError::Mismatch { expected, got } => {
@@ -305,7 +356,12 @@ impl fmt::Display for AgentError {
             }
             AgentError::MissingArtifact(k) => write!(f, "missing artifact: {k}"),
             AgentError::UnknownTool(name) => write!(f, "agent does not expose tool: {name}"),
-            AgentError::Capability(m) => write!(f, "capability error: {m}"),
+            AgentError::Capability(fault) => write!(
+                f,
+                "capability error: {} (error ref {})",
+                fault.code(),
+                fault.ref_id()
+            ),
         }
     }
 }
@@ -635,8 +691,9 @@ pub async fn run_llm_loop<L: LlmCapability>(
         );
         return Ok((String::new(), produced));
     }
-    Err(AgentError::Capability(format!(
-        "tool-use loop exceeded max steps ({MAX_STEPS}) without producing anything"
+    Err(AgentError::Capability(seal(
+        FaultCode::UpstreamError,
+        &format!("tool-use loop exceeded max steps ({MAX_STEPS}) without producing anything"),
     )))
 }
 
@@ -948,5 +1005,89 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::UnknownTool(name) if name == "not_granted"));
+    }
+
+    /// Each non-capability error leaves the agent sealed under the code its cause decides: a
+    /// stage handed the wrong payload is our wiring (`server.internal`); a model that never
+    /// produced its required output or called a tool it does not hold is the upstream model
+    /// (`upstream.error`). A capability fault passes through untouched (no second seal).
+    #[test]
+    fn into_fault_seals_each_cause_under_its_code() {
+        use crate::fault::FaultCode;
+        let cases = [
+            (
+                AgentError::Mismatch {
+                    expected: &[PayloadKind::Initial],
+                    got: PayloadKind::Final,
+                },
+                FaultCode::ServerInternal,
+            ),
+            (
+                AgentError::MissingArtifact(ArtifactKey::fetcher_records()),
+                FaultCode::UpstreamError,
+            ),
+            (
+                AgentError::UnknownTool("not_granted".into()),
+                FaultCode::UpstreamError,
+            ),
+        ];
+        for (err, code) in cases {
+            let label = format!("{err:?}");
+            let fault = err.into_fault();
+            assert_eq!(fault.code(), code, "{label}");
+            assert!(
+                fault.ref_id().as_str().starts_with("err-"),
+                "{label}: sealed here"
+            );
+        }
+        let adopted = seal(FaultCode::UpstreamError, &"tool call failed");
+        assert_eq!(
+            AgentError::Capability(adopted.clone()).into_fault(),
+            adopted
+        );
+    }
+
+    /// A stage that spends every step and produces nothing (each call rejected) fails as
+    /// `upstream.error` — the model never got a usable call through.
+    #[tokio::test]
+    async fn a_step_capped_stage_that_produced_nothing_is_upstream_error() {
+        struct AlwaysCalls;
+        #[async_trait]
+        impl LlmCapability for AlwaysCalls {
+            async fn chat(
+                &self,
+                _messages: &[LlmMessage],
+                _tools: &[ToolSchema],
+            ) -> Result<LlmResponse, AgentError> {
+                Ok(LlmResponse::ToolCalls(vec![ToolCall {
+                    id: "c".into(),
+                    name: "echo".into(),
+                    arguments: serde_json::json!({}),
+                }]))
+            }
+        }
+        struct RejectingTool;
+        #[async_trait]
+        impl Tool for RejectingTool {
+            fn schema(&self) -> ToolSchema {
+                EchoTool.schema()
+            }
+            fn target(&self) -> ArtifactKey {
+                ArtifactKey::fetcher_records()
+            }
+            async fn call(&self, _args: serde_json::Value) -> Result<ToolOutcome, AgentError> {
+                Ok(ToolOutcome::Rejected {
+                    reason: "no".into(),
+                })
+            }
+        }
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(RejectingTool)];
+        let err = run_llm_loop(&AlwaysCalls, "sys", "go", &tools, None)
+            .await
+            .expect_err("nothing was produced");
+        let AgentError::Capability(fault) = err else {
+            panic!("a step cap with nothing produced is a sealed capability fault: {err:?}");
+        };
+        assert_eq!(fault.code(), crate::fault::FaultCode::UpstreamError);
     }
 }

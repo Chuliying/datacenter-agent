@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use tracing::{error, info};
 
 use super::error::RuntimeResult;
+use crate::fault::StableCode;
 
 /// Audit sink failure behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +96,9 @@ pub enum AuditEvent {
     },
     /// Response failed.
     ResponseFailed {
-        /// Error code.
-        error_code: String,
+        /// The stable code of the failure — a closed set ([`StableCode`]), so free text (an
+        /// error chain, a sentence) cannot be recorded here.
+        error_code: StableCode,
         /// Duration in milliseconds.
         duration_ms: u64,
     },
@@ -358,7 +360,7 @@ impl AuditSink for TracingAuditSink {
                 seq,
                 session_id,
                 actor_key,
-                error_code = %error_code,
+                error_code = error_code.as_str(),
                 duration_ms,
                 "audit.response_failed"
             ),
@@ -485,6 +487,39 @@ mod tests {
                 .push(AuditRecord::from_event(ctx, seq, event));
             Ok(())
         }
+    }
+
+    /// The tracing sink logs a failure's `error_code` as the stable code's wire string — not its
+    /// `Debug` name, not a sentence.
+    #[tokio::test]
+    async fn the_tracing_sink_logs_error_code_as_the_code_string() {
+        crate::test_support::install_tracing_capture();
+        let request_id = format!("req-{}", uuid::Uuid::new_v4().simple());
+        let ctx = AuditCtx {
+            request_id: request_id.clone(),
+            session_id: None,
+            route: "/agent/stream".into(),
+            actor_key: None,
+            actor: None,
+        };
+        TracingAuditSink
+            .write(
+                &ctx,
+                1,
+                AuditEvent::ResponseFailed {
+                    error_code: StableCode::UpstreamError,
+                    duration_ms: 7,
+                },
+            )
+            .await
+            .expect("the tracing sink never fails");
+        let log = crate::mcp_error_taint::captured_log();
+        let line = log
+            .lines()
+            .find(|line| line.contains(&request_id))
+            .unwrap_or_else(|| panic!("no audit line for {request_id}"));
+        assert!(line.contains("audit.response_failed"), "{line}");
+        assert!(line.contains(r#"error_code="upstream.error""#), "{line}");
     }
 
     #[derive(Debug, Default)]

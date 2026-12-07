@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::fault::ClientFault;
 use crate::model::History;
 
 // ──── agent request ────
@@ -38,13 +39,27 @@ pub struct AgentRequest {
     pub option_id: Option<String>,
 }
 
+/// Serializes a sealed fault as the `error` frame body: `data` (fixed sentence plus ref) and
+/// `code` (the stable code string).
+fn serialize_error_frame<S: serde::Serializer>(
+    fault: &ClientFault,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut frame = serializer.serialize_struct("ErrorFrame", 2)?;
+    frame.serialize_field("data", &fault.client_message())?;
+    frame.serialize_field("code", fault.code().as_str())?;
+    frame.end()
+}
+
 /// One frame on the `POST /agent/stream` SSE wire.
 ///
 /// Every frame is a JSON object inside a single `data:` line, with `event`
 /// as the discriminator.
 ///
 /// - `token`: The `data` field carries the token text.
-/// - `error`: The `data` field carries the error message.
+/// - `error`: The `data` field carries the stable code's fixed sentence plus an error ref; `code`
+///   carries the stable code. Never failure detail (see [`crate::fault`]).
 /// - `done`: Carries no payload, used to indicate the end of the stream.
 /// - `clear`: Carries no payload, used to suggest down stream reset current accumulated tokens.
 /// - `stage`: The `data` field names the sub-agent now running (the pipeline streams
@@ -61,8 +76,10 @@ pub enum StreamFrame {
     Token { data: String },
     /// Done event, used to indicate the end of the stream
     Done,
-    /// Error event, used to indicate an error
-    Error { data: String, code: String },
+    /// Error event: a sealed fault, on the wire as `{"event":"error","data":<sentence (error ref
+    /// …)>,"code":<stable code>}`. It holds no text, so no failure detail can reach the frame.
+    #[serde(serialize_with = "serialize_error_frame")]
+    Error(ClientFault),
     /// Terminal authorization refusal. This is deliberately separate from `Error`: a refusal is
     /// a successful, policy-shaped answer (`200`) rather than an upstream or transport failure.
     Refusal { code: String },

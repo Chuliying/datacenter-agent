@@ -152,7 +152,12 @@ pub(crate) fn parse_bearer(value: &HeaderValue) -> Option<&str> {
     (!token.is_empty() && !token.chars().any(char::is_whitespace)).then_some(token)
 }
 
-fn identity_error(req: &Request, status: StatusCode, code: &str, message: &str) -> Response {
+fn identity_error(
+    req: &Request,
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> Response {
     if req.uri().path().starts_with("/v1/") {
         // The OpenAI envelope's `type` must track the status, not be hardcoded: an
         // agentgateway-style client branches on `type`, so a 503/500 sent as

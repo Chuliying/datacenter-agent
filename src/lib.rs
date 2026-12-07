@@ -17,6 +17,7 @@
 pub mod agent;
 pub mod appstate;
 pub mod config;
+pub mod fault;
 pub mod llm_connector;
 pub mod logging;
 pub mod mcp_client;
@@ -28,6 +29,10 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+/// Taint tests for the outward error boundary (`fault`): LLM, pipeline-construction and prelude
+/// failures through the real handlers. Test-only.
+#[cfg(test)]
+mod fault_taint;
 /// Taint tests for the MCP tool-call error boundary, over real loopback HTTP. Test-only.
 #[cfg(test)]
 mod mcp_error_taint;

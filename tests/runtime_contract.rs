@@ -3,6 +3,7 @@
 //! These tests pin public serialization behavior that must remain stable while
 //! the runtime is introduced behind flags.
 
+use datacenter_agent::fault::{seal, FaultCode};
 use datacenter_agent::server::dto::{AgentRequest, IntentResolvedData, StreamFrame};
 
 #[test]
@@ -44,13 +45,6 @@ fn stream_frame_serialization_stays_compatible() {
         ),
         (StreamFrame::Done, serde_json::json!({"event": "done"})),
         (
-            StreamFrame::Error {
-                data: "boom".to_string(),
-                code: "upstream.error".to_string(),
-            },
-            serde_json::json!({"event": "error", "data": "boom", "code": "upstream.error"}),
-        ),
-        (
             StreamFrame::Refusal {
                 code: "authz.insufficient".to_string(),
             },
@@ -63,6 +57,26 @@ fn stream_frame_serialization_stays_compatible() {
         let actual = serde_json::to_value(frame).expect("stream frame should serialize");
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn an_error_frame_carries_the_fixed_sentence_with_its_ref_and_the_stable_code() {
+    let fault = seal(
+        FaultCode::UpstreamError,
+        &"boom: http://internal.example/v1",
+    );
+    let actual = serde_json::to_value(StreamFrame::Error(fault.clone())).unwrap();
+    assert_eq!(
+        actual,
+        serde_json::json!({
+            "event": "error",
+            "data": format!(
+                "An upstream service failed while handling this request. (error ref {})",
+                fault.ref_id()
+            ),
+            "code": "upstream.error",
+        })
+    );
 }
 
 #[test]

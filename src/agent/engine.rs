@@ -45,6 +45,7 @@ use crate::agent::payload::{
     run_llm_loop, AgentError, AgentPayload, ArtifactKey, ArtifactValue, FinalResult,
     IntermediateData, LlmCapability, LlmMessage, LlmResponse, PayloadKind, Tool, ToolSchema,
 };
+use crate::fault::{seal, ClientFault, FaultCode};
 
 /// The sub-agent abstraction of this contract: a self-checking morphism, and the **single seam
 /// that unifies config-defined and code-defined agents**.
@@ -431,10 +432,12 @@ impl Orchestrator {
         id: &PipelineId,
         input: AgentPayload,
     ) -> Result<AgentPayload, AgentError> {
-        let stages = self
-            .pipelines
-            .get(id)
-            .ok_or_else(|| AgentError::Capability(format!("unknown pipeline: {id}")))?;
+        let stages = self.pipelines.get(id).ok_or_else(|| {
+            AgentError::Capability(seal(
+                FaultCode::ServerInternal,
+                &format!("unknown pipeline: {id}"),
+            ))
+        })?;
         let mut acc = input;
         for stage in stages {
             acc = stage.run(acc).await?;
@@ -464,19 +467,25 @@ impl Orchestrator {
     ///
     /// # Errors
     ///
-    /// - [`AgentError::Mismatch`] — a stage was handed a variant it does not accept (also emitted
-    ///   as an `Error` event before returning).
-    /// - [`AgentError::Capability`] — `id` names no registered pipeline, or a stage failed.
+    /// Returns the run's sealed [`ClientFault`] — the stage's [`AgentError`] turned into a fault
+    /// exactly once ([`AgentError::into_fault`]), so the terminal [`AgentEvent::Error`] and the
+    /// returned error carry the **same** error ref. The same fault is emitted as that terminal
+    /// `Error` event before returning, also when `id` names no registered pipeline
+    /// (`server.internal`).
     pub async fn run_emitting(
         &self,
         id: &PipelineId,
         input: AgentPayload,
         sink: &dyn EventSink,
-    ) -> Result<AgentPayload, AgentError> {
-        let stages = self
-            .pipelines
-            .get(id)
-            .ok_or_else(|| AgentError::Capability(format!("unknown pipeline: {id}")))?;
+    ) -> Result<AgentPayload, ClientFault> {
+        let Some(stages) = self.pipelines.get(id) else {
+            let fault = seal(
+                FaultCode::ServerInternal,
+                &format!("unknown pipeline: {id}"),
+            );
+            sink.emit(AgentEvent::Error(fault.clone()));
+            return Err(fault);
+        };
         let mut acc = input;
         for stage in stages {
             let agent = stage.id().clone();
@@ -500,10 +509,9 @@ impl Orchestrator {
                         agent: agent.clone(),
                         outcome: StageOutcome::Failure,
                     });
-                    sink.emit(AgentEvent::Error {
-                        message: e.to_string(),
-                    });
-                    return Err(e);
+                    let fault = e.into_fault();
+                    sink.emit(AgentEvent::Error(fault.clone()));
+                    return Err(fault);
                 }
             };
 
@@ -1098,6 +1106,40 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(&events[2], AgentEvent::Error { .. }));
+        // A mismatch is a wiring bug: sealed once as `server.internal`, and the event carries the
+        // very fault the call returned (one ref, not two).
+        let fault = result.expect_err("a mismatched stage fails the run");
+        assert_eq!(fault.code(), FaultCode::ServerInternal);
+        assert_eq!(events[2], AgentEvent::Error(fault));
+    }
+
+    /// An unknown pipeline id is our wiring, never the client's: `server.internal` from both
+    /// `run` and `run_emitting`, and `run_emitting` emits that very fault as its one terminal
+    /// `Error` event.
+    #[tokio::test]
+    async fn an_unknown_pipeline_is_server_internal_on_both_run_paths() {
+        let orch = Orchestrator::new();
+        let id = PipelineId("nope".into());
+        let input = || {
+            AgentPayload::Initial(InitialPrompt {
+                prompt: "x".into(),
+                history: vec![],
+                now: DateTime::parse_from_rfc3339("2026-07-23T00:00:00+00:00").unwrap(),
+            })
+        };
+
+        let err = orch.run(&id, input()).await.expect_err("no such pipeline");
+        let AgentError::Capability(fault) = err else {
+            panic!("an unknown pipeline is a sealed capability fault: {err:?}");
+        };
+        assert_eq!(fault.code(), FaultCode::ServerInternal);
+
+        let sink = CollectingSink::new();
+        let fault = orch
+            .run_emitting(&id, input(), &sink)
+            .await
+            .expect_err("no such pipeline");
+        assert_eq!(fault.code(), FaultCode::ServerInternal);
+        assert_eq!(sink.events(), vec![AgentEvent::Error(fault)]);
     }
 }
