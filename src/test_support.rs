@@ -364,6 +364,12 @@ struct StubControlState {
     /// The n-th `tools/call` (from 0) answers after n × this (tokio time): calls in flight
     /// together fail one after another, straddling a probe.
     call_stagger: Duration,
+    /// Every `tools/call` answers after this (tokio time), before the stagger.
+    call_delay: Duration,
+    /// Every second `tools/list` (the 2nd, 4th, …, counted across sessions) fails.
+    fail_every_second_list: bool,
+    /// Each new session is sent `notifications/tools/list_changed` right after its handshake.
+    notify_after_connect: bool,
     /// A connect fails at once (no server is started).
     refuse_connect: bool,
     /// A connect waits this long (tokio time) before its handshake.
@@ -389,6 +395,9 @@ impl StubControl {
             instructions: instructions.map(str::to_string),
             calls_lose_session: false,
             call_stagger: Duration::ZERO,
+            call_delay: Duration::ZERO,
+            fail_every_second_list: false,
+            notify_after_connect: false,
             refuse_connect: false,
             connect_delay: None,
             connects: 0,
@@ -416,6 +425,18 @@ impl StubControl {
 
     pub(crate) fn set_call_stagger(&self, step: Duration) {
         self.state().call_stagger = step;
+    }
+
+    pub(crate) fn set_call_delay(&self, delay: Duration) {
+        self.state().call_delay = delay;
+    }
+
+    pub(crate) fn set_fail_every_second_list(&self, fail: bool) {
+        self.state().fail_every_second_list = fail;
+    }
+
+    pub(crate) fn set_notify_after_connect(&self, notify: bool) {
+        self.state().notify_after_connect = notify;
     }
 
     pub(crate) fn set_refuse_connect(&self, refuse: bool) {
@@ -472,6 +493,12 @@ impl ServerHandler for ListingStub {
         let (listing, tools) = {
             let mut state = self.control.state();
             state.lists += 1;
+            if state.fail_every_second_list && state.lists.is_multiple_of(2) {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "every second list fails",
+                    None,
+                ));
+            }
             (state.listing, state.tools.clone())
         };
         match listing {
@@ -494,7 +521,7 @@ impl ServerHandler for ListingStub {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let (lose, wait) = {
             let mut state = self.control.state();
-            let wait = state.call_stagger * state.calls as u32;
+            let wait = state.call_delay + state.call_stagger * state.calls as u32;
             state.calls += 1;
             (state.calls_lose_session, wait)
         };
@@ -552,7 +579,14 @@ pub(crate) async fn in_memory_client_with(
     let peers = control.clone();
     tokio::spawn(async move {
         if let Ok(running) = stub.serve(server_io).await {
-            peers.state().peers.push(running.peer().clone());
+            let notify = {
+                let mut state = peers.state();
+                state.peers.push(running.peer().clone());
+                state.notify_after_connect
+            };
+            if notify {
+                let _ = running.peer().notify_tool_list_changed().await;
+            }
             let _ = running.waiting().await;
         }
     });

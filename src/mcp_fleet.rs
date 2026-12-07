@@ -26,7 +26,12 @@
 //! | a connect or `tools/list` fails | unavailable; retry after a backoff (500 ms doubling up to `[mcp].retry_backoff_max_ms`) |
 //! | a `tools/call` fails as `Unreachable` / `SessionLost` | probe (re-list) now; concurrent failures coalesce into one probe ([`ProbeSignal`]) |
 //! | `notifications/tools/list_changed`, or `[mcp].refresh_interval_ms` passed | probe |
-//! | a probe fails | unavailable; reconnect at once (then backoff) |
+//! | a probe fails | unavailable; retry after the current backoff, like any failure |
+//!
+//! Backoff: each failure waits the current backoff, which then doubles up to the cap. It returns
+//! to its initial value only when a session that stayed ready for at least the cap fails. Probes
+//! of one server are spaced: a probe starts no sooner than the initial backoff after the previous
+//! listing ended; a request arriving earlier waits for the gap and is not lost.
 //!
 //! **Start** ([`McpFleet::start`]) waits under ONE deadline, `[mcp].tool_call_timeout_ms`, so the
 //! worst case is one server's time, not the sum. [`StartMode::Degraded`] (the server binary)
@@ -533,12 +538,17 @@ impl ServerTask {
                 Ok(Ok(client)) => match self.list(&client).await {
                     Listed::Tools(tools) => {
                         self.set_ready(&client, tools);
+                        let ready_at = tokio::time::Instant::now();
                         match self.serve(client).await {
                             Ok(client) => return Some((self.name, client)),
-                            Err(()) => {
-                                // The probe failed: reconnect at once, then back off.
-                                backoff = self.policy.initial_backoff();
-                                continue;
+                            Err(failure) => {
+                                // A failed probe is a failure like any other. Only a session that
+                                // stayed ready for at least the backoff cap earns a fresh backoff,
+                                // so a flapping server is retried exponentially slower.
+                                if ready_at.elapsed() >= self.policy.backoff_max {
+                                    backoff = self.policy.initial_backoff();
+                                }
+                                failure
                             }
                         }
                     }
@@ -578,30 +588,39 @@ impl ServerTask {
         }
     }
 
-    /// Serve a ready session: probe on request or when the refresh interval passes. `Ok` with
-    /// the session when the fleet stops; `Err` when a probe failed (the server is then published
-    /// unavailable and the session closed).
-    async fn serve(&mut self, client: McpClient) -> Result<McpClient, ()> {
+    /// Serve a ready session: probe on request or when the refresh interval passes, each probe
+    /// starting no sooner than [`Policy::initial_backoff`] after the previous listing ended (a
+    /// request arriving earlier stays pending and runs after the gap). `Ok` with the session when
+    /// the fleet stops; `Err` with the failure when a probe failed (the session is then closed;
+    /// the caller publishes the server unavailable and backs off).
+    async fn serve(&mut self, client: McpClient) -> Result<McpClient, (FleetStage, ErrorRef)> {
+        let mut listed_at = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 () = self.probe.requested() => {}
                 () = tokio::time::sleep(self.policy.refresh) => {}
                 () = stopped(&mut self.stop) => return Ok(client),
             }
+            tokio::select! {
+                () = tokio::time::sleep_until(listed_at + self.policy.initial_backoff()) => {}
+                () = stopped(&mut self.stop) => return Ok(client),
+            }
             self.probe.begin();
             let listed = self.list(&client).await;
             self.probe.finish();
+            listed_at = tokio::time::Instant::now();
             match listed {
                 Listed::Tools(tools) => self.set_ready(&client, tools),
                 Listed::Stopped => return Ok(client),
                 Listed::Failed(stage, ref_id) => {
+                    // Unavailable before the (bounded) close; `run` then backs off.
                     self.shared.update(
                         &self.name,
                         Slot::Unavailable(SystemTime::now()),
-                        FirstOutcome::Failed(stage, ref_id),
+                        FirstOutcome::Failed(stage, ref_id.clone()),
                     );
                     self.close(client).await;
-                    return Err(());
+                    return Err((stage, ref_id));
                 }
             }
         }

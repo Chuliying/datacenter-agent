@@ -355,11 +355,13 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # server). It also bounds each `tools/list` and each session close at shutdown.
 #
 # retry_backoff_max_ms caps the wait between connect attempts to an unavailable server: the
-# first retry waits min(500 ms, this), each later one doubles, up to this. Only ONE attempt per
+# first retry waits min(500 ms, this), each later one doubles, up to this (a failed re-list
+# counts; the wait resets only after a session stayed ready this long). Only ONE attempt per
 # server is ever in flight (a handshake the server never answers is not abandoned and retried
 # beside). Non-zero; 30000 when absent.
 # refresh_interval_ms: every ready server's tool list is re-read this often (also at once on
-# `notifications/tools/list_changed`, and after a call fails on its connection or session).
+# `notifications/tools/list_changed`, and after a call fails on its connection or session —
+# but never sooner than min(500 ms, retry_backoff_max_ms) after the previous re-read).
 # Non-zero; 300000 when absent.
 [mcp]
 tool_call_timeout_ms = 60000

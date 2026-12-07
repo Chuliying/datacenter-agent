@@ -934,7 +934,8 @@ mod tests {
             ],
         )
         .await;
-        let text = crate::server::greeting::build_one_greeting(&state)
+        let catalog = state.tool_catalog();
+        let text = crate::server::greeting::build_one_greeting(&state, &catalog)
             .await
             .expect("the greeting pipeline completes");
         assert_eq!(text, GREETING);

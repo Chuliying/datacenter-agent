@@ -131,7 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from 500 ms up to `[mcp].retry_backoff_max_ms`, one attempt per server at a time). A ready
   server's tool list is re-read on `notifications/tools/list_changed`, after a call fails on its
   connection or session (concurrent failures trigger one re-read), and every
-  `[mcp].refresh_interval_ms`; a failed re-read makes it unavailable until it reconnects. A
+  `[mcp].refresh_interval_ms`, re-reads of one server at least 500 ms apart; a failed re-read
+  makes it unavailable and it is retried with the same backoff (reset only after a session stayed
+  ready for `[mcp].retry_backoff_max_ms`). A
   granted tool no server advertises no longer fails boot; it is logged (`granted MCP tool
   unavailable`, server and tool). The `eval` binary still requires every server at start.
 - **New stable code `upstream.source_unavailable` (HTTP 503).** Authorization now has three

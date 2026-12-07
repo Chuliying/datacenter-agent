@@ -1111,3 +1111,294 @@ fn a_fleet_errors_text_names_the_stage_the_servers_and_the_ref_exactly() {
         "mcp_error: MCP server `datacenter`, `eng` not ready (handshake and tools/list) within 1500 ms"
     );
 }
+
+// ──── T08 review fixes: no spinning, spaced probes, pinned details ────
+
+/// The reviewer's spin: every second `tools/list` fails and each new session is told its list
+/// changed right after the handshake, so every session is ready, probed at once, and fails. A
+/// failed probe is a failure like any other: each cycle waits the probe gap and then the current
+/// backoff, which doubles. Real time (cap 200 ms, so gap = backoff = 200 ms, a cycle ≥ 400 ms):
+/// over 1.5 s at most 5 connects, and more than one (the server does get retried). Before the fix
+/// (reset and reconnect at once, no gap) this was thousands of cycles.
+#[tokio::test]
+async fn a_server_failing_every_second_list_is_not_reconnected_in_a_loop() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        alpha.set_fail_every_second_list(true);
+        alpha.set_notify_after_connect(true);
+        let config = policy(
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            Duration::from_secs(3600),
+        );
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let connects = alpha.connects();
+        assert!((2..=5).contains(&connects), "connects in 1.5 s: {connects}");
+        assert!(alpha.lists() <= 2 * connects, "lists: {}", alpha.lists());
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Start `alpha` refusing its first two connects (attempts at 0, 0.5, 1.5 s: the backoff has
+/// grown to 2 s, the cap), ready at 1.5 s. Returns the fleet and the start instant.
+async fn ready_after_two_failures(alpha: &StubControl) -> (McpFleet, tokio::time::Instant) {
+    alpha.set_refuse_connect(true);
+    let config = policy(DEADLINE, Duration::from_secs(2), Duration::from_secs(3600));
+    let t0 = tokio::time::Instant::now();
+    let fleet = start_controlled(&[("alpha", alpha)], &config, StartMode::Degraded)
+        .await
+        .expect("starts");
+    tokio::time::sleep_until(t0 + Duration::from_millis(1000)).await;
+    alpha.set_refuse_connect(false);
+    tokio::time::sleep_until(t0 + Duration::from_millis(1600)).await;
+    assert_eq!(alpha.connects(), 3);
+    assert!(is_ready(&fleet.catalog(), "alpha"));
+    (fleet, t0)
+}
+
+/// Fail `alpha`'s next probe at `at` (from `t0`), and let the reconnect after it list fine.
+async fn fail_probe_at(alpha: &StubControl, t0: tokio::time::Instant, at_ms: u64) {
+    tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+    alpha.set_listing(StubListing::Error("probe fails"));
+    alpha.notify_list_changed().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    alpha.set_listing(StubListing::Answer);
+}
+
+/// The backoff reset rule: a session that stayed ready for at least `retry_backoff_max` (2 s)
+/// earns a fresh backoff — ready at 1.5 s, probe fails at 4.0 s, next connect at 4.5 s (0.5 s).
+#[tokio::test(start_paused = true)]
+async fn a_session_ready_for_the_cap_resets_the_backoff() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let (fleet, t0) = ready_after_two_failures(&alpha).await;
+        fail_probe_at(&alpha, t0, 4_000).await;
+        tokio::time::sleep_until(t0 + Duration::from_millis(4_400)).await;
+        assert_eq!(alpha.connects(), 3);
+        tokio::time::sleep_until(t0 + Duration::from_millis(4_600)).await;
+        assert_eq!(alpha.connects(), 4, "retried after the initial 0.5 s");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// …and one ready for less does not: ready at 1.5 s, probe fails at 2.0 s, the next connect waits
+/// the current backoff (2 s) — at 4.0 s, not 2.5 s.
+#[tokio::test(start_paused = true)]
+async fn a_session_ready_for_less_than_the_cap_keeps_the_backoff() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let (fleet, t0) = ready_after_two_failures(&alpha).await;
+        fail_probe_at(&alpha, t0, 2_000).await;
+        tokio::time::sleep_until(t0 + Duration::from_millis(3_900)).await;
+        assert_eq!(alpha.connects(), 3, "no reset after a short session");
+        tokio::time::sleep_until(t0 + Duration::from_millis(4_100)).await;
+        assert_eq!(alpha.connects(), 4);
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A `list_changed` storm (one every 50 ms for 5 s) costs at most one `tools/list` per probe gap
+/// (0.5 s): ≤ 11 in 5 s, and the last change is not lost (the tool it added is listed).
+#[tokio::test(start_paused = true)]
+async fn a_list_changed_storm_is_spaced_by_the_probe_gap() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(30), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        let lists = alpha.lists();
+        for _ in 0..100 {
+            alpha.notify_list_changed().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let storm = alpha.lists() - lists;
+        assert!((2..=11).contains(&storm), "lists during the storm: {storm}");
+        alpha.set_tools(&["a_one", "a_last"]);
+        alpha.notify_list_changed().await;
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| c.lookup("alpha__a_last").is_some()).await;
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A list change arriving while a probe is in flight causes exactly one more probe after it; a
+/// probe with no change during it causes none.
+#[tokio::test(start_paused = true)]
+async fn a_list_change_during_a_probe_probes_once_more_after_it() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::After(Duration::from_secs(1)), None);
+        let config = policy(DEADLINE, Duration::from_secs(30), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // No change during the probe: one list.
+        let lists = alpha.lists();
+        alpha.notify_list_changed().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alpha.lists() - lists, 1);
+        // A change half-way through the probe: one more list after it, then none.
+        let lists = alpha.lists();
+        alpha.notify_list_changed().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(alpha.lists() - lists, 1, "the probe is in flight");
+        alpha.notify_list_changed().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alpha.lists() - lists, 2);
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Only `Unreachable` and `SessionLost` nudge a probe: a call that times out does not.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_call_triggers_no_probe() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        alpha.set_call_delay(DEADLINE * 2);
+        let lists = alpha.lists();
+        let (handle, wire) = {
+            let catalog = fleet.catalog();
+            let (handle, wire) = catalog.route("alpha__a_one").expect("routed");
+            (handle, wire.to_string())
+        };
+        let failure = handle
+            .call_tool_text(&wire, Default::default())
+            .await
+            .expect_err("the call times out");
+        assert_eq!(failure.kind(), crate::mcp_client::ToolFailureKind::Timeout);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alpha.lists(), lists, "no probe after a timeout");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A session given up after a failed probe is closed, bounded — not just dropped. Real sockets:
+/// the refresh probe's `tools/list` stalls past the call timeout, and the server stalls the
+/// session `DELETE`, so the close the task awaits ends at its bound and logs that it was
+/// abandoned (a dropped session would close asynchronously and log nothing).
+#[tokio::test]
+async fn a_session_given_up_after_a_failed_probe_is_closed() {
+    guarded(async {
+        install_tracing_capture();
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        let config = policy(
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+        );
+        let fleet = McpFleet::start(
+            &Topology::for_tests(vec![spec("probeclose", &alpha, false)]),
+            &config,
+            StartMode::Degraded,
+            BTreeSet::new(),
+        )
+        .await
+        .expect("starts");
+        alpha.set_stall_tools_list(true);
+        alpha.set_stall_deletes(true);
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| !is_ready(c, "probeclose")).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(alpha.deletes(), 1, "the given-up session's DELETE");
+        assert!(
+            captured_log().lines().any(|line| line
+                .contains("MCP session close did not finish in time")
+                && line.contains("server=probeclose")),
+            "the close was awaited and bounded"
+        );
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// An unavailable server that stays unavailable publishes no new snapshot: the watch version does
+/// not change across failed retries.
+#[tokio::test(start_paused = true)]
+async fn failed_retries_of_an_unavailable_server_publish_nothing() {
+    guarded(async {
+        let beta = StubControl::new(&["b_one"], StubListing::Answer, None);
+        beta.set_refuse_connect(true);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("beta", &beta)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        let mut rx = fleet.subscribe();
+        rx.mark_unchanged();
+        let connects = beta.connects();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(beta.connects() >= connects + 3, "retried");
+        assert!(!rx.has_changed().expect("alive"), "no snapshot published");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Missing granted tools are logged once by `start` (not also while starting), then once per
+/// change of the missing set — not on a re-list that changes nothing.
+#[tokio::test(start_paused = true)]
+async fn missing_granted_tools_are_logged_once_at_start_then_per_change() {
+    guarded(async {
+        install_tracing_capture();
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let granted: BTreeSet<String> = ["alpha__t7gone_one", "alpha__t7gone_two"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let fleet =
+            McpFleet::start_over_stubs(&[("alpha", &alpha)], &config, StartMode::Degraded, granted)
+                .await
+                .expect("starts");
+        let count = || {
+            captured_log()
+                .lines()
+                .filter(|line| {
+                    line.contains("granted MCP tool unavailable") && line.contains("t7gone_two")
+                })
+                .count()
+        };
+        assert_eq!(count(), 1, "logged once, by start");
+        alpha.notify_list_changed().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(), 1, "a re-list that changes nothing logs nothing");
+        alpha.set_tools(&["a_one", "t7gone_one"]);
+        alpha.notify_list_changed().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(), 2, "the missing set changed");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Dropping the fleet without `shutdown` stops its tasks: no further connect attempts.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_fleet_stops_retrying() {
+    guarded(async {
+        let beta = StubControl::new(&["b_one"], StubListing::Answer, None);
+        beta.set_refuse_connect(true);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("beta", &beta)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        drop(fleet);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let connects = beta.connects();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(beta.connects(), connects);
+    })
+    .await;
+}

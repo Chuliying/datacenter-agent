@@ -177,12 +177,14 @@ pub struct McpConfig {
     pub tool_call_timeout_ms: std::num::NonZeroU64,
     /// The longest wait between two connect attempts to an unavailable server, in milliseconds.
     /// Non-zero; default `30000`. The first retry waits `min(500, this)` ms and each failure
-    /// doubles the wait up to this. A server whose probe fails is retried at once.
+    /// doubles the wait up to this; a failed re-list counts as a failure too. The wait returns to
+    /// `min(500, this)` only after a session stayed ready for at least this long.
     #[serde(default = "default_retry_backoff_max_ms")]
     pub retry_backoff_max_ms: std::num::NonZeroU64,
     /// How often a ready server's tools are re-listed, in milliseconds. Non-zero; default
     /// `300000` (5 min). A `notifications/tools/list_changed`, or a tool call failing on the
-    /// connection or the session, re-lists at once.
+    /// connection or the session, re-lists sooner, but never sooner than `min(500,
+    /// retry_backoff_max_ms)` ms after the previous listing ended.
     #[serde(default = "default_refresh_interval_ms")]
     pub refresh_interval_ms: std::num::NonZeroU64,
     /// `[mcp.servers.<name>]`: the MCP servers this deployment connects, keyed by server name.
