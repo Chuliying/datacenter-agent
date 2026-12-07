@@ -18,6 +18,7 @@ pub mod agent;
 pub mod appstate;
 pub mod config;
 pub mod llm_connector;
+pub mod logging;
 pub mod mcp_client;
 pub mod model;
 pub mod runtime;
@@ -30,3 +31,6 @@ pub(crate) mod test_support;
 /// Taint tests for the MCP tool-call error boundary, over real loopback HTTP. Test-only.
 #[cfg(test)]
 mod mcp_error_taint;
+/// Session recovery of the MCP client after the server forgets the session (B3). Test-only.
+#[cfg(test)]
+mod mcp_session_recovery;

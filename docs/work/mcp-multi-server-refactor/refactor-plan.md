@@ -669,7 +669,7 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 ### 8.6 升版本身的風險
 
 - 跨三個 major。很多型別加了 `#[non_exhaustive]`，不能再用 struct 字面值建構，要改用建構函式。
-- `Auto` 模式會先送一次 `server/discover`。舊 server 回「不支援」就立刻退回握手（對 0.17 實測如此）；但如果某台 server 對不認得的方法是掛住不回，會等 10 秒才退回。工程那台的行為未知。
+- `Auto` 模式會先送一次 `server/discover`。舊 server 回「不支援」就立刻退回握手（對 0.17 實測如此）；但如果某台 server 對不認得的方法是掛住不回，會等 10 秒才退回。工程那台的行為未知。（**2026-12-07 更正**：不會退回。rmcp 3.12.1 的 streamable HTTP worker 在 startup 階段只等 discover 的回應，退回用的 `initialize` 送不出去；結束它的是握手時限（呼叫時限）：`mcp_error_taint::a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback`。）
 - 預設同時最多 16 個進行中的請求，超過的會排隊。
 - TLS：0.17 與 3.12 的 feature 名稱相同，複本編譯時也有編進 rustls，但我沒有實際對 HTTPS 端點握手過。T2 的人工驗證就是為了這個。
 - rmcp 3.12.1 要求 Rust 1.88 以上；`Dockerfile` 用的是 1.91，沒有問題。
@@ -741,7 +741,7 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 | 狀態抖動 | 一次列工具失敗就把整台標成不可用，所有請求瞬間 503，下一秒又恢復 | 失敗後立刻短間隔重試；狀態切換要記 log 以便觀察頻率 |
 | 更新後工具變少 | 新快照少了一支工具，進行中的請求還拿著舊 tool array，叫下去失敗 | 歸類成 `NotRoutable` → `Rejected`，不是致命 |
 | 重新握手後進行中的請求 | rmcp 不重送這些請求（server 可能已經處理過），它們會以錯誤返回 | 現有的一次重試機制接得住；工具都是唯讀的所以重送安全。若將來加入有副作用的工具，這一點要重看 |
-| `Auto` 模式 | 對不認得 `server/discover` 的 server 多一次往返；掛住的話多 10 秒 | 連線時限要涵蓋它；T2 對工程那台的人工驗證 |
+| `Auto` 模式 | 對不認得 `server/discover` 的 server 多一次往返；掛住的話多 10 秒（2026-12-07 更正：掛住時不退回，由握手時限結束，見 8.6） | 連線時限要涵蓋它；T2 對工程那台的人工驗證 |
 | `/ready` 語意改變 | 部署平台若拿它當流量開關，行為會變 | Q3；上線前確認平台設定 |
 | 授權順序 | 先查可用性再查權限，洩漏來源狀態給無權限者 | T8 的「權限優先」測試 |
 | `eval --pipeline-only` | 它在 CI 是離線跑的。T6 之後建 pipeline 需要目錄，不能變成需要連線 | 提供合成目錄的建構方式；CI 會直接抓到 |
@@ -779,6 +779,12 @@ T01 標記（2026-12-04，證據在 [`implement-report.md`](implement-report.md#
 - **B1、B2 的 MCP 來源已關閉**，三類出口都由測試覆蓋（`cargo test --lib mcp_error_taint`）。模型出口：`connection_refused_after_the_handshake_leaks_nothing`、`http_500_leaks_nothing`、`http_401_leaks_nothing`、`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`、`a_malformed_json_body_ends_at_the_timeout_and_leaks_nothing`、`a_lost_session_leaks_nothing`（`Rejected.reason`）與 `the_legacy_loop_tool_message_leaks_nothing`（legacy 迴圈）。HTTP client 與 audit 出口（MCP 錯誤造成的那一條）：`an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit`、`an_unreachable_mcp_leaks_nothing_into_the_openai_error_object_or_audit`、`an_unreachable_mcp_leaks_nothing_into_the_streamed_openai_error_or_audit`。型別面由 `cargo test --doc mcp_client` 的 `compile_fail` doctest 擋。**仍開著**：非 MCP 來源的出口（B6、B7：pipeline 建構與 LLM 錯誤用 `{e:#}` 進 HTTP 回應，audit 的 `error_code` 裝訊息全文），歸 T3；`AgentError::Capability` 仍是 `String`。另外 rmcp 自己的 log 會印出完整 URL（含 query），屬 operator 端 log，不在 B1 的三類出口內。
 - **B4 的工具呼叫部分已關閉**：`[mcp].tool_call_timeout_ms`（預設 60000）。測試：`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`（拿掉逾時包裝時失敗，見 mutation T01-M1）、`config::tests::mcp_tool_call_timeout_defaults_overrides_and_rejects_zero`。「整輪也沒有逾時」這一半沒有在 T1 處理：時限只約束單次呼叫，上游一直掛住時一個 report stage 最壞要 (授權的資料工具數 + 1) × 時限才失敗（六支工具、預設值時是 7 × 60 秒，不是先前說的「兩次、120 秒」），由 `a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls` 釘住；legacy 迴圈沒有 stage 層級的失敗上限（最多 16 輪，每輪跑模型要求的所有呼叫）。**已知、既有的限制，T2 必須關掉**：rmcp 0.17 的 worker 一次只送一個 POST、要等到回應 header；我們的時限不中止 rmcp 的請求，也不送 `notifications/cancelled`。所以任何在回應 header 之前的停頓（上游程序停住、連線被黑洞、proxy 卡住），不論 JSON 或 SSE 模式，都會讓整個 handle 卡死到那個 POST 自己死掉，上游恢復了也一樣；上面那七次呼叫裡只有第一次真的送到上游。由 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers` 釘住，T2 修好後翻轉它。SSE 模式（datacenter MCP 的設定）只避開「排在慢但會回答的呼叫後面」；JSON 模式連這個也會排隊（`characterisation_concurrent_calls_queue_behind_a_json_mode_server`）。
 - **T01 第二輪（同日，回應獨立 reviewer）**：log 帶出 reqwest 的 source 鏈並限長、跳脫控制字元；上游 message 清掉控制／bidi 字元並遮 URL；時限改成 `connect_http` 的必要參數；移除不會產生的 `SessionLost` 與 `is_retryable`；只有 `-32602` 叫模型改參數。明細與殺掉的 mutant 見 [`implement-report.md`](implement-report.md#t01-round-2)。
+
+T02 標記（2026-12-07，證據在 [`implement-report.md`](implement-report.md#t02-evidence)）：
+
+- **B3 已關閉**（rmcp 3.12.1，`reinit_on_expired_session(true)`）。測試：`cargo test --lib mcp_session_recovery`——`a_forgotten_session_is_re_established_and_the_next_call_succeeds`、`tools_list_recovers_after_a_forgotten_session_too`、`a_server_that_went_away_and_came_back_on_the_same_port_is_used_again`、`a_restart_during_a_call_fails_that_call_and_the_next_call_succeeds`、`a_re_handshake_that_never_answers_fails_as_session_lost`、`a_re_handshake_that_fails_reports_its_status_and_a_later_call_recovers`、`a_call_streaming_when_another_call_re_establishes_the_session_fails_as_session_lost`、`a_slow_call_on_the_old_session_fails_as_session_lost_when_another_call_re_establishes_it`；mutation T02-M1（關掉 `reinit_on_expired_session`）讓模組的八支全失敗（另有 `a_lost_session_leaks_nothing`、`the_default_log_filter_…`，共 10 支）。真的 datacenter-mcp：`examples/mcp_loopback_restart.rs`（同一個 client 在 server 被殺掉、同 port 重啟後列工具與呼叫都成功）。
+- **B19 已關閉**：`Cargo.toml` 的註解改成「client 版本不必與 server 相同」，依據同上的 example 與 `mcp_client::tests::connect_probes_server_discover_then_falls_back_to_the_initialize_handshake`（`ClientLifecycleMode::Auto` 對 0.17 式的 server 退回 `initialize`）。
+- T1 留給 T2 的 wedge 也關閉：`mcp_error_taint::one_hung_call_does_not_wedge_the_handle_after_the_upstream_recovers`、`more_hung_calls_than_the_in_flight_limit_do_not_wedge_the_handle`（取代 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers`；mutation T02-M2 讓兩支都失敗）。server 連取消都不回答時：header 前的 POST 由 client 立刻關掉（`stalled_posts_are_closed_by_the_client_even_when_the_server_stalls_cancellations`）；已開的 SSE 請求串流每 ≤ 5 秒放掉一條、server 恢復後全部放掉（`stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`，釘住 rmcp 的行為，不是我們的保證）。握手與 `tools/list` 整段在呼叫時限放棄（第三輪；對真的 server 只有這個界限有效：它在每條請求串流上送 keep-alive，read timeout 不會觸發）。
 
 B3 值得單獨確認一次：我測的是本機那支 2026-06-26 建的執行檔，行為由 `LocalSessionManager` 決定，線上版本的原始碼（`~/datacenter-mcp/src/main.rs`）也是這樣寫的。但線上是否曾經有人因為這個重啟過 agent，我不知道。如果有，那就是它。
 

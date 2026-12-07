@@ -38,35 +38,35 @@ use crate::mcp_client::{McpClient, ToolFailureKind, UPSTREAM_MESSAGE_MAX_CHARS};
 use crate::model::GenerationConfig;
 use crate::test_support::{
     install_tracing_capture, runtime_app_state_over_mcp, CapturingAuditSink, FakeMcpHttp,
-    FakeMcpMode, FakeMcpUrlShape, ScriptedChatCompletions, ScriptedPermissionsProvider,
-    FAKE_MCP_ERROR_DATA, TEST_TOKEN,
+    FakeMcpMode, FakeMcpUrlShape, FakeRedirectTarget, ScriptedChatCompletions,
+    ScriptedPermissionsProvider, FAKE_MCP_ERROR_DATA, TEST_TOKEN,
 };
 
 /// The call timeout for tests whose upstream answers (or refuses) — generous, so a loaded machine
 /// never turns an expected error into a `Timeout`.
-const GENEROUS_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GENEROUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The call timeout for tests whose upstream never answers and whose expected kind is `Timeout`:
 /// only that outcome (and, in the seven-call test, a lower bound on the elapsed time) is asserted,
 /// so load cannot break them. A test expecting any other kind uses [`GENEROUS_TIMEOUT`].
-const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The call timeout of the one test that bounds the elapsed time from above: `[1 s, 3 s)`
 /// leaves seconds of headroom for a loaded machine, yet fails a timeout applied at 3× or more.
-const PRECISION_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const PRECISION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The most any test here may take. Without the call timeout a hung upstream never returns;
 /// this turns that hang into a failure, so `cargo test` still exits.
 const TEST_GUARD: Duration = Duration::from_secs(30);
 
-async fn guarded<F: std::future::Future>(test: F) -> F::Output {
+pub(crate) async fn guarded<F: std::future::Future>(test: F) -> F::Output {
     tokio::time::timeout(TEST_GUARD, test)
         .await
         .expect("the test hung past TEST_GUARD — did the tool-call timeout stop working?")
 }
 
 /// An `[mcp]` policy with this call timeout.
-fn timeout_config(timeout: Duration) -> McpConfig {
+pub(crate) fn timeout_config(timeout: Duration) -> McpConfig {
     McpConfig {
         tool_call_timeout_ms: std::num::NonZeroU64::new(timeout.as_millis() as u64)
             .expect("non-zero"),
@@ -76,7 +76,9 @@ fn timeout_config(timeout: Duration) -> McpConfig {
 /// The summaries `McpTool`'s fatal error may name — the closed set `ToolCallError::summary`
 /// returns, listed literally so a changed summary fails here.
 const FATAL_SUMMARIES: &str = "the data server could not be reached|the data server did not \
-     answer in time|the data server reported an error|the data server returned an unusable response";
+     answer in time|the data server reported an error|the data server lost the session|the data \
+     server refused the credentials|the data server failed with an error status|the data server \
+     returned an unusable response";
 
 /// The whole fatal sentence `McpTool` puts into `AgentError::Capability` for `tool`: wire name,
 /// count, one static summary, the ref — nothing else.
@@ -89,7 +91,7 @@ fn fatal_sentence(tool: &str) -> regex::Regex {
 }
 
 /// The tools the fake advertises — the report fetcher's grant, so the real pipelines run.
-const DATA_TOOLS: &[&str] = &[
+pub(crate) const DATA_TOOLS: &[&str] = &[
     "bill_revenue",
     "bill_charge",
     "member_analysis",
@@ -123,7 +125,7 @@ impl Failure {
 }
 
 /// Assert one outward artifact carries none of the endpoint's secrets or transport vocabulary.
-fn assert_clean(label: &str, text: &str, fake: &FakeMcpHttp) {
+pub(crate) fn assert_clean(label: &str, text: &str, fake: &FakeMcpHttp) {
     for needle in [
         fake.path_marker.as_str(),
         fake.token_marker.as_str(),
@@ -139,7 +141,7 @@ fn assert_clean(label: &str, text: &str, fake: &FakeMcpHttp) {
 }
 
 /// Every `ErrorRef` (`mcp-` + 12 hex digits) in `text`.
-fn ref_ids(text: &str) -> Vec<String> {
+pub(crate) fn ref_ids(text: &str) -> Vec<String> {
     regex::Regex::new(r"mcp-[0-9a-f]{12}")
         .expect("ref pattern is valid")
         .find_iter(text)
@@ -147,7 +149,7 @@ fn ref_ids(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn captured_log() -> String {
+pub(crate) fn captured_log() -> String {
     String::from_utf8_lossy(
         &install_tracing_capture()
             .lock()
@@ -162,7 +164,7 @@ fn captured_log() -> String {
 ///
 /// rmcp's own log lines (target `rmcp::…`) are not ours to shape and are not asserted on; see the
 /// T01 evidence for what they contain.
-fn assert_log_correlates(refs: &[String], fake: &FakeMcpHttp) {
+pub(crate) fn assert_log_correlates(refs: &[String], fake: &FakeMcpHttp) {
     assert!(
         !refs.is_empty(),
         "the outward artifacts must carry an error ref"
@@ -193,7 +195,7 @@ fn assert_log_correlates(refs: &[String], fake: &FakeMcpHttp) {
 
 /// The tracing target of a captured fmt line: the first `a::b:` token after the level (span
 /// prefixes such as `serve_inner:` or `request{…}:` carry no `::`).
-fn line_target(line: &str) -> Option<&str> {
+pub(crate) fn line_target(line: &str) -> Option<&str> {
     let mut tokens = line.split_whitespace();
     tokens.next()?; // timestamp
     let level = tokens.next()?;
@@ -205,13 +207,13 @@ fn line_target(line: &str) -> Option<&str> {
         .map(|token| token.trim_end_matches(':'))
 }
 
-fn is_rmcp_line(line: &str) -> bool {
+pub(crate) fn is_rmcp_line(line: &str) -> bool {
     line_target(line).is_some_and(|target| target == "rmcp" || target.starts_with("rmcp::"))
 }
 
 /// The one `mcp_client` line that logged the full error under `ref_id` — exactly one, with a
 /// non-empty `detail`.
-fn detail_line<'a>(log: &'a str, ref_id: &str) -> &'a str {
+pub(crate) fn detail_line<'a>(log: &'a str, ref_id: &str) -> &'a str {
     let lines: Vec<&str> = log
         .lines()
         .filter(|line| {
@@ -247,7 +249,7 @@ async fn connect(fake: &FakeMcpHttp) -> McpClient {
     connect_with(fake, GENEROUS_TIMEOUT).await
 }
 
-async fn connect_with(fake: &FakeMcpHttp, timeout: Duration) -> McpClient {
+pub(crate) async fn connect_with(fake: &FakeMcpHttp, timeout: Duration) -> McpClient {
     // The capture must be installed before anything is logged, or the lines are lost.
     install_tracing_capture();
     McpClient::connect_http(&fake.url, &timeout_config(timeout))
@@ -273,15 +275,18 @@ async fn tool_level(
     failure: &Failure,
     expected: ToolFailureKind,
 ) -> String {
-    tool_level_with(shape, failure, expected, GENEROUS_TIMEOUT).await
+    tool_level_with(shape, failure, expected, GENEROUS_TIMEOUT)
+        .await
+        .0
 }
 
+/// [`tool_level`] at this call timeout, also returning the fake (for its counters).
 async fn tool_level_with(
     shape: FakeMcpUrlShape,
     failure: &Failure,
     expected: ToolFailureKind,
     timeout: Duration,
-) -> String {
+) -> (String, FakeMcpHttp) {
     let fake = FakeMcpHttp::start(shape, DATA_TOOLS).await;
     let client = connect_with(&fake, timeout).await;
     let handle = client.handle();
@@ -337,11 +342,11 @@ async fn tool_level_with(
     for ref_id in &refs {
         assert_logged_kind(detail_line(&log, ref_id), expected);
     }
-    reason
+    (reason, fake)
 }
 
 /// The `kind=` value of a detail line is exactly `expected`.
-fn assert_logged_kind(line: &str, expected: ToolFailureKind) {
+pub(crate) fn assert_logged_kind(line: &str, expected: ToolFailureKind) {
     assert!(
         line.contains(&format!(" kind={expected:?} ")),
         "the log line must record kind {expected:?}: {line}"
@@ -375,7 +380,7 @@ async fn connection_refused_after_the_handshake_leaks_nothing() {
     .await
 }
 
-fn detail_line_owned(ref_id: &str) -> String {
+pub(crate) fn detail_line_owned(ref_id: &str) -> String {
     let log = captured_log();
     detail_line(&log, ref_id).to_string()
 }
@@ -596,31 +601,64 @@ async fn the_rejection_names_the_advertised_tool_not_the_wire_name() {
     .await
 }
 
+/// A `500` with a `text/plain` body (carrying the path marker): rmcp 3.x reports the status
+/// without reading the body, so it is `ServerStatus { 500 }` (rmcp 0.17: `Unclassified`).
 #[tokio::test]
 async fn http_500_leaks_nothing() {
     guarded(async {
         for shape in ALL_SHAPES {
-            tool_level(
+            let reason = tool_level(
                 shape,
                 &Failure::Mode(FakeMcpMode::Http500),
-                ToolFailureKind::Unclassified,
+                ToolFailureKind::ServerStatus { status: 500 },
             )
             .await;
+            assert!(reason.contains("error status 500"), "{reason}");
         }
     })
     .await
 }
 
+/// A `401` whose `WWW-Authenticate` challenge carries the token marker: rmcp 3.x reports it as
+/// an authorization failure, so it is `Unauthorized` (rmcp 0.17: `Unclassified`); the challenge
+/// itself is withheld from our log line (`assert_log_correlates` checks no marker reaches it).
 #[tokio::test]
 async fn http_401_leaks_nothing() {
     guarded(async {
         for shape in ALL_SHAPES {
-            tool_level(
+            let reason = tool_level(
                 shape,
                 &Failure::Mode(FakeMcpMode::Http401),
+                ToolFailureKind::Unauthorized,
+            )
+            .await;
+            assert!(reason.contains("refused the credentials"), "{reason}");
+            let line = detail_line_owned(&ref_ids(&reason)[0]);
+            assert!(line.contains("challenge withheld"), "{line}");
+        }
+    })
+    .await
+}
+
+/// C1. A `200` whose `Content-Type` echoes the endpoint's path and token: rmcp reports it as an
+/// unexpected content type carrying the header's text. The header is withheld from our log line
+/// (`tool_level` checks no marker reaches any artifact or log line; this checks the line says so).
+#[tokio::test]
+async fn a_hostile_content_type_leaks_nothing() {
+    guarded(async {
+        for shape in ALL_SHAPES {
+            let reason = tool_level(
+                shape,
+                &Failure::Mode(FakeMcpMode::HostileContentType),
                 ToolFailureKind::Unclassified,
             )
             .await;
+            assert!(reason.contains("unusable response"), "{reason}");
+            let line = detail_line_owned(&ref_ids(&reason)[0]);
+            assert!(
+                line.contains("unexpected content type (server text withheld)"),
+                "{line}"
+            );
         }
     })
     .await
@@ -632,7 +670,9 @@ async fn bounded_tool_level(
     failure: &Failure,
     expected: ToolFailureKind,
 ) -> String {
-    tool_level_with(shape, failure, expected, SHORT_TIMEOUT).await
+    tool_level_with(shape, failure, expected, SHORT_TIMEOUT)
+        .await
+        .0
 }
 
 #[tokio::test]
@@ -661,9 +701,10 @@ async fn a_hung_upstream_times_out_as_timeout_and_leaks_nothing() {
         let elapsed = started.elapsed();
         assert_eq!(err.kind(), ToolFailureKind::Timeout);
         assert!(
-            elapsed >= PRECISION_TIMEOUT && elapsed < PRECISION_TIMEOUT * 3,
+            elapsed >= PRECISION_TIMEOUT,
             "one hung call took {elapsed:?} with a {PRECISION_TIMEOUT:?} limit"
         );
+        assert_ends_at_the_call_timeout("tools/call", elapsed, PRECISION_TIMEOUT);
         // The log line says which limit was hit.
         let line = detail_line_owned(err.ref_id().as_str());
         assert!(
@@ -675,51 +716,62 @@ async fn a_hung_upstream_times_out_as_timeout_and_leaks_nothing() {
     .await
 }
 
-/// rmcp 0.17 treats an unparseable `application/json` body as "accepted" and keeps waiting for a
-/// response that never comes, so this mode ends at the call timeout.
+/// A `200 application/json` body that is not JSON (carrying the path marker): rmcp 3.x fails the
+/// request at once with an "unexpected server response" that quotes the body, so it is
+/// `Unclassified` (rmcp 0.17 treated it as "accepted" and waited: `Timeout`). The body is withheld
+/// from our log line. At [`GENEROUS_TIMEOUT`], so it must not race the call timeout.
 #[tokio::test]
-async fn a_malformed_json_body_ends_at_the_timeout_and_leaks_nothing() {
+async fn a_malformed_json_body_is_unclassified_and_leaks_nothing() {
     guarded(async {
         for shape in ALL_SHAPES {
-            bounded_tool_level(
+            let reason = tool_level(
                 shape,
                 &Failure::Mode(FakeMcpMode::MalformedJson),
-                ToolFailureKind::Timeout,
+                ToolFailureKind::Unclassified,
             )
             .await;
+            let line = detail_line_owned(&ref_ids(&reason)[0]);
+            assert!(line.contains("server text withheld"), "{line}");
         }
     })
     .await
 }
 
-/// rmcp 0.17 does not expose the `404`'s status, so a lost session is `Unclassified` (there is no
-/// session-specific kind until the rmcp upgrade can tell it apart).
+/// A server that answers every `tools/call` with `404` for our session, also after a new
+/// handshake: rmcp 3.x re-handshakes once per failed call, retries it once, gets `404` again and
+/// gives up with `SessionExpired`, so it is `SessionLost` (rmcp 0.17: `Unclassified`, no
+/// re-handshake). The fake saw one extra `initialize` per failed call: three calls (the
+/// `call_tool_text` probe and both `McpTool` calls), four handshakes.
 #[tokio::test]
 async fn a_lost_session_leaks_nothing() {
     guarded(async {
         for shape in ALL_SHAPES {
-            tool_level(
+            let (reason, fake) = tool_level_with(
                 shape,
                 &Failure::Mode(FakeMcpMode::SessionLost),
-                ToolFailureKind::Unclassified,
+                ToolFailureKind::SessionLost,
+                GENEROUS_TIMEOUT,
             )
             .await;
+            assert!(reason.contains("lost the session"), "{reason}");
+            assert_eq!(fake.initializes(), 4, "{shape:?}");
+            assert_eq!(fake.tool_calls(), 6, "each call is sent, and retried once");
         }
     })
     .await
 }
 
-/// A `500` whose body is JSON but not JSON-RPC (a typical gateway error page): rmcp 0.17 cannot
-/// parse it as a JSON-RPC message, treats the POST as "accepted", and waits — so it ends at the
-/// call timeout. Pinned as observed.
+/// A `500` whose body is JSON but not JSON-RPC (a typical gateway error page, carrying the path
+/// marker): rmcp 3.x reads it, finds no JSON-RPC error and reports the status, so it is
+/// `ServerStatus { 500 }` (rmcp 0.17 treated it as "accepted" and waited: `Timeout`).
 #[tokio::test]
-async fn http_500_with_a_json_body_ends_at_the_timeout_and_leaks_nothing() {
+async fn http_500_with_a_json_body_is_a_server_status_and_leaks_nothing() {
     guarded(async {
         for shape in ALL_SHAPES {
-            bounded_tool_level(
+            tool_level(
                 shape,
                 &Failure::Mode(FakeMcpMode::Http500Json),
-                ToolFailureKind::Timeout,
+                ToolFailureKind::ServerStatus { status: 500 },
             )
             .await;
         }
@@ -728,8 +780,9 @@ async fn http_500_with_a_json_body_ends_at_the_timeout_and_leaks_nothing() {
 }
 
 /// A server that reads the request and closes the socket without answering. Pinned as observed
-/// on rmcp 0.17: `Unclassified`, not `Unreachable`. At [`GENEROUS_TIMEOUT`]: the expected kind is
-/// not `Timeout`, so it must not race the call timeout.
+/// (rmcp 0.17 and 3.12 alike): reqwest reports neither a connect error nor a timeout, so it is
+/// `Unclassified`, not `Unreachable` — the server may have run the call. At [`GENEROUS_TIMEOUT`]:
+/// the expected kind is not `Timeout`, so it must not race the call timeout.
 #[tokio::test]
 async fn a_connection_closed_without_an_answer_leaks_nothing() {
     guarded(async {
@@ -745,12 +798,12 @@ async fn a_connection_closed_without_an_answer_leaks_nothing() {
     .await
 }
 
-/// Characterisation (rmcp 0.17, a server answering POSTs with plain JSON): the client worker sends
-/// one POST at a time and our timeout clock starts before the request leaves its queue. Three
-/// concurrent calls to a server that takes 1 s each, with a 1.5 s limit (0.5 s of margin either
-/// way): the observed outcome is pinned here so the rmcp upgrade shows whether it changed.
+/// Three concurrent calls on one handle to a server that answers POSTs with plain JSON after 1 s
+/// each, with a 1.5 s limit (0.5 s of margin either way): all three succeed. rmcp 3.x sends up to
+/// [`RMCP_MAX_IN_FLIGHT_POSTS`] POSTs at once, so a slow call no longer queues the others behind
+/// it (rmcp 0.17 sent one POST at a time: one call succeeded and two hit the limit in the queue).
 #[tokio::test]
-async fn characterisation_concurrent_calls_queue_behind_a_json_mode_server() {
+async fn concurrent_slow_calls_on_one_handle_all_succeed_against_a_json_mode_server() {
     guarded(async {
         let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
         let client = connect_with(&fake, Duration::from_millis(1_500)).await;
@@ -762,65 +815,595 @@ async fn characterisation_concurrent_calls_queue_behind_a_json_mode_server() {
                 handle
                     .call_tool_text("bill_revenue", serde_json::Map::new())
                     .await
+                    .map(|_| ())
                     .map_err(|e| e.kind())
             }
         };
         let (a, b, c) = tokio::join!(call(), call(), call());
-        let mut outcomes = [a, b, c]
-            .into_iter()
-            .map(|r| match r {
-                Ok(_) => "ok".to_string(),
-                Err(kind) => format!("{kind:?}"),
-            })
-            .collect::<Vec<_>>();
-        outcomes.sort();
+        assert_eq!(vec![a, b, c], vec![Ok(()); 3]);
+    })
+    .await
+}
+
+/// rmcp 3.12's default limit on ordinary POSTs in flight per transport
+/// (`StreamableHttpClientTransportConfig::max_concurrent_requests`).
+const RMCP_MAX_IN_FLIGHT_POSTS: usize = 16;
+
+/// How long a stalled request may stay open on the server side after its caller timed out, when
+/// the server answers `notifications/cancelled` at once (as the fake does unless told to stall
+/// it). A POST still waiting for its headers is cancelled in-process at once; an SSE stream is
+/// released when the cancellation POST has finished. This is headroom for a loaded machine; when
+/// the server stalls the cancellation too, see
+/// [`stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`].
+const STALLED_REQUEST_GRACE: Duration = Duration::from_secs(5);
+
+/// Wait until the fake holds no hung request open — the client closed every stalled connection —
+/// or fail after [`STALLED_REQUEST_GRACE`].
+async fn assert_stalled_requests_end(fake: &FakeMcpHttp, label: &str) {
+    let started = std::time::Instant::now();
+    while fake.hung_open() > 0 {
+        assert!(
+            started.elapsed() < STALLED_REQUEST_GRACE,
+            "{label}: {} stalled request(s) still open on the server {STALLED_REQUEST_GRACE:?} \
+             after their callers timed out — the client did not end them",
+            fake.hung_open()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The modes in which a `tools/call` stalls: before the response headers (`Hang`), after
+/// `200 text/event-stream` headers with no event (`HangAfterSseHeaders`), and after the headers
+/// and a priming event (`HangAfterPriming`, what the datacenter MCP sends first).
+const STALLING_MODES: [FakeMcpMode; 3] = [
+    FakeMcpMode::Hang,
+    FakeMcpMode::HangAfterSseHeaders,
+    FakeMcpMode::HangAfterPriming { retry_ms: 3000 },
+];
+
+/// The wedge rmcp 0.17 had (T1 pinned it as a characterisation), now closed: one call stalls and
+/// times out, the upstream recovers, and the next call on the same handle reaches it and
+/// succeeds. The server receives `notifications/cancelled` for the stalled request and, as it
+/// answers that at once, sees the stalled connection closed within [`STALLED_REQUEST_GRACE`].
+///
+/// What ends it: the call timeout drops `call_tool`'s future; rmcp's `call_tool` sends
+/// `notifications/cancelled` for an abandoned request; the streamable-HTTP worker cancels a POST
+/// still waiting for its headers at once, and releases an SSE response stream when that
+/// cancellation POST has finished (answered, or after rmcp's 5 s control timeout — see
+/// [`stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`]).
+#[tokio::test]
+async fn one_hung_call_does_not_wedge_the_handle_after_the_upstream_recovers() {
+    guarded(async {
+        for stall in STALLING_MODES {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let client = connect_with(&fake, PRECISION_TIMEOUT).await;
+            let handle = client.handle();
+            let call = || handle.call_tool_text("bill_revenue", serde_json::Map::new());
+
+            call().await.expect("healthy before the hang");
+            fake.set_mode(stall.clone());
+            let hung = call().await.expect_err("the hung call times out");
+            assert_eq!(hung.kind(), ToolFailureKind::Timeout, "{stall:?}");
+            assert_stalled_requests_end(&fake, &format!("{stall:?}")).await;
+
+            fake.set_mode(FakeMcpMode::Healthy);
+            let reached_upstream = fake.tool_calls();
+            for attempt in 0..3 {
+                call()
+                    .await
+                    .unwrap_or_else(|e| panic!("{stall:?}: call {attempt} after recovery: {e:?}"));
+            }
+            assert_eq!(
+                fake.tool_calls(),
+                reached_upstream + 3,
+                "{stall:?}: every call after the recovery reached the upstream"
+            );
+            assert_eq!(
+                fake.cancellations(),
+                1,
+                "{stall:?}: the server is told the stalled call was cancelled"
+            );
+        }
+    })
+    .await
+}
+
+/// More stalled calls than rmcp keeps in flight ([`RMCP_MAX_IN_FLIGHT_POSTS`] + 2, all at once):
+/// every one times out, the stalled requests do not accumulate — the server sees every
+/// connection closed — and after the upstream recovers the next call succeeds. Had the stalled
+/// POSTs stayed open, the first 16 would occupy every slot for good and every later call would
+/// queue behind them and time out. Before the response headers only 16 ever reach the server
+/// (the in-flight limit); with SSE headers, all of them.
+#[tokio::test]
+async fn more_hung_calls_than_the_in_flight_limit_do_not_wedge_the_handle() {
+    guarded(async {
+        for stall in STALLING_MODES {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let client = connect_with(&fake, PRECISION_TIMEOUT).await;
+            let handle = client.handle();
+            fake.set_mode(stall.clone());
+
+            let stalled = futures::future::join_all((0..RMCP_MAX_IN_FLIGHT_POSTS + 2).map(|_| {
+                let handle = handle.clone();
+                async move {
+                    handle
+                        .call_tool_text("bill_revenue", serde_json::Map::new())
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.kind())
+                }
+            }))
+            .await;
+            assert_eq!(
+                stalled,
+                vec![Err(ToolFailureKind::Timeout); RMCP_MAX_IN_FLIGHT_POSTS + 2],
+                "{stall:?}"
+            );
+            // A POST stops counting against the limit once it has opened an SSE response stream,
+            // so in SSE mode every call reaches the server; before the headers, only 16 do.
+            let reached = match stall {
+                FakeMcpMode::Hang => RMCP_MAX_IN_FLIGHT_POSTS,
+                _ => RMCP_MAX_IN_FLIGHT_POSTS + 2,
+            };
+            assert_eq!(fake.tool_calls(), reached, "{stall:?}: the in-flight limit");
+            assert_stalled_requests_end(&fake, &format!("{stall:?}")).await;
+
+            fake.set_mode(FakeMcpMode::Healthy);
+            let reached_upstream = fake.tool_calls();
+            handle
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .unwrap_or_else(|e| panic!("{stall:?}: the call after recovery: {e:?}"));
+            assert_eq!(fake.tool_calls(), reached_upstream + 1, "{stall:?}");
+        }
+    })
+    .await
+}
+
+// ──── time bounds of the HTTP client (I1) ────
+
+/// The read timeout `mcp_client::http_client` derives from a call timeout.
+fn read_timeout_for(call: Duration) -> Duration {
+    call + crate::mcp_client::READ_TIMEOUT_MARGIN
+}
+
+/// Stalled calls, every way they can stall, while the server ALSO stalls every notification
+/// (`notifications/cancelled` included): the client cannot rely on the server to end anything.
+/// Before the response headers (`Hang`), the client closes the stalled POSTs itself at once,
+/// also for more calls than the in-flight limit; what stays open is the one cancellation POST
+/// rmcp has in flight (they run one at a time, each ended by rmcp after 5 s). The handle keeps
+/// working throughout and after recovery.
+#[tokio::test]
+async fn stalled_posts_are_closed_by_the_client_even_when_the_server_stalls_cancellations() {
+    guarded(async {
+        let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+        let client = connect_with(&fake, SHORT_TIMEOUT).await;
+        let handle = client.handle();
+        let call = || handle.call_tool_text("bill_revenue", serde_json::Map::new());
+        call().await.expect("healthy");
+        fake.set_mode(FakeMcpMode::Hang);
+        fake.set_stall_notifications(true);
+
+        let stalled = futures::future::join_all(
+            (0..RMCP_MAX_IN_FLIGHT_POSTS + 2).map(|_| async { call().await.map_err(|e| e.kind()) }),
+        )
+        .await;
+        assert!(stalled.iter().all(|r| *r == Err(ToolFailureKind::Timeout)));
+        let started = std::time::Instant::now();
+        while fake.hung_open() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{} stalled POST(s) still open: the client did not close them itself",
+                fake.hung_open()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            fake.open_connections() <= 1,
+            "only the cancellation POST in flight may stay open, found {}",
+            fake.open_connections()
+        );
+
+        fake.set_mode(FakeMcpMode::Healthy);
+        fake.set_stall_notifications(false);
+        call().await.expect("the call after recovery");
+    })
+    .await
+}
+
+/// The same with SSE response streams (`HangAfterPriming`, the datacenter MCP's shape) — and here
+/// the client does NOT close the stream itself. Pinned as observed on rmcp 3.12.1: on the
+/// legacy protocol rmcp stops reading a cancelled request's stream but keeps it until its
+/// `notifications/cancelled` POST has finished (`streamable_http_client.rs` `run_response_stream`),
+/// and those POSTs run one at a time, each ended after 5 s. While the server stalls them, the
+/// stalled streams are released one per ≤ 5 s; our read timeout does not fire on a stream nobody
+/// reads. Once the server answers again, the queued cancellations go through and every stream
+/// is released within 5 s (the one cancellation then in flight runs out) plus a margin.
+#[tokio::test]
+async fn stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers() {
+    guarded(async {
+        const CALLS: usize = 6;
+        let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+        let client = connect_with(&fake, SHORT_TIMEOUT).await;
+        let handle = client.handle();
+        let call = || handle.call_tool_text("bill_revenue", serde_json::Map::new());
+        call().await.expect("healthy");
+        fake.set_mode(FakeMcpMode::HangAfterPriming { retry_ms: 3000 });
+        fake.set_stall_notifications(true);
+
+        let stalled = futures::future::join_all(
+            (0..CALLS).map(|_| async { call().await.map_err(|e| e.kind()) }),
+        )
+        .await;
+        assert!(stalled.iter().all(|r| *r == Err(ToolFailureKind::Timeout)));
+        // One stream is released per 5 s control timeout: the first 5 s after the calls returned,
+        // the next at 10 s (measured: 5013–5015 ms and 10019–10021 ms over 8 concurrent runs).
+        // Sampled at 7.5 s, midway, so either release may drift 2.5 s before this fails.
+        tokio::time::sleep(Duration::from_millis(7500)).await;
+        let open = fake.hung_open();
         assert_eq!(
-            outcomes, CHARACTERISED_JSON_QUEUE_OUTCOMES,
-            "observed: {outcomes:?}"
+            open,
+            CALLS - 1,
+            "one stream released per control timeout while cancellations stall"
+        );
+
+        // The server answers again: the next call succeeds, and the queue drains.
+        fake.set_mode(FakeMcpMode::Healthy);
+        fake.set_stall_notifications(false);
+        call().await.expect("the call after recovery");
+        let started = std::time::Instant::now();
+        while fake.hung_open() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5) + STALLED_REQUEST_GRACE,
+                "{} stream(s) still open after recovery",
+                fake.hung_open()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(fake.cancellations(), CALLS, "every call was cancelled");
+    })
+    .await
+}
+
+/// The two ways the fake stalls a request it never answers: silently (no bytes at all), and the
+/// way a stalled rmcp 0.17 handler looks on the wire — SSE headers, a priming event, then a
+/// keep-alive comment every 200 ms (the real server: every 15 s), which keeps the read timeout
+/// from ever firing.
+const NEVER_ANSWERED: [Option<Duration>; 2] = [None, Some(Duration::from_millis(200))];
+
+/// `elapsed` is the call timeout `call` (not later, not the read timeout): within
+/// `[call − 50 ms, call + 300 ms)`. Tight on purpose, so a bound doubled or 500 ms late fails: over
+/// 20 runs of the two MCP modules 6 at a time (macOS) every use ended 0–6 ms after `call`.
+fn assert_ends_at_the_call_timeout(label: &str, elapsed: Duration, call: Duration) {
+    assert!(
+        elapsed >= call - Duration::from_millis(50) && elapsed < call + Duration::from_millis(300),
+        "{label}: ended at the call timeout ({call:?}), not the read timeout ({:?}): {elapsed:?}",
+        read_timeout_for(call)
+    );
+}
+
+/// A handshake the server never answers is given up at the call timeout — also when the server
+/// keeps the `initialize` stream alive with keep-alives, where no read timeout could end it.
+///
+/// The fake rejects `server/discover`, so the `initialize` here is rmcp's fallback one. What
+/// happens to it once abandoned is rmcp's, pinned as observed on 3.12.1 and explained (with the
+/// source lines) at the handshake bound in [`McpClient::connect_http`]: giving up does not end it,
+/// so its connection stays open until the response ends — at the read timeout for a silent
+/// server, and not at all for one that sends keep-alives.
+#[tokio::test]
+async fn a_handshake_the_server_never_answers_ends_at_the_call_timeout() {
+    guarded(async {
+        for keep_alive in NEVER_ANSWERED {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            fake.set_init_mode(match keep_alive {
+                None => crate::test_support::FakeInitMode::Hang,
+                Some(every) => crate::test_support::FakeInitMode::PrimedKeepAlive(every),
+            });
+            let started = std::time::Instant::now();
+            let connected =
+                McpClient::connect_http(&fake.url, &timeout_config(PRECISION_TIMEOUT)).await;
+            let elapsed = started.elapsed();
+            let Err(err) = connected else {
+                panic!("{keep_alive:?}: the handshake never answered");
+            };
+            assert_ends_at_the_call_timeout(&format!("{keep_alive:?}"), elapsed, PRECISION_TIMEOUT);
+            assert!(
+                format!("{err:#}").contains("did not finish within 1000 ms"),
+                "{err:#}"
+            );
+            match keep_alive {
+                None => {
+                    while fake.hung_open() > 0 {
+                        assert!(
+                            started.elapsed()
+                                < read_timeout_for(PRECISION_TIMEOUT) + Duration::from_secs(2),
+                            "the abandoned silent initialize outlived the read timeout"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    assert!(
+                        started.elapsed()
+                            >= read_timeout_for(PRECISION_TIMEOUT) - Duration::from_millis(100),
+                        "closed at the read timeout, not when the handshake was given up: {:?}",
+                        started.elapsed()
+                    );
+                }
+                Some(_) => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    assert_eq!(
+                        fake.hung_open(),
+                        1,
+                        "rmcp keeps the abandoned initialize stream open while keep-alives arrive"
+                    );
+                }
+            }
+        }
+    })
+    .await
+}
+
+/// `tools/list` the server never answers is given up at the call timeout — also when the server
+/// keeps its stream alive with keep-alives. The error is fixed words (no URL, no transport
+/// text); the abandoned request is cancelled (`notifications/cancelled`), its connection is
+/// released, and the same handle then serves a `tools/call` and a `tools/list`.
+#[tokio::test]
+async fn tools_list_the_server_never_answers_ends_at_the_call_timeout() {
+    guarded(async {
+        for keep_alive in NEVER_ANSWERED {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let client = connect_with(&fake, PRECISION_TIMEOUT).await;
+            let handle = client.handle();
+            match keep_alive {
+                None => fake.set_stall_tools_list(true),
+                Some(every) => fake.stall_tools_list_with_keep_alives(every),
+            }
+            let started = std::time::Instant::now();
+            let listed = handle.list_openrouter_tools().await;
+            let elapsed = started.elapsed();
+            let Err(err) = listed else {
+                panic!("{keep_alive:?}: tools/list never answered");
+            };
+            let label = format!("{keep_alive:?}");
+            assert_ends_at_the_call_timeout(&label, elapsed, PRECISION_TIMEOUT);
+            assert_eq!(
+                format!("{err:#}"),
+                "listing tools from the MCP server did not finish within 1000 ms"
+            );
+            assert_clean(&label, &format!("{err:?}"), &fake);
+
+            let closing = std::time::Instant::now();
+            while fake.hung_open() > 0 {
+                assert!(
+                    closing.elapsed() < STALLED_REQUEST_GRACE,
+                    "{label}: the abandoned tools/list is still open"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                fake.cancellations(),
+                1,
+                "{label}: the abandoned list was cancelled"
+            );
+
+            fake.set_stall_tools_list(false);
+            handle
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .expect("a tools/call after the timed-out list");
+            assert_eq!(
+                handle.list_openrouter_tools().await.expect("listed").len(),
+                DATA_TOOLS.len()
+            );
+        }
+    })
+    .await
+}
+
+/// A connect that never completes (a listener whose accept queue is full drops the SYN) ends at
+/// the call timeout (the handshake bound), well before the read timeout would.
+///
+/// That the connect really hung is checked from the listener's side, which works the same on
+/// every platform: once the abandoned discover POST is surely over (its read timeout, which
+/// covers the connect, plus a margin — giving up the handshake does not end it, see
+/// [`McpClient::connect_http`]), the listener's queue holds no connection but the hole's own.
+/// A connect that had completed would sit there.
+#[tokio::test]
+async fn a_connect_that_never_completes_ends_at_the_call_timeout() {
+    guarded(async {
+        let hole = crate::test_support::ConnectBlackHole::open().await;
+        let started = std::time::Instant::now();
+        let connected = McpClient::connect_http(
+            &format!("http://{}/mcp", hole.addr),
+            &timeout_config(PRECISION_TIMEOUT),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(connected.is_err());
+        assert_ends_at_the_call_timeout("connect", elapsed, PRECISION_TIMEOUT);
+
+        let over = read_timeout_for(PRECISION_TIMEOUT) + Duration::from_millis(500);
+        tokio::time::sleep(over.saturating_sub(started.elapsed())).await;
+        let completed = hole.completed_connects().await;
+        assert!(
+            completed.is_empty(),
+            "the client's connect completed, so this proved nothing about a hung connect: {completed:?}"
         );
     })
     .await
 }
 
-/// Observed on rmcp 0.17 (sorted, so the order of the calls is not asserted): one call completes
-/// at ~1 s; the other two, queued behind it in the client worker, reach the 1.5 s limit before
-/// their own answers would arrive (by inference ~2 s and ~3 s).
-const CHARACTERISED_JSON_QUEUE_OUTCOMES: [&str; 3] = ["Timeout", "Timeout", "ok"];
+// ──── redirects (N2) ────
 
-/// CHARACTERISATION of a known, pre-existing limitation — not desired behaviour; T2 (the rmcp
-/// upgrade) is expected to flip it. On rmcp 0.17 one call that hangs before the response headers
-/// leaves the client worker stuck in that POST (our timeout drops our future, not rmcp's request,
-/// and no `notifications/cancelled` is sent). Every later call on the handle then queues behind it
-/// and times out without ever leaving the client — even after the upstream has recovered.
+/// A redirect to another origin is not followed — a `307`/`308` keeps the method and the body,
+/// so following it would replay the `tools/call` and the `Mcp-Session-Id` to a server we were not
+/// configured to talk to. The other origin (the same fake under the other loopback host name)
+/// receives nothing; the call fails with the redirect as an unexpected response and leaks nothing.
 #[tokio::test]
-async fn characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers() {
+async fn a_cross_origin_redirect_is_not_followed_and_leaks_nothing() {
     guarded(async {
-        let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
-        let client = connect_with(&fake, PRECISION_TIMEOUT).await;
-        let handle = client.handle();
-        let call = || handle.call_tool_text("bill_revenue", serde_json::Map::new());
-
-        call().await.expect("healthy before the hang");
-        fake.set_mode(FakeMcpMode::Hang);
-        let hung = call().await.expect_err("the hung call times out");
-        assert_eq!(hung.kind(), ToolFailureKind::Timeout);
-
-        fake.set_mode(FakeMcpMode::Healthy);
-        let reached_upstream = fake.tool_calls();
-        let mut outcomes = Vec::new();
-        for _ in 0..3 {
-            outcomes.push(call().await.map(|_| ()).map_err(|e| e.kind()));
+        for status in [307, 308] {
+            for shape in [FakeMcpUrlShape::Plain, FakeMcpUrlShape::Localhost] {
+                let failure = Failure::Mode(FakeMcpMode::Redirect {
+                    status,
+                    target: FakeRedirectTarget::CrossOrigin,
+                });
+                let (_, fake) = tool_level_with(
+                    shape,
+                    &failure,
+                    ToolFailureKind::Unclassified,
+                    GENEROUS_TIMEOUT,
+                )
+                .await;
+                assert!(
+                    fake.moved_requests().is_empty(),
+                    "{status} over {shape:?}: the other origin received {:?}",
+                    fake.moved_requests()
+                );
+            }
         }
-        assert_eq!(
-            outcomes,
-            vec![Err(ToolFailureKind::Timeout); 3],
-            "WEDGE CHARACTERISATION CHANGED — if the handle now recovers, flip this test"
+    })
+    .await
+}
+
+/// `301`, `302` and `303` are not followed even on the same origin (reqwest would turn the POST
+/// into a bodyless GET): no request reaches the target.
+#[tokio::test]
+async fn a_redirect_that_drops_the_body_is_not_followed() {
+    guarded(async {
+        for status in [301, 302, 303] {
+            let failure = Failure::Mode(FakeMcpMode::Redirect {
+                status,
+                target: FakeRedirectTarget::SameOrigin,
+            });
+            let (_, fake) = tool_level_with(
+                FakeMcpUrlShape::Plain,
+                &failure,
+                ToolFailureKind::Unclassified,
+                GENEROUS_TIMEOUT,
+            )
+            .await;
+            assert!(
+                fake.moved_requests().is_empty(),
+                "{status}: the target received {:?}",
+                fake.moved_requests()
+            );
+        }
+    })
+    .await
+}
+
+/// A same-origin `307`/`308` is followed: the target receives the POST with its body and the
+/// session header, and the call succeeds (so a policy that followed nothing would fail here).
+#[tokio::test]
+async fn a_same_origin_redirect_that_keeps_the_body_is_followed() {
+    guarded(async {
+        for status in [307, 308] {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let client = connect_with(&fake, GENEROUS_TIMEOUT).await;
+            fake.set_mode(FakeMcpMode::Redirect {
+                status,
+                target: FakeRedirectTarget::SameOrigin,
+            });
+            let text = client
+                .handle()
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .expect("the redirected call succeeds");
+            assert_eq!(text, "fake data");
+            let moved = fake.moved_requests();
+            assert_eq!(moved.len(), 1, "{status}: {moved:?}");
+            assert_eq!(moved[0].method, "post", "{status}");
+            assert!(
+                moved[0]
+                    .session
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("fake-session-")),
+                "{status}: the session header was carried: {moved:?}"
+            );
+            assert_eq!(moved[0].body["method"], "tools/call", "{status}");
+            assert_eq!(moved[0].body["params"]["name"], "bill_revenue", "{status}");
+        }
+    })
+    .await
+}
+
+/// More than 10 same-origin `307`s end in an error (no loop for ever) and leak nothing: 11
+/// requests reach the server per call (the first and 10 followed redirects).
+#[tokio::test]
+async fn a_same_origin_redirect_loop_ends_after_ten_redirects_and_leaks_nothing() {
+    guarded(async {
+        let failure = Failure::Mode(FakeMcpMode::Redirect {
+            status: 307,
+            target: FakeRedirectTarget::Itself,
+        });
+        let (_, fake) = tool_level_with(
+            FakeMcpUrlShape::Plain,
+            &failure,
+            ToolFailureKind::Unclassified,
+            GENEROUS_TIMEOUT,
+        )
+        .await;
+        // `tool_level_with` makes three calls.
+        assert_eq!(fake.tool_calls(), 3 * 11);
+    })
+    .await
+}
+
+/// The standalone notification stream rmcp opens after the handshake (a `GET`): a server that
+/// sends keep-alives more often than the read timeout keeps it — one `GET` over two read
+/// timeouts (the real server sends one every 15 s; our default read timeout is 65 s). A server
+/// that sends nothing has it cut at each read timeout, and rmcp reopens it at once (a `GET` per
+/// read timeout, no error for the caller). The handle works either way.
+#[tokio::test]
+async fn a_standalone_stream_with_keep_alives_is_kept_and_a_silent_one_is_reopened() {
+    guarded(async {
+        let observe = |keep_alive: Option<Duration>| async move {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            fake.serve_standalone_stream(keep_alive);
+            let client = connect_with(&fake, SHORT_TIMEOUT).await;
+            tokio::time::sleep(read_timeout_for(SHORT_TIMEOUT) * 2 + Duration::from_secs(1)).await;
+            let gets = fake.gets();
+            client
+                .handle()
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .expect("the handle works");
+            gets
+        };
+        let (kept, silent) =
+            futures::future::join(observe(Some(Duration::from_millis(500))), observe(None)).await;
+        assert_eq!(kept, 1, "a stream with keep-alives is never cut");
+        assert!(
+            silent >= 3,
+            "a silent stream is cut and reopened at each read timeout: {silent}"
         );
-        assert_eq!(
-            fake.tool_calls(),
-            reached_upstream,
-            "no call after the hang reached the recovered upstream"
-        );
+    })
+    .await
+}
+
+/// A slow but healthy tool call on an SSE stream is not cut by the read timeout, with or without
+/// keep-alives: the read timeout is the call timeout plus a margin, so on a request stream it can
+/// never fire before the call timeout has ended the call anyway. Keep-alives on a request stream
+/// therefore matter only past the call timeout, where the call is already over.
+#[tokio::test]
+async fn a_slow_sse_call_is_not_cut_by_the_read_timeout_with_or_without_keep_alives() {
+    guarded(async {
+        let call_timeout = Duration::from_secs(2);
+        let delay = Duration::from_millis(1500);
+        let slow = |keep_alive: Option<Duration>| async move {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let client = connect_with(&fake, call_timeout).await;
+            fake.set_mode(FakeMcpMode::SlowSse { delay, keep_alive });
+            client
+                .handle()
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .map_err(|e| e.kind())
+        };
+        let (with, without) =
+            futures::future::join(slow(Some(Duration::from_millis(200))), slow(None)).await;
+        assert_eq!(with, Ok("fake data".to_string()), "with keep-alives");
+        assert_eq!(without, Ok("fake data".to_string()), "without keep-alives");
     })
     .await
 }
@@ -1247,7 +1830,11 @@ async fn an_http_500_leaks_nothing_into_the_sse_error_frame_or_audit() {
         .await;
         assert_eq!(run.status, StatusCode::OK, "{}", run.body);
         assert!(run.fake.tool_calls() >= 2, "the 500s were really served");
-        assert!(run.body.contains("unusable response"), "{}", run.body);
+        assert!(
+            run.body.contains("failed with an error status"),
+            "{}",
+            run.body
+        );
         assert!(!ref_ids(&run.body).is_empty(), "{}", run.body);
         assert_handler_run_clean("/agent/stream (500)", &run);
     })
@@ -1291,6 +1878,211 @@ async fn a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls() {
             elapsed >= SHORT_TIMEOUT * 7,
             "seven calls, each ending at the timeout, took only {elapsed:?}"
         );
+    })
+    .await
+}
+
+// ──── the binary's default log filter ────
+
+/// A writer into a shared buffer, for a subscriber of one test's own.
+#[derive(Clone)]
+struct BufferWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for BufferWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Drive the MCP failure modes that make rmcp log (a refused connect at startup, every
+/// `tools/call` failure mode, a failed re-handshake, a restart with an SSE call in flight, a
+/// shutdown while the server is gone) with every log line of this thread going to a subscriber
+/// built from `directives` alone. Returns the log and every URL marker used.
+///
+/// Must run on a current-thread runtime: the subscriber is this thread's default, and rmcp's
+/// worker tasks are spawned onto the same thread.
+async fn log_of_failure_modes(directives: &str) -> (String, Vec<String>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(directives))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(BufferWriter(buffer.clone())),
+        );
+    let _default = tracing::subscriber::set_default(subscriber);
+    let mut markers = Vec::new();
+    let call = |client: &McpClient| {
+        let handle = client.handle();
+        async move {
+            let _ = handle
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await;
+        }
+    };
+
+    // A refused connect at startup.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr");
+    let (path, token) = (
+        format!("deadpath{}", uuid::Uuid::new_v4().simple()),
+        format!("deadtok{}", uuid::Uuid::new_v4().simple()),
+    );
+    let refused = McpClient::connect_http(
+        &format!("http://{dead}/{path}/mcp?token={token}"),
+        &McpConfig::default(),
+    )
+    .await;
+    assert!(refused.is_err(), "nothing listens on {dead}");
+    markers.extend([path, token]);
+
+    // Every tools/call failure mode, then a clean shutdown.
+    for mode in [
+        FakeMcpMode::Http500,
+        FakeMcpMode::Http500Json,
+        FakeMcpMode::Http401,
+        FakeMcpMode::MalformedJson,
+        FakeMcpMode::HostileContentType,
+        FakeMcpMode::SessionLost,
+        FakeMcpMode::CloseWithoutAnswer,
+        FakeMcpMode::Hang,
+        FakeMcpMode::HangAfterSseHeaders,
+        FakeMcpMode::JsonRpcError {
+            code: -32603,
+            message: "boom".into(),
+        },
+    ] {
+        let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+        markers.extend([fake.path_marker.clone(), fake.token_marker.clone()]);
+        let client = connect_with(&fake, SHORT_TIMEOUT).await;
+        fake.set_mode(mode);
+        call(&client).await;
+        fake.set_mode(FakeMcpMode::Healthy);
+        client.shutdown().await.expect("shutdown");
+    }
+
+    // A failed re-handshake; a restart with an SSE call in flight, after which the listener GET
+    // is refused; calls and a shutdown while the server is gone.
+    let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+    markers.extend([fake.path_marker.clone(), fake.token_marker.clone()]);
+    let client = connect_with(&fake, GENEROUS_TIMEOUT).await;
+    fake.forget_sessions();
+    fake.set_init_mode(crate::test_support::FakeInitMode::Http500);
+    call(&client).await;
+    fake.set_init_mode(crate::test_support::FakeInitMode::Healthy);
+    fake.set_mode(FakeMcpMode::HangAfterSseHeaders);
+    let in_flight = tokio::spawn(call(&client));
+    while fake.hung_open() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fake.set_mode(FakeMcpMode::Healthy);
+    fake.restart().await;
+    in_flight.await.expect("call task");
+    call(&client).await;
+    fake.shut_down().await;
+    call(&client).await;
+    let _ = client.handle().list_openrouter_tools().await;
+    let _ = client.shutdown().await;
+
+    let log = String::from_utf8_lossy(&buffer.lock().expect("log buffer lock")).into_owned();
+    (log, markers)
+}
+
+/// The lines of `log` that carry any of `markers`.
+fn lines_with_markers<'a>(log: &'a str, markers: &[String]) -> Vec<&'a str> {
+    log.lines()
+        .filter(|line| markers.iter().any(|m| line.contains(m.as_str())))
+        .collect()
+}
+
+/// rmcp's own log lines print the endpoint URL, query string included (precondition: under the
+/// pre-T2 default, `info,hyper=warn,h2=warn,rustls=warn`, these failure modes put the URL markers
+/// into rmcp WARN/ERROR lines). Under the binary's default directives — with and without
+/// `--debug` — no line at all carries them, while our own `MCP tools/call failed` lines, which
+/// record each failure, are still there.
+#[tokio::test(flavor = "current_thread")]
+async fn the_default_log_filter_keeps_the_endpoint_out_of_every_log_line() {
+    guarded(async {
+        let (log, markers) = log_of_failure_modes("info,hyper=warn,h2=warn,rustls=warn").await;
+        let leaking = lines_with_markers(&log, &markers);
+        assert!(
+            leaking.iter().any(|line| is_rmcp_line(line)
+                && matches!(line.split_whitespace().nth(1), Some("WARN" | "ERROR"))),
+            "precondition: rmcp prints the URL at WARN/ERROR when not filtered:\n{log}"
+        );
+
+        for debug in [false, true] {
+            let directives = crate::logging::default_log_directives(debug);
+            let (log, markers) = log_of_failure_modes(directives).await;
+            let leaking = lines_with_markers(&log, &markers);
+            assert!(
+                leaking.is_empty(),
+                "`{directives}` lets the endpoint into the log:\n{leaking:#?}"
+            );
+            let ours = log
+                .lines()
+                .filter(|line| line.contains("MCP tools/call failed"))
+                .count();
+            assert!(
+                ours >= 10,
+                "`{directives}`: our own failure lines must remain ({ours}):\n{log}"
+            );
+        }
+    })
+    .await
+}
+
+/// A `server/discover` the server never answers (the real rmcp 0.17 server rejects it with `422`
+/// at once, which is what makes the client fall back): the client does NOT fall back to
+/// `initialize`, not even after rmcp's 10 s discover-probe timeout. On streamable HTTP the
+/// transport worker's startup phase awaits the first request's response (`streamable_http_client.rs`
+/// 1267–1290) and takes no other message until it ends, so the fallback `initialize` is never
+/// sent. The handshake bound ends it at the call timeout; without the bound it would end only when
+/// the discover POST fails (at the read timeout, as "Transport channel closed"). What the abandoned
+/// discover then does: see the handshake bound in [`McpClient::connect_http`].
+#[tokio::test]
+async fn a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback()
+{
+    guarded(async {
+        let past_the_probe_timeout = Duration::from_millis(10_500);
+        let runs = [PRECISION_TIMEOUT, past_the_probe_timeout].map(|call| async move {
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            fake.set_silent_discover(true);
+            let started = std::time::Instant::now();
+            let connected = McpClient::connect_http(&fake.url, &timeout_config(call)).await;
+            let elapsed = started.elapsed();
+            assert!(
+                connected.is_err(),
+                "{call:?}: the handshake cannot complete"
+            );
+            assert_ends_at_the_call_timeout(&format!("discover, {call:?}"), elapsed, call);
+            assert_eq!(fake.discovers(), 1, "{call:?}");
+            assert_eq!(
+                fake.initializes(),
+                0,
+                "{call:?}: no fallback initialize was sent"
+            );
+        });
+        futures::future::join_all(runs).await;
     })
     .await
 }

@@ -291,3 +291,429 @@ Reviewer 點名的 mutant，第二輪後由誰殺掉（原地套用、跑 `cargo
 - `list_openrouter_tools` 仍回 `anyhow::Result`；上游廣告的工具名沒有字元集驗證（工具名帶空白時可在同一行 log 裡偽造欄位）→ T06。
 - legacy 迴圈自己的 `tool = %tc.name` 原樣記 log → T04 刪除 legacy 迴圈。
 - 既有、與本變更無關：`server::rate_limit::tests::per_actor_rejection_audits_the_actor_without_leaking_network_metadata` 偶發失敗（reviewer 2 量到約 2%；失敗的斷言是序列化結果不含 `"123"`，推測是隨機產生的欄位剛好含這三個數字，沒有再查證），列為後續項目。
+
+<a id="t02-evidence"></a>
+
+## T02-EVIDENCE
+
+基底：`010c1ac`（T01），2026-12-07。執行者回報；編排者複跑與 reviewer 審查另記。以下到「偏離與留下的事」為**第一輪**的數字與敘述；第二輪的更正（自建 HTTP client、log 允許清單、在途重啟的真實 kind 等）與新數字見 [T02 第二輪](#t02-第二輪)，兩者衝突時以第二輪為準。rmcp client 0.17.0 → 3.12.1（`Cargo.toml` 兩處 `3.12`，`cargo update --offline -p rmcp`）。
+
+**RED（改之前／改法套上之前就失敗的紀錄）。**
+
+- `mcp_client::tests::each_rmcp_error_arm_maps_to_its_kind`（新的 3.12 arm）在 `classify` 改寫前失敗：`left: Unclassified, right: SessionLost`；`server_authored_text_in_a_transport_error_is_withheld_from_the_log_detail` 失敗（detail 含 server 寫的識別字串）。
+- T1 的 characterisation 在升到 3.12.1、什麼都還沒改時就失敗——也就是 rmcp 已經改掉那些行為：`characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers` 觀察到 `[Ok, Ok, Ok]`（預期三次 `Timeout`）；`characterisation_concurrent_calls_queue_behind_a_json_mode_server` 觀察到三支都成功；壞 JSON 與 JSON 本體的 500 不再等到時限。`http_401_leaks_nothing` 失敗：本 crate 的 log 行含 token 識別字串（`WWW-Authenticate` challenge 經 `AuthRequired` 的 `#[source]` 進了 `error_chain`）——這是升版帶來的真洩漏，由 `log_detail_of` 修掉。
+- `mcp_session_recovery` 的六支：在 T02-M1（`reinit_on_expired_session(false)`，等同 0.17 的行為）下 6/6 失敗，例如 `a_forgotten_session_is_re_established_and_the_next_call_succeeds`：`ToolCallError { kind: SessionLost, .. }`。
+- `the_default_log_filter_keeps_the_endpoint_out_of_every_log_line` 在沒有 `rmcp=off` 的舊預設下失敗：4 行帶識別字串的 rmcp log（`rmcp::transport::worker` "worker quit with fatal … url: …"；`rmcp::transport::streamable_http_client` "fail to get common stream … for url (…)"、"sse client event stream terminated with error"、"fail to delete session"）。這個前置條件留在測試裡。
+
+**分類，前後對照**（真的 HTTP transport 對 `FakeMcpHttp`；完整表與測試名見 [`mcp-client.md`](../../reference/modules/mcp-client.md#工具呼叫的錯誤邊界)）：
+
+| 失敗模式 | rmcp 0.17 | rmcp 3.12.1 |
+|---|---|---|
+| 連線被拒 | `Unreachable` | `Unreachable` |
+| HTTP 500 `text/plain` | `Unclassified` | `ServerStatus { 500 }` |
+| HTTP 500 JSON 本體 | `Timeout`（等到時限） | `ServerStatus { 500 }`（立刻） |
+| 401 帶 challenge | `Unclassified` | `Unauthorized` |
+| session 一直失效（404） | `Unclassified`，之後永久失敗 | `SessionLost`（先重新握手、重送一次） |
+| session 失效一次（重啟） | 永久失敗 | 成功 |
+| 掛住 | `Timeout` | `Timeout` |
+| 壞 JSON | `Timeout` | `Unclassified`（立刻） |
+| 讀完就斷線 | `Unclassified` | `Unclassified` |
+| JSON-RPC error | `Protocol` | `Protocol` |
+| `is_error` 結果 | `Ok` | `Ok` |
+| 在途時重啟（header 前／SSE 已開） | — | `Unclassified`／`Unreachable`，下一次成功 |
+| 重新握手掛住／回 500 | — | `SessionLost`（5 秒）／`ServerStatus { 500 }`，之後恢復 |
+
+**依賴圖。** `cargo tree -d` 新增的重複版本全部來自 rmcp 3.12.1：`base64` 0.23.1（另有 0.22.1）、`sha2` 0.11.3（另有 0.10.9）與它帶的 `digest` 0.11.3、`block-buffer` 0.12.1、`crypto-common` 0.2.2、`cpufeatures` 0.3.1；新 crate 還有 `hybrid-array`、`const-oid`、`jiff` 1.1、`syn` 3.0.10（proc-macro）、`unicode-general-category`、`portable-atomic-util`。`sse-stream` 0.2.3 → 0.2.6。`reqwest`（0.13.4）與 `hyper`（1.10.1）都仍只有一個版本，與升版前相同。`schemars` 0.8／1.2 兩版在升版前就並存。
+
+**真的 server，loopback。** `examples/mcp_loopback_restart.rs`（同一個 `McpClient`；server 以 `BIND_ADDR=127.0.0.1 BIND_PORT=<空 port> DATACENTER_API_BASE=http://127.0.0.1:9 "$BIN" --serve` 啟動，工作目錄是 datacenter-mcp checkout，因為它讀 `config.toml`）：
+
+```text
+$ DATACENTER_MCP_BIN=$HOME/datacenter-mcp/target/debug/datacenter-mcp target/debug/examples/mcp_loopback_restart
+server pid 98695 listening on 127.0.0.1:61387
+before restart: tools/list -> 6 tools ["bill_charge", "bill_member_analysis", "bill_revenue", "business_metrics", "member_analysis", "station_revenue_ranking"]
+before restart: tools/call bill_revenue -> answered by the server with a JSON-RPC error (kind Protocol { code: -32603 }: its own upstream is unreachable, as configured)
+server pid 98695 killed (signal: 9 (SIGKILL)); port closed
+server pid 98696 listening on 127.0.0.1:61387
+after restart, same client: tools/list -> 6 tools ["bill_charge", "bill_member_analysis", "bill_revenue", "business_metrics", "member_analysis", "station_revenue_ranking"]
+after restart, same client: tools/call bill_revenue -> answered by the server with a JSON-RPC error (kind Protocol { code: -32603 }: its own upstream is unreachable, as configured)
+OK: the same McpClient kept working across a server restart
+exit 0
+```
+
+結束後 `pgrep -x datacenter-mcp` 沒有任何程序。同一支 example 在 T02-M1 下失敗：`after restart, same client: tools/list … Session expired (HTTP 404)`，exit 1。
+
+**Gates**（`CARGO_TARGET_DIR` 在 repo 外）：
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt -- --check` | exit 0 |
+| `cargo clippy --offline --all-targets --all-features -- -D warnings` | exit 0 |
+| `cargo test --offline` | exit 0。lib 392 passed；`src/bin/eval.rs` 4；`deployment_contract` 1、`eval_cli` 1、`route_contract` 2、`runtime_contract` 4、`runtime_store_sqlite` 23、`ss_report_render` 4；doctest 24 passed / 1 ignored；七個 live 測試 ignored |
+| `cargo test --offline --doc mcp_client` | 24 passed（12 `compile_fail` + 12 對照組） |
+| `cargo test --offline --lib mcp_error_taint` | 26 passed |
+| `cargo test --offline --lib mcp_session_recovery` | 6 passed |
+| `cargo run --offline --bin eval -- --pipeline-only` | `passed=3, failed=0` |
+| `cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json` | `passed=2, failed=0` |
+| `bash scripts/check-doc-links.sh` | `doc link gate: PASS（92 檔）` |
+
+**穩定性。** lib 測試執行檔 12 次、6 個並行：12/12 exit 0，每次 392 passed（23 秒）。`mcp_error_taint` + `mcp_session_recovery` 20 次、6 個並行：20/20 exit 0，每次 32 passed（44 秒）。已知偶發的 `server::rate_limit::tests::per_actor_rejection_audits_the_actor_without_leaking_network_metadata` 在這 12 次裡沒有失敗（0/12；它的失敗率約 2%，12 次不足以說明什麼）。拿掉每次呼叫的時限（`timeout(…)` 換成直接 `await`）時，`cargo test --offline --lib` 在 5 分鐘 watchdog 下自己結束：33 秒、exit 101、6 支失敗（`a_call_timeout_carries_no_upstream_message`、`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`、`a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`、`one_hung_call_does_not_wedge_…`、`more_hung_calls_than_the_in_flight_limit_…`、`the_default_log_filter_…`，除第一支外都由 `guarded` 的 30 秒 `TEST_GUARD` 結束），watchdog 沒有觸發。
+
+**變異**（原地套用、`touch`、確認重新編譯、跑 `cargo test --offline --lib <filter>`、從備份還原再 `touch`；runner 在 repo 外）：
+
+| 變異 | 改法 | 結果 / 抓到的測試 |
+|---|---|---|
+| T02-M1 | `reinit_on_expired_session(false)` | KILLED：`mcp_session_recovery` 六支、`a_lost_session_leaks_nothing`、`the_default_log_filter_…` |
+| T02-M2 | `call_tool` 換成 `Peer::send_request`（沒有 `AbandonedRequestGuard`） | KILLED：`one_hung_call_does_not_wedge_…`、`more_hung_calls_than_the_in_flight_limit_…`（"Hang: 16 stalled request(s) still open on the server 5s after their callers timed out"）。另外拿掉 (c) 的檢查再跑：(b) 單獨也抓到（"the call after recovery: Timeout"） |
+| Auto → `Initialize` | `ClientLifecycleMode::Initialize` | KILLED：`connect_probes_server_discover_then_falls_back_to_the_initialize_handshake` |
+| `SessionExpired` → `Unclassified` | 拆出獨立 arm | KILLED：`each_rmcp_error_arm_maps_to_its_kind`、`a_lost_session_leaks_nothing` |
+| `SessionRecoveryTimeout` → `Timeout` | 拆出獨立 arm | KILLED：`each_rmcp_error_arm_maps_to_its_kind`、`a_re_handshake_that_never_answers_fails_as_session_lost` |
+| SessionLost 的句子換成 Timeout 的 | `model_text` | KILLED：`each_kind_says_only_its_own_thing`、`the_model_text_of_every_kind_is_exactly_the_golden_sentence` 等 3 支 |
+| 0.17 值：`HttpStatus` arm 拿掉 | → `Unclassified` | KILLED：5 支 |
+| 0.17 值：Auth arm 拿掉 | → `Unclassified` | KILLED：2 支 |
+| 0.17 值：session 錯誤 arm 拿掉 | → `Unclassified` | KILLED：3 支 |
+| 0.17 值：rmcp 合成 notice arm 拿掉 | → `Protocol` | KILLED：`each_rmcp_error_arm_maps_to_its_kind` |
+| 0.17 值：log detail 不再扣 server 文字 | `log_detail_of` 回完整錯誤鏈 | KILLED：4 支（含 `http_401_leaks_nothing`） |
+| log filter 放寬 | `rmcp=off` → `rmcp=warn`（非 debug／debug 各一次） | KILLED：`the_default_log_filter_…`（兩次） |
+| 拿掉每次呼叫的時限 | 見「穩定性」 | KILLED：6 支，套件 33 秒內自己結束 |
+| 自訂：`legacy_version: None` | | KILLED：`connect_probes_…` |
+| 自訂：notice 不檢查 `data` | | KILLED：`each_rmcp_error_arm_maps_to_its_kind` |
+| 自訂：notice 不檢查 code | | KILLED：同上 |
+| 自訂：狀態碼 regex 壞掉 | `^HTTPS \d{3}` | KILLED：`server_authored_text_…` |
+| 自訂：`ServerStatus` 狀態碼寫死 500 | | KILLED：`each_rmcp_error_arm_maps_to_its_kind` |
+| 自訂：不用 `transport_config` | 改傳 reinit 關掉的設定 | KILLED：`mcp_session_recovery` 六支 |
+| 自訂：401 challenge 不扣 | 拿掉 `AuthRequired` 的 withheld arm | KILLED：3 支 |
+| 自訂：`Unauthorized` summary 換成 Unreachable 的 | | KILLED：`every_kind_has_its_own_static_summary` |
+| 自訂：`is_timeout` 與 `is_connect` 對調 | | **SURVIVED**（`mcp_client` 26 passed）。預期中：這個順序本來就標明「沒有測試釘住」（找不到離線可重現的 reqwest 連線逾時） |
+
+還原後 `src/mcp_client.rs`、`src/logging.rs` 內容與變異前相同（`reinit_on_expired_session(true)`、`timeout(self.tool_call_timeout, …)` 各恰一處；之後的全套 gate 是在還原後的檔案上跑的）。
+
+**偏離與留下的事。**
+
+- 仍用 rmcp 預設的 reqwest client：wedge 已由 rmcp 自己的取消機制關掉，不需要自建 client；所以 `HTTP_PROXY` 沒有 `NO_PROXY` 時汙點測試會失敗的依賴仍在（journal 說「T02 改用自建 client 時一併評估」——沒有自建，未處理）。
+- 401 沒有 `WWW-Authenticate` 時是 `Unclassified`（rmcp 3.12 不把它當 auth 錯誤）。
+- SSE 模式下 rmcp 合成的兩個 `-32603` notice 只由單元測試（rmcp 的錯誤值）覆蓋，沒有從真的 transport 驅動出來。
+- `ClientLifecycleMode::Auto` 新協定（2026-07-28）那條路沒有驗證過：手邊沒有這種 server。
+- eval CLI 不初始化 tracing，log filter 只影響 `src/main.rs`。
+- `rmcp=off` 比測試能證明的更嚴：`rmcp::transport=off` 在測試驅動的模式下也過，但 `rmcp::service` 的 ERROR 讀碼上會印 URL、測試驅動不到，所以不採用。
+
+### T02 第二輪
+
+2026-12-07，回應獨立 reviewer 的 C1、I1、I2 與 minor。基底仍是 `010c1ac`，第一輪的變更未 commit、在其上繼續。
+
+**C1：server 文字進了本 crate 的 log 行。** `log_detail_of` 改成允許清單（`ServiceError` 與 `StreamableHttpError` 各一層）：逐一讀過 rmcp 3.12.1 原始碼、確定不帶 server 文字的變體才記錯誤鏈；`UnexpectedContentType` 新增為 withheld；預設 arm 是固定描述（"… not audited as free of server text (text withheld)"），數字保留。`McpError`（JSON-RPC message／data）照記，經遮蔽、跳脫、限長。
+
+- RED：`no_rmcp_error_value_puts_server_text_into_the_log_detail` 對第一輪程式失敗（detail 含 `Unexpected content type: Some("text/html; p=SRVMARK…")`）；`a_hostile_content_type_leaks_nothing`（真的 transport，`Content-Type` 帶路徑與 token 識別字串）對第一輪程式失敗（"a non-rmcp log line leaks a marker … Unexpected content type …"）。
+- 單元測試涵蓋每個建構得出來的值：真的被拒 reqwest 錯誤、panic 產生的 `JoinError`、serde unknown-variant 錯誤、非 HTTP transport（`SinkStreamTransport`）的錯誤、`Cancelled { reason }`，每個 server 控制的欄位都放識別字串；withheld 的九個先斷言 rmcp 自己的 `error_chain` 確實含識別字串。`Auth`（rmcp 的 `auth` feature）本 crate 沒開，建構不出來。
+
+**I1：卡住的 SSE 串流靠 server 回答取消。** 加了 client 端的保底：自建 reqwest client（`mcp_client::http_client`）：`connect_timeout` = 呼叫時限、`read_timeout` = 呼叫時限 + 5 秒、沒有整體 `timeout`，保留 rmcp 的 `pool_max_idle_per_host(0)` 與同源 307/308 redirect policy。
+
+讀碼結論（reqwest 0.13.4、rmcp 3.12.1）：
+- `read_timeout` 涵蓋到回應 header 的等待（`PendingRequest::poll` 一個計時，含 connect），之後每次讀 body 各自計時、讀到就重來；**只在 body 被 poll 時觸發**。
+- standalone GET 串流：被 read timeout 切斷 → `SseAutoReconnectStream` 立刻重連（錯誤時不等 `retry`），呼叫端看不到錯誤。server 每 15 秒的 keep-alive 讓它不被切（預設 read timeout 65 秒）。
+- **不同意 reviewer 的前提之一（有證據）**：read timeout 關不了逾時後的 SSE **請求**串流。legacy 協定下 rmcp 對被取消的請求停止讀它的串流（`run_response_stream` ~994），但留著直到取消 POST 結束；沒人 poll body，計時器不會跑。probe（自建 client、server 不回答任何通知、18 支呼叫）：`Hang` 的 POST 2 秒內全部關閉，只剩一個取消 POST；兩種 SSE 模式每約 5 秒放掉一條，78 秒時 18 → 4；恢復後的呼叫約 3 ms 成功。所以照 brief「方法不對就拿證據釘住實際行為」：`stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers` 釘住 rmcp 的行為（6 秒後 4–6 條開著；恢復後下一次呼叫成功，5 + 5 秒內全部關掉，6 個取消）。自建 client 保留，因為它確實收尾了握手、`tools/list`、connect 與 standalone 串流。
+- 一個副作用（watchdog 觀察到）：拿掉呼叫時限時，header 前就卡住的呼叫仍會在 read timeout 失敗（`stalled_posts_…` 在 watchdog 下沒有失敗）。
+
+測試（RED 都是對 rmcp 預設 client 跑的）：
+| 要求 | 測試 | RED |
+|---|---|---|
+| (1) 恢復後 handle 可用；(2) 每條卡住的連線在界內關閉、> 16 支 | `stalled_posts_are_closed_by_the_client_even_when_the_server_stalls_cancellations`（`Hang`，18 支，1 秒內 `hung_open` 歸零、最多留一條取消 POST）、`stalled_sse_streams_…`（SSE，見上） | 兩支在預設 client 下也過：它們釘的是 rmcp 的行為，不是 read timeout |
+| (3) 有 keep-alive 的呼叫不被切；沒有時 | `a_slow_sse_call_is_not_cut_by_the_read_timeout_with_or_without_keep_alives`（時限 2 秒、1.5 秒的 SSE 呼叫，有／無 keep-alive 都成功：read timeout 比呼叫時限長，對請求串流永遠先由呼叫時限結束）；standalone 串流：`a_standalone_stream_with_keep_alives_is_kept_and_a_silent_one_is_reopened`（keep-alive 時 1 個 GET；沉默時每個 read timeout 重開一次，≥ 3） | standalone：預設 client 下沉默串流 GET = 1；slow SSE：變異 `read_timeout(call / 2)` 下失敗 |
+| (4) 握手、`tools/list` 對掛住的 server 會結束 | `a_handshake_the_server_never_answers_ends_at_the_read_timeout`、`tools_list_the_server_never_answers_ends_at_the_read_timeout`（都在 [5.2, 7.3) 秒） | 預設 client 下兩支都掛到 30 秒 `TEST_GUARD` |
+| connect | `a_connect_that_never_completes_ends_at_the_connect_timeout`、`mcp_client::tests::a_reqwest_connect_timeout_is_timeout` | 預設 client：7.85 秒才結束（OS 的 connect 逾時）；第一輪標成「沒有測試釘住」的 is_timeout／is_connect 順序現在被釘住 |
+
+M1、M2 寫進 `mcp-client.md`（Session 恢復、卡住的呼叫）並有測試：`a_slow_call_on_the_old_session_fails_as_session_lost_when_another_call_re_establishes_it`（M1：8 秒的慢呼叫在 [5, 8) 秒 `SessionLost`，另一支 ≥ 5 秒後成功）；M2 由 `stalled_sse_streams_…` 釘住。四處說法已改：`mcp-client.md`「卡住的呼叫」、`mcp_error_taint` 的 `STALLED_REQUEST_GRACE`／`one_hung_call_…` doc（"cancellation is immediate"）、`mcp_client.rs` 的 `call_tool_text` 註解、CHANGELOG 的 wedge 條目。
+
+**I2：在途重啟靠一個沒被 transport 測試驅動的手打字串。** 假 server 補上真的 server 會做的事（讀 `~/datacenter-mcp` 依賴的 rmcp 0.17 原始碼）：每條 SSE 串流先送 priming event（`data:`／`id: 0`／`retry`）；GET 不帶 session → 400，未知 session → 404 "Not Found: Session not found"。新模式 `HangAfterPriming { retry_ms }`；`HangSse` 改名 `HangAfterSseHeaders`（它是 rmcp 無法續傳、真的 server 不會送的形狀）。
+
+- notice #1 "Session expired (HTTP 404)"：`a_restart_during_a_call_fails_that_call_and_the_next_call_succeeds` 的 `HangAfterPriming` 列 → `SessionLost`，斷言 server 收到續傳的 GET。
+- notice #2 "…re-initialized before the response arrived"：`a_call_streaming_when_another_call_re_establishes_the_session_fails_as_session_lost`。
+- 兩支都斷言 model 文字不含 `http`、`session expired`、`re-initialized`、`rmcp`、`streamable`，且下一次呼叫恢復。RED：`is_rmcp_session_notice` 強制 false 時兩支都得到 `Protocol { code: -32603 }`。
+- 說法已改：`mcp-client.md` 的「以 rmcp 自己的錯誤值」（測試值是自己建的，notice 文字是抄進測試的）、表格「SSE 串流已開 → Unreachable」拆成三列、`test_support` 的 HangSse 命名。
+
+**Minor。** `transport_config` 的 doc 列出實際預設（16、控制請求一次一個 ≤ 5 秒、恢復 ≤ 5 秒、SSE 退避，原始碼行號）；`Unauthorized` 的句子改成「再叫一次沒用、資料目前拿不到、不要估」，golden 測試同步，`agent::tools` 的計數未動；`mcp-client.md` 不保證的事加上 `main.rs` 呼叫 `default_log_directives` 沒有測試。
+
+**真的 server，loopback（第二輪）。** example 延伸成「server 在途時重啟」。偏離 brief：server 的 `DATACENTER_API_BASE` 改指向 example 內的 loopback listener（平常立刻關連線，等同第一輪的 `:9`；第二步時不回答，讓呼叫停在 server 裡），因為 `:9` 無法讓呼叫停在途中。
+
+```text
+server pid 15355 listening on 127.0.0.1:58629
+before restart: tools/list -> 6 tools [...]
+before restart: tools/call bill_revenue -> answered by the server with a JSON-RPC error (kind Protocol { code: -32603 }: ...)
+server pid 15355 killed (signal: 9 (SIGKILL)); port closed
+server pid 15356 listening on 127.0.0.1:58629
+after restart, same client: tools/list -> 6 tools [...]
+after restart, same client: tools/call bill_revenue -> answered by the server with a JSON-RPC error (...)
+OK: the same McpClient kept working across a server restart
+in flight: the server is holding a tools/call (its upstream does not answer)
+server pid 15356 killed (signal: 9 (SIGKILL)); port closed
+server pid 15357 listening on 127.0.0.1:58629
+in flight: the call cut by the restart failed as SessionLost after 3.0s
+after the in-flight restart, same client: tools/list -> 6 tools [...]
+after the in-flight restart, same client: tools/call bill_revenue -> answered by the server with a JSON-RPC error (...)
+OK: the same McpClient recovered after a restart with a call in flight
+exit 0
+```
+
+結束後沒有 datacenter-mcp 程序。3.0 秒 = server priming event 的 `retry: 3000`，與 `HangAfterPriming` 列的分類一致。
+
+**Gates（第二輪）。**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt -- --check` | exit 0 |
+| `cargo clippy --offline --all-targets --all-features -- -D warnings` | exit 0 |
+| `cargo test --offline` | exit 0。lib 403 passed；其他 test target 同第一輪；doctest 24 passed / 1 ignored |
+| `cargo test --offline --doc mcp_client` | 24 passed |
+| `cargo test --offline --lib mcp_error_taint` | 34 passed |
+| `cargo test --offline --lib mcp_session_recovery` | 8 passed |
+| eval `--pipeline-only` | `passed=3, failed=0` |
+| eval `--response --replay config/runtime/evals/replay-smoke.json` | `passed=2, failed=0` |
+| `bash scripts/check-doc-links.sh` | PASS（92 檔） |
+
+**穩定性（第二輪）。** lib 執行檔 12 次、6 並行：12/12 exit 0，每次 403 passed（33 秒）。`mcp_error_taint` + `mcp_session_recovery` 20 次、6 並行：20/20 exit 0，每次 42 passed（62 秒）。拿掉每次呼叫的時限：`cargo test --offline --lib` 自己結束，33 秒、exit 101、6 支失敗（`a_hung_upstream_times_out_…`、`a_hung_upstream_fails_a_six_tool_stage_…`、`one_hung_call_…`、`more_hung_calls_…`、`stalled_sse_streams_…`、`the_default_log_filter_…`），watchdog 沒有觸發。
+
+**變異（第二輪；同一套 runner：套用、`touch`、確認重新編譯、跑 filter、還原、`touch`）。**
+
+| 變異 | filter | 結果 / 抓到的測試 |
+|---|---|---|
+| C1：`UnexpectedContentType` 進允許清單 | `mcp_` | KILLED：`no_rmcp_error_value_…`、`a_hostile_content_type_leaks_nothing`、`the_default_log_filter_…` |
+| 同上，只跑 transport 測試 | `mcp_error_taint` | KILLED：`a_hostile_content_type_leaks_nothing`、`the_default_log_filter_…` |
+| C1：`ServiceError` 預設 arm 改回錯誤鏈 | `mcp_` | KILLED：`no_rmcp_error_value_…` |
+| C1：transport 預設 arm 改回錯誤鏈 | `mcp_` | KILLED：`no_rmcp_error_value_…` |
+| C1：非 HTTP transport 改回 `Display` | `mcp_` | KILLED：`no_rmcp_error_value_…` |
+| I1：拿掉 `read_timeout` | `mcp_` | KILLED：握手、`tools_list`、standalone 串流三支 |
+| I1：拿掉 `connect_timeout` | `mcp_` | KILLED：`a_connect_that_never_completes_…` |
+| I1：加整體 `timeout(call + 5 s)` | `mcp_` | KILLED：`a_standalone_stream_with_keep_alives_…` |
+| I1：`read_timeout(call / 2)` | `mcp_` | KILLED：12 支（含 `a_slow_sse_call_…`） |
+| I1：改回 rmcp 預設 client | `mcp_` | KILLED：connect、握手、`tools_list`、standalone 四支 |
+| I1：拿掉 `pool_max_idle_per_host(0)` | `mcp_` | **SURVIVED**（74 passed）。沒有測試釘住；已寫進 `mcp-client.md` |
+| I1：拿掉 redirect policy | `mcp_` | **SURVIVED**（74 passed）。同上；假 server 不發 redirect |
+| I2：`is_rmcp_session_notice` 永遠 false | `mcp_session_recovery`（只有 transport 測試） | KILLED：`a_restart_during_a_call_…`、`a_call_streaming_when_another_call_…` |
+| I2：notice #1 字串改一字 | `mcp_session_recovery` | KILLED：`a_restart_during_a_call_…` |
+| I2：notice #2 字串改一字 | `mcp_session_recovery` | KILLED：`a_call_streaming_when_another_call_…` |
+| Minor：`Unauthorized` 改回 `retry_same` | `mcp_` | KILLED：`the_model_text_of_every_kind_is_exactly_the_golden_sentence` |
+| `is_timeout`／`is_connect` 對調（第一輪 SURVIVED） | `mcp_client` | KILLED：`a_reqwest_connect_timeout_is_timeout` |
+| T02-M1 重跑 | `mcp_` | KILLED：10 支（`mcp_session_recovery` 八支、`a_lost_session_leaks_nothing`、`the_default_log_filter_…`） |
+| T02-M2 重跑 | `mcp_` | KILLED：`one_hung_call_…`、`more_hung_calls_…`、`stalled_posts_…`、`stalled_sse_streams_…` |
+
+還原後沒有殘留備份檔；之後的 gates 與穩定性是在還原後的檔案上跑的。
+
+**偏離與留下的事（第二輪）。**
+
+- read timeout 收不了逾時後的 SSE 請求串流（見 I1）；改為釘住 rmcp 的行為。沒有採用的做法：調低 rmcp 的 `control_request_timeout`（5 秒）可以讓串流放得更快，但正常但慢的取消也會被提早放棄。
+- connect 逾時的兩支測試靠 macOS 上塞滿 backlog 的 listener 讓 connect 不回應，換平台可能要換做法。
+- loopback example 的上游是 example 內的 listener，不是 brief 寫的 `:9`（理由見上）。
+- `pool_max_idle_per_host(0)` 與 redirect policy 沒有測試釘住。
+- 第一輪「仍用 rmcp 預設的 reqwest client」那條作廢。`HTTP_PROXY` 的依賴仍在：自建 client 照 reqwest 預設讀 proxy 環境變數。
+
+### T02 第三輪
+
+2026-12-07，回應第二位獨立 reviewer 的 N1、N2、N3 與小修正。基底仍是 `010c1ac`，前兩輪的變更未 commit、在其上繼續。第二輪的說法凡與本節衝突（握手與 `tools/list` 由 read timeout 收尾、redirect policy 沒有測試釘住、connect 測試靠 macOS 的 `listen(1)`），以本節為準。
+
+**N3：對真的 server，握手與 `tools/list` 沒有界限。** reviewer 的前提成立：rmcp 0.17 在每條 POST 請求串流上送 priming event 與 15 秒一次的 keep-alive，read timeout 因此不會觸發。照編排者的決定加上整段的時限，值就是 `[mcp].tool_call_timeout_ms`（沒有新 key；`config.rs` 欄位 doc 與 `config/config.toml` 註解都寫明它也管握手與 `tools/list`）：
+
+- `connect_http`：`tokio::time::timeout(呼叫時限, serve_with_lifecycle(…))`，逾時錯誤 `MCP initialize handshake with <url> did not finish within <ms> ms`（握手錯誤原本就帶 URL，operator 端）。
+- `list_openrouter_tools`：`tokio::time::timeout(呼叫時限, list_all_tools())`（所有分頁），逾時錯誤是固定字句 `listing tools from the MCP server did not finish within <ms> ms`，仍是 `anyhow::Result`。
+- 機制的選擇（讀 rmcp 3.12.1 原始碼）：`PeerRequestOptions::timeout` 是 per-request 的時限，逾時時 rmcp 自己送取消，但 `list_tools`／`list_all_tools` 不接受 options，改用 `send_request_with_option` 會繞過分頁與快取；`list_tools` 走 `send_request_cancel_on_drop`，丟掉 future 時 `AbandonedRequestGuard` 同樣送 `notifications/cancelled`。兩者對被放棄請求的處理相同，所以用 `tokio::time::timeout`。握手沒有 per-request 時限可用，`serve_client_with_ct` 的取消與丟掉 future 走同一條路。
+- 被放棄的請求（原始碼 + probe）：
+  - `tools/list`：送出一次取消；假 server 立刻回答取消時連線在 5 秒寬限內關掉（測試斷言 `cancellations == 1`、`hung_open → 0`）。server 不回答取消時與被放棄的 `tools/call` 相同（每 ≤ 5 秒放掉一條）。
+  - 握手：丟掉 transport 會取消 worker 的 token，但 worker 的 startup 階段（`streamable_http_client.rs` ~1266–1290）等 `initialize` 回應時不看 token（**第四輪更正**：機制寫錯了。startup 階段等的是 `server/discover`；這裡的 `initialize` 是 discover 被拒後 main loop fallback 分支送的，見 T02 第四輪 I2）。probe：時限 1 秒／3 秒，沉默的 server 在 6.0／8.0 秒（read timeout）才關掉連線；送 keep-alive 的 server 25 秒後仍開著（`hung_open = 1`）。測試照實釘住。兩個呼叫端（`main.rs`、eval CLI）握手失敗就結束行程，所以實際上不會累積。
+- **小修正：沉默的 `server/discover` 不會退回 `initialize`。** reviewer 的觀察對。probe（`t2/probe-discover.txt`，假 server 不回答 discover、`initialize` 正常）：時限 0.5 秒／6 秒／12 秒時，握手分別在 0.50／6.00／12.00 秒以握手時限失敗，三者都是 `discovers=1, initializes=0`。即使過了 rmcp 的 10 秒 discover 探測時限也沒有送出 `initialize`：worker 的 startup 階段只等第一個請求的回應、不收別的訊息。沒有握手時限時它要等 discover 那個 POST 被 read timeout 切斷（reviewer 量到的 11.0 秒 "Transport channel closed"）。`lifecycle()` 註解與 `mcp-client.md` 已改，並由 `a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback` 釘住（1 秒與 10.5 秒兩種時限）。
+- 測試（真的 transport；假 server 的兩種停法：完全沉默，以及 priming event 加每 200 ms 一個 keep-alive）：
+  - `a_handshake_the_server_never_answers_ends_at_the_call_timeout`：都在 `[時限 − 50 ms, 時限 + 1.5 s)` 內結束，時限 1 秒。
+  - `tools_list_the_server_never_answers_ends_at_the_call_timeout`：同一時間界；錯誤是那句固定字句、不含識別字串與 `http`；一次取消；連線關掉；之後同一個 handle `tools/call` 成功、再列一次成功。
+  - `a_connect_that_never_completes_ends_at_the_call_timeout`。
+  - 原本兩支「沉默 server」的測試併入上面兩支：沉默時也是呼叫時限先到（它永遠比 read timeout 短 5 秒）。
+- RED：新的兩支在加時限前都失敗。沉默的情形 6.0 秒才結束："None: ended at the call timeout (1s), not the read timeout (6s): 6.009452375s"（握手）、"…6.003411125s"（`tools/list`）；送 keep-alive 的情形見下面兩個 mutation，會一直掛到 30 秒的 `TEST_GUARD`。
+- 改過的說法：`http_client` 註解（read timeout 現在是做什麼的：沉默的 standalone 串流會被切斷重開；呼叫端已放棄、server 卻一個 byte 都不送的連線）、`mcp-client.md` 連線設定、CHANGELOG 的 `tool_call_timeout_ms` 與 "Time bounds" 兩條、`refactor-plan.md` 的 T02 那句。
+
+**N2：redirect policy 沒有測試釘住。** 假 server 加上 `FakeMcpMode::Redirect { status, target }`：目標可以是同源的 `/<path>/moved`、跨源（同一個 server 換另一個 loopback host 名稱，`127.0.0.1` ↔ `localhost`），或端點本身（無限迴圈）。打到 `/moved` 的請求會被記錄（method、`Mcp-Session-Id`、body）。
+
+- `a_cross_origin_redirect_is_not_followed_and_leaks_nothing`：`307`、`308`，兩種 URL 形狀；另一個 origin 收到 0 個請求，呼叫以 `Unclassified` 失敗，`tool_level` 的完整洩漏檢查通過。
+- `a_redirect_that_drops_the_body_is_not_followed`：同源的 `301`、`302`、`303`，目標收到 0 個請求，呼叫以 `Unclassified` 失敗。
+- `a_same_origin_redirect_that_keeps_the_body_is_followed`：同源的 `307`、`308`，目標收到恰好一個 POST，帶 `Mcp-Session-Id` 與 `tools/call bill_revenue` 的 body，呼叫成功。
+- `a_same_origin_redirect_loop_ends_after_ten_redirects_and_leaks_nothing`：以 `Unclassified` 結束，每次呼叫 server 收到 11 個請求。
+- RED 就是下面的 mutation：拿掉 policy 後，跨源與 `301`–`303` 兩支都失敗。`mcp-client.md` 裡「redirect policy 沒有測試釘住」的說法已刪；`pool_max_idle_per_host(0)` 仍沒有測試釘住，照實寫明。
+
+**N1：connect 逾時測試靠 macOS 的 backlog 行為。** 新的 `test_support::ConnectBlackHole`：
+
+- 以 backlog 1 listen、永遠不 accept，一直開新連線並持有，直到有一個 connect 在 300 ms 內沒有完成；
+- 最多持有 64 個連線，超過或遇到 connect 被拒都會帶清楚的訊息 panic，不會默默通過，也沒有用 `cfg` 把測試拿掉；
+- 兩支 connect 測試都改用它。
+- RED：mutation「一個都不塞」讓 `a_reqwest_connect_timeout_is_timeout` 失敗。
+- **沒有在 Linux 上跑過**：手邊沒有不用網路、Docker 或 VM 就能跑 Linux 的方法。第一次 CI（`ubuntu-latest`）才是驗證。依讀到的 Linux 行為（accept queue 收 backlog + 1 個；滿了之後在 `tcp_abort_on_overflow=0` 時丟掉 SYN），這個 helper 在 Linux 上應該持有 2 個連線後找到會卡住的 connect——這是推論，不是量測。
+
+**小修正：**
+- `卡住的呼叫` 的 4–6 與斷言不一致：probe（8 次並行）量到放掉的時間點是呼叫返回後 5013–5015 ms、10019–10021 ms、15025–15027 ms，也就是每個 5 秒的控制請求時限放掉一條。斷言改成在 7.5 秒（兩次放掉的正中間）恰好 5 條開著，兩邊各有 2.5 秒餘裕。原本在 6 秒取樣，離第一次放掉只有約 1 秒，餘裕確實太小。文件同步。
+- 「這六支全失敗」改成：模組的八支，加上另外兩支，共 10 支（`mcp-client.md`、`refactor-plan.md`；`refactor-plan.md` 也補上兩支新測試名）。
+- CHANGELOG 的 transitive crates 改成從 `git diff HEAD -- Cargo.lock` 逐一列出：新 crate 7 個、與既有版本並存的第二個版本 7 個、原地升級 11 個。
+- `src/logging.rs`：只有帶 URL 的 reqwest 錯誤（送出、redirect、builder）才以 ` for url (…)` 結尾，body／decode 錯誤不帶 URL（reqwest 0.13.4 `error.rs`）。`mcp-client.md` 同步。
+
+**Mutation（第三輪；同一套 runner，filter 都是 `mcp_`，跑完沒有殘留備份檔）。**
+
+| 變異 | 結果 / 抓到的測試 |
+|---|---|
+| N3：拿掉握手時限 | KILLED：`a_handshake_the_server_never_answers_…`、`a_server_discover_never_answered_…`（21 秒跑完，沒有卡住） |
+| N3：拿掉 `tools/list` 時限 | KILLED：`tools_list_the_server_never_answers_…` |
+| N2：拿掉 `.redirect(…)` 那一行 | KILLED：`a_cross_origin_redirect_…`、`a_redirect_that_drops_the_body_…` |
+| N2：`if false { attempt.stop() }` | KILLED：同上兩支 |
+| N2：只拿掉同源檢查 | KILLED：`a_cross_origin_redirect_…` |
+| N2：只拿掉狀態碼檢查 | KILLED：`a_redirect_that_drops_the_body_…` |
+| N2：拿掉 10 次上限 | KILLED：`a_same_origin_redirect_loop_…` |
+| N1：`ConnectBlackHole` 一個都不塞 | KILLED：`a_reqwest_connect_timeout_is_timeout` |
+| 重跑：拿掉 read timeout | KILLED：`a_handshake_…`（被放棄的沉默 `initialize` 不再在 read timeout 關掉）、standalone 串流那支 |
+| 重跑：拿掉 connect timeout | **SURVIVED**：它能結束的等待，呼叫時限與 read timeout 也都會結束；已寫進 `mcp-client.md` |
+| 重跑：加整體 timeout | KILLED：standalone 串流那支 |
+| 重跑：改回 rmcp 預設 client | KILLED：`a_handshake_…`、standalone 串流那支 |
+| 重跑：拿掉 `pool_max_idle_per_host(0)` | SURVIVED（照實寫明） |
+| 重跑：`is_timeout`／`is_connect` 對調 | KILLED：`a_reqwest_connect_timeout_is_timeout` |
+| 重跑：T02-M1 | KILLED：10 支 |
+| 重跑：T02-M2 | KILLED：4 支 |
+
+**Gates（第三輪）。**
+
+| 指令 | 結果 |
+|---|---|
+| fmt `--check` | exit 0 |
+| clippy `--all-targets --all-features -D warnings` | exit 0 |
+| `cargo test --offline` | exit 0：lib 408；其他 test target 與 doctest（24 + 1 ignored）同前 |
+| `--doc mcp_client` | 24 passed |
+| `--lib mcp_error_taint` | 39 passed |
+| `--lib mcp_session_recovery` | 8 passed |
+| eval `--pipeline-only` | `passed=3, failed=0` |
+| eval replay-smoke | `passed=2, failed=0` |
+| `check-doc-links.sh` | PASS（92 檔） |
+
+**穩定性（第三輪）。**
+- lib 執行檔 10 次、6 個並行：10/10 exit 0，每次 408 passed，共 33 秒。
+- `mcp_error_taint` + `mcp_session_recovery` 20 次、6 個並行：20/20 exit 0，每次 47 passed，共 64 秒。
+- 拿掉每次呼叫的時限：套件自己結束，37 秒、exit 101，6 支失敗（與第二輪同一組），watchdog 沒有觸發。
+
+**真的 server，loopback（第三輪重跑）。** exit 0，行為與第二輪相同：重啟後同一個 client 列出 6 支工具並完成呼叫；在途呼叫在 3.0 秒以 `SessionLost` 失敗，下一次就恢復；結束後沒有殘留的 datacenter-mcp 程序。
+
+**第三輪補充（3b）：拿掉 connect timeout。** 編排者決定：拿掉 `http_client` 的 `.connect_timeout(call)`。拿掉之前先確認兩件事，兩件都成立。
+
+- reqwest 0.13.4（lock 裡的版本）`src/async_impl/client.rs`：
+  - 2661–2665：`execute_request`（`send()` 走這裡）建立 `read_timeout_fut = self.inner.read_timeout.map(tokio::time::sleep)`。它是 `tokio::time::sleep`，所以從建立的那一刻，也就是 `send()`，開始計時。
+  - 3082–3088：`PendingRequest::poll` 先檢查這個計時器，再 poll hyper 的 in-flight future，而連線是在那個 future 裡建立的。所以等 header 的計時涵蓋 connect。
+  - 這個逾時產生的錯誤是 `error::request(TimedOut)`：`is_timeout()` 為真、`is_connect()` 為假，分類成 `Timeout`。
+- Probe（`t2/probe-reconnect.txt`）：standalone GET 串流的背景重連卡在一個永遠不完成的 connect。做法：假 server 在 standalone 串流開著、送 keep-alive 時停機，同一個 port 立刻換成 `ConnectBlackHole`；以 rmcp 的 DEBUG 行 "retry sse stream error … 127.0.0.1:<port>" 計時，從 black hole 開好起算。
+  - 沒有 connect timeout、read timeout 5.3 秒（呼叫時限 300 ms）：重連在 7.95 秒、16.26 秒、25.57 秒以錯誤結束。也就是 server 的 `retry` 約 2.6 秒，加上 5.3 秒的 read timeout，之後每次約 3 秒退避加 5.3 秒。
+  - 對照：read timeout 推到 +1 小時，看 OS 自己的行為：10.54 秒、21.38 秒，也就是 macOS 自己約 7.9 秒放棄（第二輪用 rmcp 預設 client 量到的 7.85 秒是同一個現象）。
+  - 結論：read timeout 確實結束卡住的重連，不必等 OS。在 Linux 上 OS 的 connect 逾時預設約 127 秒（`tcp_syn_retries=6`），read timeout 在那裡的作用更大（推論，沒有在 Linux 上量）。
+  - 這個 probe 沒有留成測試：兩種情形只差約 2.6 秒，而且 OS 那一側依平台而異。
+- 留下的東西：
+  - `ConnectBlackHole` 留著。`a_connect_that_never_completes_ends_at_the_call_timeout` 仍成立，現在由握手時限結束。
+  - `mcp_client::tests::a_reqwest_connect_timeout_is_timeout` 仍自己建 reqwest client（設了 300 ms 的 `connect_timeout`），仍斷言錯誤同時 `is_connect` 與 `is_timeout`。
+  - 「unpinned」那句說明已刪。
+  - 註解與文件已改：`http_client` 的註解（加上 reqwest 行號，以及為什麼沒有 connect timeout）、`mcp-client.md`、`config.rs`、CHANGELOG。`config.toml` 與 `refactor-plan.md` 沒有提到 connect timeout。
+- 重跑：fmt、clippy（`--all-targets --all-features -D warnings`）皆 exit 0。`cargo test --offline` exit 0：lib 408、doctest 24（1 ignored），其他 target 同前。兩個 eval 為 3/0、2/0，doc links PASS。`mcp_error_taint` + `mcp_session_recovery` 20 次、6 個並行：20/20 exit 0，每次 47 passed，共 65 秒。
+- 重跑的 mutation：
+  - 拿掉 read timeout：KILLED（`a_handshake_…`：被放棄的沉默 `initialize` 不再在 read timeout 關掉；standalone 串流那支）。
+  - `is_timeout`／`is_connect` 對調：KILLED（`a_reqwest_connect_timeout_is_timeout`）。
+  - 拿掉握手時限：KILLED（`a_connect_that_never_completes_…`、`a_handshake_…`、`a_server_discover_never_answered_…`）。
+
+### T02 第四輪
+
+第三位獨立 reviewer 指出兩句錯誤陳述（I1、I2）與幾項小問題。逐點對照 rmcp 3.12.1 原始碼（`~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rmcp-3.12.1/src/transport/`）確認後修正；reviewer 每一點都對。
+
+- I1（`connect_http` 握手時限的註解寫錯）：確認。`worker.rs` 229 `tokio::spawn` 了 worker，262 把 `JoinHandle` 存進 `WorkerTransport`，264 是 `_drop_guard`；這個型別沒有會 abort task 的 `Drop`（`close`（402–410）才會等 task 結束）。丟掉 transport 只取消 token，task 照跑。改寫：註解只說真的事，機制與行號**只寫在那一處**；`mcp-client.md`、`mcp_error_taint` 兩支測試的說明、`lifecycle()` 的說明都改成指向它。
+- I2（被放棄的 `initialize` 走哪條路寫錯）：確認。`streamable_http_client.rs`：
+  - 1245–1249：`run` 收到第一個請求；`Auto` 模式下它是 `server/discover`（`is_legacy_startup` 為 false）。1267–1290：startup 階段 inline 等它的回應，不看 token。discover 沒回答時是這條路，原來的寫法對。
+  - discover 被拒、`initialize` 沒回答時：fallback `initialize` 在 main loop 的 `Event::StartPost` 處理裡送出並 inline 等待（1647–1718，`is_fallback_initialize`）。那段 await 期間 `tokio::select!` 不會再被 poll，它的 `transport_task_ct.cancelled()` arm（1529）也就不會被 poll。
+  - 假 server 拒絕 discover，所以 `a_handshake_the_server_never_answers_…` 走的是第二種（計數 `discovers=1 initializes=1`）。
+  - 兩種情形都寫進 `connect_http` 的註解；`mcp_error_taint` 1088 附近、`mcp-client.md` 握手段、第三輪證據（上面那一行加了「第四輪更正」）都已修正。
+- m4（只記錄、不修）：原始碼確認。fallback 分支收到回答後，先在 1710–1717 設好 `session_cleanup_info`，再 `context.send_to_handler(initialize_response).await?`（1718）。handler 已不在時，`send_to_handler`（`worker.rs` 323–331）回 `HandlerTerminated`，`?` 直接從 `run` 返回，跳過 1987–2005 的 session `DELETE`。已寫進 `mcp-client.md` 的「已知限制」與 `connect_http` 的註解，給之後做背景重試的工作看。沒有測試。
+- m1（時限窗口太寬）：先量。暫時印出 `elapsed − call`，兩個 MCP module 跑 20 次、6 個並行，原始資料在 `/private/tmp/claude-502/s/018652824837/scratchpad/t2/m1-dist-before.txt`。所有用到 `assert_ends_at_the_call_timeout` 的地方，都在時限後 0–6 ms 結束：
+  - 握手與 `tools/list` 的沉默和 keep-alive 兩種：各 40 次，0–6 ms；
+  - connect：20 次，0–3 ms；
+  - discover 1 秒與 10.5 秒：各 20 次，1–2 ms。
+
+  窗口從 `[call − 50 ms, call + 1.5 s)` 收緊到 `[call − 50 ms, call + 300 ms)`，仍有 50 倍的餘裕。這樣在 1 秒時限下，時限加倍（+1 s）或晚 1 秒都超出窗口。
+- m6（black hole 測試在 connect 完成時也會過）：確認。`ConnectBlackHole` 加了 `completed_connects()`：收下 listener 佇列裡的全部連線，回傳不是 hole 自己持有的那些 peer 位址。
+  - 測試在握手放棄後等到 read timeout + 500 ms。被放棄的 discover POST 那時一定已經結束，因為 read timeout 從 `send()` 起算、涵蓋 connect，見第三輪 3b。之後斷言佇列裡沒有別的連線。
+  - 這是從 listener 端檢查，所以與平台無關。測試名稱不變，因為它現在真的證明 connect 沒完成。
+  - RED：把 hole 換成 backlog 128、不 accept 的普通 listener，失敗訊息是 "the client's connect completed … [127.0.0.1:57222]"。
+  - 代價：這支測試從約 1 秒變成約 6.9 秒。
+- m2：CHANGELOG 不再說「每一個請求」，改成列出哪些受呼叫時限約束，並說 shutdown 是 rmcp 的 5 秒 session `DELETE` 時限（`streamable_http_client.rs` 43 `SESSION_CLEANUP_TIMEOUT`，1997–2005）。
+  - `mcp-client.md` 加了 `shutdown` 一條，`config.rs` 欄位說明、`http_client` 註解同改。
+  - 走的路：`RunningService::cancel`（`service.rs` 1236–1240）→ `close` → `WorkerTransport::close` 等 task → worker 離開 main loop 後送 `DELETE`。
+  - reviewer 量到的 5.0 秒與 7.0 秒照錄、註明本輪沒重量。7.0 秒多出的 2 秒沒有查明來源。
+- m3：`config/config.toml`、`config.rs` 欄位說明、`mcp-client.md` 各加一句：健康但慢的握手、或分頁很多而總時間超過時限的健康 `tools/list`，一樣會被切掉。
+- m5：`CHANGELOG.md` 那一行已折行（100 字元內）。
+- 重跑：
+  - fmt、clippy（`--all-targets --all-features -D warnings`）皆 exit 0。
+  - `cargo test --offline` exit 0：lib 408、doctest 24（1 ignored），其他 target 同前。
+  - 兩個 eval 為 3/0、2/0，doc links PASS（92 檔）。
+  - `mcp_error_taint` + `mcp_session_recovery` 20 次、6 個並行（收緊後的窗口）：20/20 exit 0，每次 47 passed，共 68 秒。
+- Mutation（`/private/tmp/claude-502/s/018652824837/scratchpad/t2/mut4.txt`）全部 KILLED：
+  - 拿掉握手時限、時限 ×2、時限 +1 s：各自 KILLED，失敗的都是 `a_connect_that_never_completes_…`、`a_handshake_…`、`a_server_discover_never_answered_…` 三支；
+  - 拿掉 `tools/list` 時限、×2、+1 s：各自 KILLED（`tools_list_the_server_never_answers_…`）；
+  - black hole 換成普通 listener：KILLED（`a_connect_that_never_completes_…`、`a_reqwest_connect_timeout_is_timeout`）。
+- 仍然只在 macOS 上跑過。
+
+### T02 第五輪
+
+第四位 reviewer 沒有 Critical／Important，剩四個小項：
+
+- 措辭（`connect_http` 註解、`mcp-client.md` 握手段）：「放棄不會結束在途的請求」說得太寬，已限縮。
+  - 只有 worker inline 等待的兩個握手請求不會結束：startup 階段的 discover、fallback 的 `initialize`。
+  - main loop 追蹤的請求（`posts`／`control_posts`，例如 `notifications/initialized`）會結束：每個 POST 監看那個 token 的 child（`streamable_http_client.rs` 787–793），main loop 也監看它（1529）。loop 結束後走 session cleanup（1987–2005），這與 reviewer 的 probe 吻合（1.11 秒關掉、1 次 DELETE）。
+- `mcp-client.md`：「沒有握手時限時，沒回答的 discover 在 read timeout 結束」只對沉默的 server 成立；送 keep-alive 時永遠不結束。已補上。
+- `refactor-plan.md` 8.6 與風險表：原文不改，旁邊加了 2026-12-07 的更正（不會退回；由握手時限結束；附測試名）。
+- `tools/call` 時限沒有釘緊：`a_hung_upstream_times_out_as_timeout_and_leaks_nothing` 原本的上限是 `< 3×時限`，現在保留 `≥ 時限`，並改用 `assert_ends_at_the_call_timeout`（`< 時限 + 300 ms`）。
+  - Mutation（`/private/tmp/claude-502/s/018652824837/scratchpad/t2/mut5.txt`）：時限 +500 ms 與 ×2 都 KILLED。
+  - 兩個 MCP module 20 次、6 個並行：20/20，每次 47 passed。
+- 重跑：fmt、clippy exit 0；`cargo test --offline` exit 0（lib 408、doctest 24／1 ignored）；doc links PASS。
+
+### T02 編排者複驗與獨立審查（2026-12-07）
+
+上面各輪是執行者的回報。這一段是編排者自己跑的結果，以及四位各自沒看過執行過程的 reviewer（都是 `opus`、effort `high`）的結論。
+
+**編排者在最終的樹上自己跑的（`--offline`，`CARGO_TARGET_DIR` 在 repo 外）：**
+
+| 指令 | 結果 |
+|---|---|
+| `cargo fmt -- --check` | exit 0 |
+| `cargo clippy --all-targets --all-features -- -D warnings` | exit 0 |
+| `cargo test` | exit 0。lib 408 passed；doctest 24 passed / 1 ignored；其餘各 binary 全過 |
+| `cargo run --bin eval -- --pipeline-only` | `passed=3, failed=0` |
+| `cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json` | `passed=2, failed=0` |
+| `bash scripts/check-doc-links.sh` | exit 0 |
+| `bash .agent/skills/_shared/scripts/work-items.sh check` | exit 0 |
+| `python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan` | exit 0 |
+| `DATACENTER_MCP_BIN=~/datacenter-mcp/target/debug/datacenter-mcp cargo run --example mcp_loopback_restart`（本機既有執行檔，綁 loopback，沒有重建） | exit 0。重啟前後同一個 client 都列出 6 支工具並完成呼叫；呼叫進行中重啟時，那一次呼叫在 3.0 秒後以 `SessionLost` 失敗，之後同一個 client 恢復；沒有留下 server 行程 |
+
+T01 的 `characterisation_one_hung_call_wedges_the_handle_after_the_upstream_recovers` 已不存在，取代它的是 `mcp_error_taint::one_hung_call_does_not_wedge_the_handle_after_the_upstream_recovers`（上游恢復後下一次呼叫成功）。
+
+**編排者自己設計的變異**（與執行者、reviewer 的清單分開挑；在 repo 外的複本上套用、跑 `cargo test --lib`，每個都確認重建；跑到卡住的以 900 秒為限，實際沒有任何一個卡住）：
+
+| 輪次 | 變異數 | 結果 |
+|---|---|---|
+| 第一輪 | 10 | 9 個被抓到；1 個沒套用成功（要換的字串出現兩次），不算結果 |
+| 第二輪 | 21 | 18 個被抓到；1 個沒套用成功；2 個存活：拿掉 redirect policy、拿掉 `pool_max_idle_per_host(0)`。前者列入第三輪 |
+| 第三輪（含 3b） | 13 | 11 個被抓到（握手、`tools/list`、`tools/call` 三個時限各自拿掉；redirect policy 整個拿掉與每個條件分別拿掉；read timeout 拿掉或不加餘裕；`tools/list` 逾時字句）；2 個存活：把 connect timeout 加回去（它是多餘的，行為相同）、拿掉 `pool_max_idle_per_host(0)`（文件已註明沒有測試釘住） |
+| 第四輪 | 7 | 6 個被抓到（握手與 `tools/list` 時限加倍、各多 500 ms）；1 個存活：`tools/call` 時限多 500 ms，列入第五輪 |
+| 第五輪 | 3 | 全部被抓到：`tools/call` 時限多 500 ms、加倍（`a_hung_upstream_times_out_as_timeout_and_leaks_nothing`）、拿掉（6 支） |
+
+**獨立審查（每一位都是全新的、只拿到工作樹與驗收條件）：**
+
+| Reviewer | 審的範圍 | 洩漏 | 結論 | 處理 |
+|---|---|---|---|---|
+| 1 | 第一輪的完整變更 | 一項：server 回的 `Content-Type` 文字會進到本 crate 的 log 行 | PASS WITH FIXES：log 的排除清單不完整；卡住的 SSE 串流要靠 server 回應取消才釋放、文件寫錯、握手與 `tools/list` 沒有時限；呼叫中重啟的分類只靠一句手抄的 rmcp 字串、沒有 transport 測試 | 第二輪 |
+| 2 | 第二輪的完整變更 | 沒有找到（44 種惡意上游經真實 transport） | PASS WITH FIXES：connect 測試依賴 macOS 的 backlog 行為；redirect policy 沒有測試（拿掉後跨來源 307 會收到 session id 與完整請求）；「握手與 `tools/list` 由 read timeout 收尾」對送 keep-alive 的真實上游不成立 | 第三輪；刪掉多餘的 connect timeout（3b） |
+| 3 | 第三輪的完整變更 | 沒有找到（12 種惡意上游；redirect 的 13 種繞過嘗試都沒有請求到達別的 origin） | PASS WITH FIXES：行為全部成立；兩處敘述錯誤（握手逾時後連線其實不會關；被放棄的 `initialize` 走的是主迴圈的 fallback 分支，不是 startup 階段）；`tools/list` 時限的測試視窗太寬；一支 connect 測試在 connect 完成時也會過 | 第四輪 |
+| 4 | 第四輪的差異 | 沒有找到 | PASS WITH FIXES，沒有 Critical、沒有 Important：引用的 rmcp 行號全部正確；穩定性 30/30、10/10；一句敘述講得太廣，另兩句舊敘述要更正 | 第五輪 |
+
+第五輪只動註解、文件與一支測試的上限（`tools/call` 時限的視窗），沒有再派第五位 reviewer：編排者逐行讀過這一輪的差異、對照 rmcp 3.12.1 原始碼核對新引用的行號（`worker.rs` 229／262／264，`streamable_http_client.rs` 787–793、1267–1290、1529、1647–1718、1987–2005），並重跑上表的 gate 與第五輪的變異。
+
+**沒有驗證的事：**
+
+- 這裡沒有 Linux。`test_support::ConnectBlackHole`（用它的兩支測試）只在 macOS 跑過；CI 是 `ubuntu-latest`，第一次 CI 才是檢查。reviewer 3、4 從 Linux 的 TCP 行為推論找不到會失敗的具體理由，但那是推論。
+- 沒有連真的上游：HTTPS + bearer 的工程那台、以及 `server/discover` 成功的新協定路徑，都是使用者的人工後續項目。
+
+**審查留下、不在 T02 處理的項目**（寫在 `plan/journal.md` 與後面 task 的 DoD）：
+
+- 握手逾時後，rmcp worker inline 等待的那個請求不會結束：上游一直送 keep-alive 時連線一直開著；之後才收到 `initialize` 回答的話，上游的 session 不會被刪。現在握手失敗就結束行程；T05／T08 改成背景重試握手時必須處理。
+- 上游同時卡住 SSE 回應串流又不回 `notifications/cancelled` 時，被放棄的串流每 5 秒釋放一條，期間開著的數量沒有上限（handle 不會卡死）。T08 的 supervisor 設計時一併評估。
+- `src/main.rs` 是否真的使用 `logging::default_log_directives`、是否把 config 的時限傳進 `connect_http`，沒有測試：歸 T05。
+- `McpHandle::list_openrouter_tools` 仍回 `anyhow::Result`：歸 T06。

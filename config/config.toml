@@ -348,8 +348,9 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # failure and calls run one after another, so on a hung upstream a stage can take up to
 # (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The legacy
 # eval loop has no per-stage failure cap: up to 16 iterations, each running every tool call
-# the model asks for, each failure costing up to this. The handshake and `tools/list` at boot
-# are not covered by this value.
+# the model asks for, each failure costing up to this. The same value also bounds the whole
+# MCP handshake and the whole `tools/list` at boot (one value on purpose, no separate key);
+# a slow but healthy handshake, or a healthy paginated listing longer than this, is cut too.
 [mcp]
 tool_call_timeout_ms = 60000
 

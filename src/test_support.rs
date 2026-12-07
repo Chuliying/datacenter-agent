@@ -37,8 +37,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, ListToolsResult, PaginatedRequestParams,
-    ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+    PaginatedRequestParams, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer, RunningService};
 use rmcp::{RoleClient, ServerHandler, ServiceExt};
@@ -66,8 +66,8 @@ struct StubMcpServer {
 }
 
 impl ServerHandler for StubMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::default()
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::default()
     }
 
     fn list_tools(
@@ -85,11 +85,13 @@ impl ServerHandler for StubMcpServer {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, rmcp::ErrorData>> + Send + '_
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_
     {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let text = format!("stub data for {}", request.name);
-        std::future::ready(Ok(CallToolResult::success(vec![Content::text(text)])))
+        std::future::ready(Ok(
+            CallToolResult::success(vec![ContentBlock::text(text)]).into()
+        ))
     }
 }
 
@@ -158,11 +160,10 @@ impl StubMcpSession {
 }
 
 fn stub_tool(name: String) -> Tool {
-    Tool {
-        name: name.into(),
-        title: None,
-        description: Some("deterministic test data tool".to_string().into()),
-        input_schema: Arc::new(
+    Tool::new(
+        name,
+        "deterministic test data tool",
+        Arc::new(
             serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -172,12 +173,7 @@ fn stub_tool(name: String) -> Tool {
             .expect("stub schema is an object")
             .clone(),
         ),
-        output_schema: None,
-        annotations: None,
-        execution: None,
-        icons: None,
-        meta: None,
-    }
+    )
 }
 
 // ──── a fake MCP server over real loopback HTTP ────
@@ -200,12 +196,36 @@ pub(crate) enum FakeMcpMode {
     SlowJson(Duration),
     /// `401 Unauthorized` with a `WWW-Authenticate` challenge (carrying the token marker).
     Http401,
-    /// Accept the request and never answer it.
+    /// Accept the request and never answer it (no response headers).
     Hang,
+    /// Answer `200 OK` with `text/event-stream` headers and then never send anything — an SSE
+    /// stream with no event, so no event id to resume from. Not what the datacenter MCP sends
+    /// (see [`HangAfterPriming`](Self::HangAfterPriming)); kept as the stream rmcp cannot resume.
+    HangAfterSseHeaders,
+    /// What the rmcp 0.17 datacenter-mcp sends first on every request stream — `text/event-stream`
+    /// headers and a priming event (`data:`, `id: 0`, `retry: <ms>`; the real server's retry is
+    /// 3000 ms) — and then nothing. The client can resume this stream by event id.
+    HangAfterPriming {
+        /// The `retry` field of the priming event, in milliseconds.
+        retry_ms: u64,
+    },
+    /// A healthy but slow SSE answer: the priming event, then a keep-alive comment every
+    /// `keep_alive` (none if `None`) until `delay` has passed, then the result event. The real
+    /// server sends keep-alives every 15 s.
+    SlowSse {
+        /// How long the tool takes.
+        delay: Duration,
+        /// The keep-alive interval, if any.
+        keep_alive: Option<Duration>,
+    },
     /// `200 OK`, `application/json`, a body that is not JSON.
     MalformedJson,
-    /// `404 Not Found` for the session id the handshake issued — what rmcp's own server answers
-    /// once it has forgotten a session (e.g. after a restart).
+    /// `200 OK` with a `Content-Type` that is neither JSON nor SSE and echoes the endpoint's path
+    /// and token markers (`text/html; p=/<path>/mcp?token=<token>`): server text in a header.
+    HostileContentType,
+    /// `404 Not Found` to every `tools/call`, whatever its session — what rmcp's own server answers
+    /// once it has forgotten a session, and keeps answering after a new handshake (a server whose
+    /// sessions do not survive; see [`FakeMcpHttp::forget_sessions`] for a one-off loss).
     SessionLost,
     /// A JSON-RPC error response with this `message` (and a `data` member that must be dropped).
     JsonRpcError {
@@ -217,6 +237,38 @@ pub(crate) enum FakeMcpMode {
     /// A successful JSON-RPC response whose `CallToolResult` has `isError: true` and this text —
     /// the tool ran and reported its own failure.
     ToolErrorResult(String),
+    /// A redirect (`status`, e.g. `307`) to `target`, with an empty body. The redirected request
+    /// is recorded (see [`FakeMcpHttp::moved_requests`]) and, when it is a `tools/call` with a live
+    /// session, answered like [`Healthy`](Self::Healthy).
+    Redirect {
+        /// The redirect status.
+        status: u16,
+        /// Where the `Location` header points.
+        target: FakeRedirectTarget,
+    },
+}
+
+/// Where a [`FakeMcpMode::Redirect`] points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FakeRedirectTarget {
+    /// `/<path-marker>/moved` on the same origin (scheme, host and port of the endpoint URL).
+    SameOrigin,
+    /// The same path on the same server, but under the other loopback host name (`localhost` for
+    /// an endpoint on `127.0.0.1` and back): a different origin.
+    CrossOrigin,
+    /// The endpoint URL itself: every redirect is followed by another, for ever.
+    Itself,
+}
+
+/// One request that reached a redirect target, as the fake saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct FakeRecordedRequest {
+    /// The request line's method, lowercase (`post`, `get`).
+    pub(crate) method: String,
+    /// The `Mcp-Session-Id` header, if any.
+    pub(crate) session: Option<String>,
+    /// The JSON body (`Null` if none or not JSON).
+    pub(crate) body: serde_json::Value,
 }
 
 /// Where the endpoint URL's two secrets sit, so a taint test can look for them anywhere.
@@ -243,17 +295,78 @@ pub(crate) struct FakeMcpHttp {
     pub(crate) path_marker: String,
     /// The random marker in the URL's `token` query parameter.
     pub(crate) token_marker: String,
-    mode: Arc<StdMutex<FakeMcpMode>>,
-    calls: Arc<AtomicUsize>,
-    tasks: Arc<StdMutex<Vec<tokio::task::AbortHandle>>>,
+    port: u16,
+    state: Arc<FakeMcpState>,
+    accept: StdMutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// How the [`FakeMcpHttp`] server answers `initialize` (everything else about the handshake is
+/// always normal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FakeInitMode {
+    /// A normal answer with a fresh `Mcp-Session-Id`.
+    Healthy,
+    /// Accept the request and never answer it.
+    Hang,
+    /// `500 Internal Server Error`, `text/plain`.
+    Http500,
+    /// What a stalled rmcp 0.17 handler looks like on the wire: `200 text/event-stream`, a
+    /// priming event, then a keep-alive comment every interval and never an answer (counted in
+    /// `hung_open`).
+    PrimedKeepAlive(Duration),
+}
+
+/// Everything the accept loop and the connection tasks share.
+struct FakeMcpState {
+    mode: StdMutex<FakeMcpMode>,
+    init_mode: StdMutex<FakeInitMode>,
+    /// `tools/call` requests that reached the server (any session, any answer).
+    calls: AtomicUsize,
+    /// `initialize` requests that reached the server.
+    initializes: AtomicUsize,
+    /// `server/discover` requests that reached the server.
+    discovers: AtomicUsize,
+    /// The `protocolVersion` the last `initialize` asked for.
+    init_protocol_version: StdMutex<Option<String>>,
+    /// `notifications/cancelled` messages that reached the server.
+    cancellations: AtomicUsize,
+    /// Hung `tools/call` requests whose connection the client has not closed yet.
+    hung_open: AtomicUsize,
+    /// Connections (of any kind) the client has open on the server right now.
+    open_conns: AtomicUsize,
+    /// When set, every notification POST (`notifications/cancelled` included) is read and never
+    /// answered — a server that stalls control messages too.
+    stall_notifications: std::sync::atomic::AtomicBool,
+    /// How a `GET` with a live session is answered: `None` → `405` (no standalone stream, the
+    /// default); `Some(keep_alive)` → an SSE stream with a priming event and then a keep-alive
+    /// comment every `keep_alive` (none if `None`).
+    standalone_stream: StdMutex<Option<Option<Duration>>>,
+    /// `GET` requests that reached the server.
+    gets: AtomicUsize,
+    /// How `tools/list` stalls: `None` → it is answered; `Some(None)` → read and never answered,
+    /// no bytes; `Some(Some(keep_alive))` → SSE headers, a priming event and a keep-alive every
+    /// `keep_alive`, never an answer. Both stalls are counted in `hung_open`.
+    stall_tools_list: StdMutex<Option<Option<Duration>>>,
+    /// When set, `server/discover` is read and never answered (no bytes) instead of `422`.
+    silent_discover: std::sync::atomic::AtomicBool,
+    /// The endpoint URL's host (`127.0.0.1` or `localhost`).
+    host: String,
+    /// The port the fake listens on.
+    port: u16,
+    /// Requests that reached a redirect target (a path ending in `/moved`).
+    moved: StdMutex<Vec<FakeRecordedRequest>>,
+    /// Session ids issued and not forgotten; a request carrying any other id is answered `404`.
+    sessions: StdMutex<std::collections::HashSet<String>>,
+    next_session: AtomicUsize,
+    conns: StdMutex<Vec<tokio::task::AbortHandle>>,
+    tools: Vec<serde_json::Value>,
+    path_marker: String,
+    token_marker: String,
 }
 
 /// The text the fake server puts in a JSON-RPC error's `data` member, which must never reach the
 /// model (only the `message` does).
 pub(crate) const FAKE_MCP_ERROR_DATA: &str = "fake-jsonrpc-data-member-must-be-dropped";
-
-/// The session id the fake server issues at `initialize`.
-const FAKE_MCP_SESSION: &str = "fake-session-1";
 
 impl FakeMcpHttp {
     /// Bind a loopback listener and start serving `tool_names` in [`FakeMcpMode::Healthy`].
@@ -275,12 +388,31 @@ impl FakeMcpHttp {
                 format!("http://localhost:{port}/{path_marker}/mcp?token={token_marker}")
             }
         };
-        let mode = Arc::new(StdMutex::new(FakeMcpMode::Healthy));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let tasks: Arc<StdMutex<Vec<tokio::task::AbortHandle>>> =
-            Arc::new(StdMutex::new(Vec::new()));
-        let tools = Arc::new(
-            tool_names
+        let state = Arc::new(FakeMcpState {
+            mode: StdMutex::new(FakeMcpMode::Healthy),
+            init_mode: StdMutex::new(FakeInitMode::Healthy),
+            calls: AtomicUsize::new(0),
+            initializes: AtomicUsize::new(0),
+            discovers: AtomicUsize::new(0),
+            init_protocol_version: StdMutex::new(None),
+            cancellations: AtomicUsize::new(0),
+            hung_open: AtomicUsize::new(0),
+            open_conns: AtomicUsize::new(0),
+            stall_notifications: Default::default(),
+            standalone_stream: StdMutex::new(None),
+            gets: AtomicUsize::new(0),
+            stall_tools_list: StdMutex::new(None),
+            silent_discover: Default::default(),
+            host: match shape {
+                FakeMcpUrlShape::Localhost => "localhost".to_string(),
+                _ => "127.0.0.1".to_string(),
+            },
+            moved: StdMutex::new(Vec::new()),
+            port,
+            sessions: StdMutex::new(std::collections::HashSet::new()),
+            next_session: AtomicUsize::new(1),
+            conns: StdMutex::new(Vec::new()),
+            tools: tool_names
                 .iter()
                 .map(|name| {
                     serde_json::json!({
@@ -289,83 +421,224 @@ impl FakeMcpHttp {
                         "inputSchema": {"type": "object", "properties": {}}
                     })
                 })
-                .collect::<Vec<_>>(),
-        );
-
-        let accept_mode = mode.clone();
-        let accept_calls = calls.clone();
-        let accept_tasks = tasks.clone();
-        let accept_markers = (path_marker.clone(), token_marker.clone());
-        let accept = tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let conn = tokio::spawn(serve_fake_mcp_connection(
-                    socket,
-                    accept_mode.clone(),
-                    accept_calls.clone(),
-                    tools.clone(),
-                    accept_markers.clone(),
-                ));
-                accept_tasks
-                    .lock()
-                    .expect("fake MCP task lock")
-                    .push(conn.abort_handle());
-            }
+                .collect(),
+            path_marker: path_marker.clone(),
+            token_marker: token_marker.clone(),
         });
-        tasks
-            .lock()
-            .expect("fake MCP task lock")
-            .push(accept.abort_handle());
 
+        let accept = spawn_fake_mcp_accept_loop(listener, state.clone());
         Self {
             url,
             path_marker,
             token_marker,
-            mode,
-            calls,
-            tasks,
+            port,
+            state,
+            accept: StdMutex::new(Some(accept)),
         }
+    }
+
+    /// After [`shut_down`](Self::shut_down): listen on the same port again, with every session
+    /// forgotten — a server that was down and came back.
+    pub(crate) async fn listen_again(&self) {
+        self.forget_sessions();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
+            .await
+            .expect("rebind the fake MCP port");
+        let accept = spawn_fake_mcp_accept_loop(listener, self.state.clone());
+        *self.accept.lock().expect("fake MCP task lock") = Some(accept);
     }
 
     /// Switch how subsequent `tools/call` requests are answered.
     pub(crate) fn set_mode(&self, mode: FakeMcpMode) {
-        *self.mode.lock().expect("fake MCP mode lock") = mode;
+        *self.state.mode.lock().expect("fake MCP mode lock") = mode;
+    }
+
+    /// Switch how subsequent `initialize` requests are answered.
+    pub(crate) fn set_init_mode(&self, mode: FakeInitMode) {
+        *self.state.init_mode.lock().expect("fake MCP mode lock") = mode;
     }
 
     /// How many `tools/call` requests reached the server.
     pub(crate) fn tool_calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+        self.state.calls.load(Ordering::SeqCst)
+    }
+
+    /// How many `initialize` requests reached the server (the first handshake included).
+    pub(crate) fn initializes(&self) -> usize {
+        self.state.initializes.load(Ordering::SeqCst)
+    }
+
+    /// How many `server/discover` requests reached the server.
+    pub(crate) fn discovers(&self) -> usize {
+        self.state.discovers.load(Ordering::SeqCst)
+    }
+
+    /// The `protocolVersion` the last `initialize` asked for.
+    pub(crate) fn init_protocol_version(&self) -> Option<String> {
+        self.state
+            .init_protocol_version
+            .lock()
+            .expect("fake MCP lock")
+            .clone()
+    }
+
+    /// How many `notifications/cancelled` messages reached the server.
+    pub(crate) fn cancellations(&self) -> usize {
+        self.state.cancellations.load(Ordering::SeqCst)
+    }
+
+    /// How many hung `tools/call` requests still have an open connection: the server is holding
+    /// the socket and has not seen the client close it.
+    pub(crate) fn hung_open(&self) -> usize {
+        self.state.hung_open.load(Ordering::SeqCst)
+    }
+
+    /// How many connections the client has open on the server right now (requests, SSE streams,
+    /// hung or not).
+    pub(crate) fn open_connections(&self) -> usize {
+        self.state.open_conns.load(Ordering::SeqCst)
+    }
+
+    /// Stall every notification POST (`notifications/cancelled` included) from now on, or stop.
+    pub(crate) fn set_stall_notifications(&self, stall: bool) {
+        self.state
+            .stall_notifications
+            .store(stall, Ordering::SeqCst);
+    }
+
+    /// Answer a `GET` with a live session with a standalone SSE stream (priming event, then a
+    /// keep-alive comment every `keep_alive`, none if `None`) instead of `405`.
+    pub(crate) fn serve_standalone_stream(&self, keep_alive: Option<Duration>) {
+        *self.state.standalone_stream.lock().expect("fake MCP lock") = Some(keep_alive);
+    }
+
+    /// Never answer `tools/list` from now on (sending no bytes), or answer it again.
+    pub(crate) fn set_stall_tools_list(&self, stall: bool) {
+        *self.state.stall_tools_list.lock().expect("fake MCP lock") = stall.then_some(None);
+    }
+
+    /// Never answer `tools/list` from now on, the way a stalled rmcp 0.17 handler does: SSE
+    /// headers, a priming event, then a keep-alive comment every `keep_alive`.
+    pub(crate) fn stall_tools_list_with_keep_alives(&self, keep_alive: Duration) {
+        *self.state.stall_tools_list.lock().expect("fake MCP lock") = Some(Some(keep_alive));
+    }
+
+    /// Never answer `server/discover` (no bytes) instead of rejecting it with `422`.
+    pub(crate) fn set_silent_discover(&self, silent: bool) {
+        self.state.silent_discover.store(silent, Ordering::SeqCst);
+    }
+
+    /// Every request that reached a redirect target so far.
+    pub(crate) fn moved_requests(&self) -> Vec<FakeRecordedRequest> {
+        self.state.moved.lock().expect("fake MCP lock").clone()
+    }
+
+    /// How many `GET` requests reached the server.
+    pub(crate) fn gets(&self) -> usize {
+        self.state.gets.load(Ordering::SeqCst)
+    }
+
+    /// Forget every session issued so far, as a restarted server does: from now on a request
+    /// carrying one of them is answered `404 Not Found`.
+    pub(crate) fn forget_sessions(&self) {
+        self.state
+            .sessions
+            .lock()
+            .expect("fake MCP session lock")
+            .clear();
+    }
+
+    /// A restart on the same port: every open connection is dropped (an in-flight request ends
+    /// without an answer) and every session is forgotten; the listener keeps accepting.
+    pub(crate) async fn restart(&self) {
+        self.forget_sessions();
+        for task in self
+            .state
+            .conns
+            .lock()
+            .expect("fake MCP task lock")
+            .drain(..)
+        {
+            task.abort();
+        }
+        // Let the aborted tasks run their drop glue so their sockets are really closed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// Stop listening and drop every open connection: from now on a connect is refused.
     pub(crate) async fn shut_down(&self) {
-        for task in self.tasks.lock().expect("fake MCP task lock").drain(..) {
-            task.abort();
-        }
+        self.abort_all();
         // Let the aborted tasks run their drop glue so the listener socket is really closed.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
 
-impl Drop for FakeMcpHttp {
-    fn drop(&mut self) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
+    fn abort_all(&self) {
+        if let Ok(mut accept) = self.accept.lock() {
+            if let Some(task) = accept.take() {
+                task.abort();
+            }
+        }
+        if let Ok(mut conns) = self.state.conns.lock() {
+            for task in conns.drain(..) {
                 task.abort();
             }
         }
     }
 }
 
-async fn serve_fake_mcp_connection(
-    mut socket: tokio::net::TcpStream,
-    mode: Arc<StdMutex<FakeMcpMode>>,
-    calls: Arc<AtomicUsize>,
-    tools: Arc<Vec<serde_json::Value>>,
-    (path_marker, token_marker): (String, String),
-) {
+impl Drop for FakeMcpHttp {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+fn spawn_fake_mcp_accept_loop(
+    listener: tokio::net::TcpListener,
+    state: Arc<FakeMcpState>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            state.open_conns.fetch_add(1, Ordering::SeqCst);
+            let guard = OpenConnGuard(state.clone());
+            let conn = tokio::spawn(async move {
+                let _guard = guard;
+                serve_fake_mcp_connection(socket, _guard.0.clone()).await
+            });
+            let mut conns = state.conns.lock().expect("fake MCP task lock");
+            conns.retain(|task| !task.is_finished());
+            conns.push(conn.abort_handle());
+        }
+    })
+    .abort_handle()
+}
+
+/// Decrements [`FakeMcpState::open_conns`] however the connection ends (served, closed by the
+/// client, or aborted by a restart).
+struct OpenConnGuard(Arc<FakeMcpState>);
+
+impl Drop for OpenConnGuard {
+    fn drop(&mut self) {
+        self.0.open_conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Decrements [`FakeMcpState::hung_open`] however the hung request ends (client close or abort).
+struct HungGuard(Arc<FakeMcpState>);
+
+impl Drop for HungGuard {
+    fn drop(&mut self) {
+        self.0.hung_open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The response head of every SSE answer the fake sends.
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\
+                        Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+
+async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc<FakeMcpState>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Read one request (head + Content-Length body).
@@ -400,6 +673,10 @@ async fn serve_fake_mcp_connection(
     }
     let body: serde_json::Value =
         serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
+    let session = head
+        .lines()
+        .find_map(|line| line.strip_prefix("mcp-session-id:"))
+        .map(|value| value.trim().to_string());
 
     async fn respond(
         socket: &mut tokio::net::TcpStream,
@@ -421,14 +698,178 @@ async fn serve_fake_mcp_connection(
         let _ = socket.shutdown().await;
     }
 
+    /// Keep an SSE stream open: a `:` comment every `keep_alive` (nothing if `None`), until the
+    /// client closes the connection.
+    async fn sse_silence(socket: &mut tokio::net::TcpStream, keep_alive: Option<Duration>) {
+        let mut sink = [0_u8; 1024];
+        loop {
+            let tick = async {
+                match keep_alive {
+                    Some(interval) => tokio::time::sleep(interval).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                read = socket.read(&mut sink) => {
+                    if !matches!(read, Ok(n) if n > 0) {
+                        return;
+                    }
+                }
+                () = tick => {
+                    if socket.write_all(b":\n\n").await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hold the socket and never answer, counted in `hung_open` until the client closes it.
+    async fn hang(socket: &mut tokio::net::TcpStream, state: &Arc<FakeMcpState>) {
+        state.hung_open.fetch_add(1, Ordering::SeqCst);
+        let _guard = HungGuard(state.clone());
+        let mut sink = [0_u8; 1024];
+        // Returns once the client closes the connection (EOF) or resets it.
+        while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {}
+    }
+
+    /// Like `hang`, but the way a stalled rmcp 0.17 handler looks: SSE headers, a priming event,
+    /// then a keep-alive comment every `keep_alive`, until the client closes the connection.
+    async fn hang_primed(
+        socket: &mut tokio::net::TcpStream,
+        state: &Arc<FakeMcpState>,
+        keep_alive: Duration,
+    ) {
+        state.hung_open.fetch_add(1, Ordering::SeqCst);
+        let _guard = HungGuard(state.clone());
+        let primed = format!("{SSE_HEAD}data:\nid: 0\nretry: 3000\n\n");
+        if socket.write_all(primed.as_bytes()).await.is_ok() {
+            sse_silence(socket, Some(keep_alive)).await;
+        }
+    }
+
+    // A request at a redirect target is recorded, then served like any other.
+    let request_path = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    if request_path
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .ends_with("/moved")
+    {
+        state
+            .moved
+            .lock()
+            .expect("fake MCP lock")
+            .push(FakeRecordedRequest {
+                method: head.split_whitespace().next().unwrap_or("").to_string(),
+                session: session.clone(),
+                body: body.clone(),
+            });
+    }
+
+    if head.starts_with("get") {
+        state.gets.fetch_add(1, Ordering::SeqCst);
+        // What the rmcp 0.17 server answers a GET (standalone stream, or a resume by
+        // `Last-Event-ID`): `400` without a session, `404` for a session it does not know.
+        let known = session.as_ref().is_some_and(|session| {
+            state
+                .sessions
+                .lock()
+                .expect("fake MCP session lock")
+                .contains(session)
+        });
+        if session.is_none() {
+            let body = "Bad Request: Session ID is required";
+            respond(&mut socket, "400 Bad Request", "", Some("text/plain"), body).await;
+            return;
+        }
+        if !known {
+            let body = "Not Found: Session not found";
+            respond(&mut socket, "404 Not Found", "", Some("text/plain"), body).await;
+            return;
+        }
+        let standalone = *state.standalone_stream.lock().expect("fake MCP lock");
+        match standalone {
+            None => respond(&mut socket, "405 Method Not Allowed", "", None, "").await,
+            Some(keep_alive) => {
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\
+                            Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n\
+                            data:\nid: 0\nretry: 3000\n\n";
+                if socket.write_all(head.as_bytes()).await.is_ok() {
+                    sse_silence(&mut socket, keep_alive).await;
+                }
+            }
+        }
+        return;
+    }
     if !head.starts_with("post") {
-        // No standalone SSE stream, no session DELETE.
+        // No session DELETE.
         respond(&mut socket, "405 Method Not Allowed", "", None, "").await;
         return;
     }
     let id = body["id"].clone();
-    match body["method"].as_str().unwrap_or("") {
+    let method = body["method"].as_str().unwrap_or("");
+    match method {
+        // What the rmcp 0.17 server answers a session-less request that is not `initialize`.
+        "server/discover" => {
+            state.discovers.fetch_add(1, Ordering::SeqCst);
+            if state.silent_discover.load(Ordering::SeqCst) {
+                hang(&mut socket, &state).await;
+                return;
+            }
+            respond(
+                &mut socket,
+                "422 Unprocessable Entity",
+                "",
+                Some("text/plain"),
+                "Unexpected message, expect initialize request",
+            )
+            .await;
+            return;
+        }
         "initialize" => {
+            state.initializes.fetch_add(1, Ordering::SeqCst);
+            *state.init_protocol_version.lock().expect("fake MCP lock") = body["params"]
+                ["protocolVersion"]
+                .as_str()
+                .map(str::to_string);
+            let init_mode = *state.init_mode.lock().expect("fake MCP mode lock");
+            match init_mode {
+                FakeInitMode::Hang => {
+                    hang(&mut socket, &state).await;
+                    return;
+                }
+                FakeInitMode::PrimedKeepAlive(keep_alive) => {
+                    hang_primed(&mut socket, &state, keep_alive).await;
+                    return;
+                }
+                FakeInitMode::Http500 => {
+                    respond(
+                        &mut socket,
+                        "500 Internal Server Error",
+                        "",
+                        Some("text/plain"),
+                        "initialize failed",
+                    )
+                    .await;
+                    return;
+                }
+                FakeInitMode::Healthy => {}
+            }
+            let session = format!(
+                "fake-session-{}",
+                state.next_session.fetch_add(1, Ordering::SeqCst)
+            );
+            state
+                .sessions
+                .lock()
+                .expect("fake MCP session lock")
+                .insert(session.clone());
             let result = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -441,15 +882,67 @@ async fn serve_fake_mcp_connection(
             respond(
                 &mut socket,
                 "200 OK",
-                &format!("Mcp-Session-Id: {FAKE_MCP_SESSION}\r\n"),
+                &format!("Mcp-Session-Id: {session}\r\n"),
                 Some("application/json"),
                 &result.to_string(),
             )
             .await;
+            return;
+        }
+        _ => {}
+    }
+
+    // Everything else needs a live session: what the rmcp 0.17 server answers otherwise.
+    let known = session.as_ref().is_some_and(|session| {
+        state
+            .sessions
+            .lock()
+            .expect("fake MCP session lock")
+            .contains(session)
+    });
+    if session.is_none() {
+        respond(
+            &mut socket,
+            "422 Unprocessable Entity",
+            "",
+            Some("text/plain"),
+            "Unexpected message, expect initialize request",
+        )
+        .await;
+        return;
+    }
+    if method == "tools/call" {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+    }
+    if !known {
+        respond(
+            &mut socket,
+            "404 Not Found",
+            "",
+            Some("text/plain"),
+            "Not Found: Session not found",
+        )
+        .await;
+        return;
+    }
+    let (path_marker, token_marker) = (&state.path_marker, &state.token_marker);
+    match method {
+        "tools/list"
+            if state
+                .stall_tools_list
+                .lock()
+                .expect("fake MCP lock")
+                .is_some() =>
+        {
+            let stall = *state.stall_tools_list.lock().expect("fake MCP lock");
+            match stall {
+                Some(Some(keep_alive)) => hang_primed(&mut socket, &state, keep_alive).await,
+                _ => hang(&mut socket, &state).await,
+            }
         }
         "tools/list" => {
             let result = serde_json::json!({
-                "jsonrpc": "2.0", "id": id, "result": {"tools": tools.as_ref()}
+                "jsonrpc": "2.0", "id": id, "result": {"tools": state.tools}
             });
             respond(
                 &mut socket,
@@ -461,8 +954,7 @@ async fn serve_fake_mcp_connection(
             .await;
         }
         "tools/call" => {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let current = mode.lock().expect("fake MCP mode lock").clone();
+            let current = state.mode.lock().expect("fake MCP mode lock").clone();
             match current {
                 FakeMcpMode::Healthy => {
                     let result = serde_json::json!({
@@ -527,9 +1019,96 @@ async fn serve_fake_mcp_connection(
                     )
                     .await;
                 }
-                FakeMcpMode::Hang => {
-                    // Hold the socket open and never answer.
-                    std::future::pending::<()>().await;
+                FakeMcpMode::Hang => hang(&mut socket, &state).await,
+                FakeMcpMode::HangAfterSseHeaders => {
+                    if socket.write_all(SSE_HEAD.as_bytes()).await.is_ok() {
+                        hang(&mut socket, &state).await;
+                    }
+                }
+                FakeMcpMode::HangAfterPriming { retry_ms } => {
+                    let primed = format!("{SSE_HEAD}data:\nid: 0\nretry: {retry_ms}\n\n");
+                    if socket.write_all(primed.as_bytes()).await.is_ok() {
+                        hang(&mut socket, &state).await;
+                    }
+                }
+                FakeMcpMode::SlowSse { delay, keep_alive } => {
+                    let primed = format!("{SSE_HEAD}data:\nid: 0\nretry: 3000\n\n");
+                    if socket.write_all(primed.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if tokio::time::timeout(delay, sse_silence(&mut socket, keep_alive))
+                        .await
+                        .is_ok()
+                    {
+                        return; // the client went away
+                    }
+                    let result = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"content": [{"type": "text", "text": "fake data"}]}
+                    });
+                    let event = format!("data: {result}\nid: 1\n\n");
+                    let _ = socket.write_all(event.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+                FakeMcpMode::Redirect { status, target }
+                    if !request_path
+                        .split('?')
+                        .next()
+                        .unwrap_or("")
+                        .ends_with("/moved") =>
+                {
+                    let host = match (target, state.host.as_str()) {
+                        (FakeRedirectTarget::CrossOrigin, "localhost") => "127.0.0.1",
+                        (FakeRedirectTarget::CrossOrigin, _) => "localhost",
+                        _ => state.host.as_str(),
+                    };
+                    let path = match target {
+                        FakeRedirectTarget::Itself => request_path.clone(),
+                        _ => format!("/{path_marker}/moved"),
+                    };
+                    let location = format!("http://{host}:{}{path}", state.port);
+                    let reason = match status {
+                        301 => "Moved Permanently",
+                        302 => "Found",
+                        303 => "See Other",
+                        307 => "Temporary Redirect",
+                        308 => "Permanent Redirect",
+                        _ => "Redirect",
+                    };
+                    respond(
+                        &mut socket,
+                        &format!("{status} {reason}"),
+                        &format!("Location: {location}\r\n"),
+                        None,
+                        "",
+                    )
+                    .await;
+                }
+                FakeMcpMode::Redirect { .. } => {
+                    let result = serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"content": [{"type": "text", "text": "fake data"}]}
+                    });
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some("application/json"),
+                        &result.to_string(),
+                    )
+                    .await;
+                }
+                FakeMcpMode::HostileContentType => {
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "",
+                        Some(&format!(
+                            "text/html; p=/{path_marker}/mcp?token={token_marker}"
+                        )),
+                        "<html></html>",
+                    )
+                    .await;
                 }
                 FakeMcpMode::MalformedJson => {
                     respond(
@@ -588,8 +1167,18 @@ async fn serve_fake_mcp_connection(
                 }
             }
         }
-        // Notifications (`notifications/initialized`, …).
-        _ => respond(&mut socket, "202 Accepted", "", None, "").await,
+        // Notifications (`notifications/initialized`, `notifications/cancelled`, …).
+        other => {
+            if other == "notifications/cancelled" {
+                state.cancellations.fetch_add(1, Ordering::SeqCst);
+            }
+            if state.stall_notifications.load(Ordering::SeqCst) {
+                let mut sink = [0_u8; 1024];
+                while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {}
+                return;
+            }
+            respond(&mut socket, "202 Accepted", "", None, "").await
+        }
     }
 }
 
@@ -1281,6 +1870,80 @@ fn usage_chunk() -> serde_json::Value {
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         "system_fingerprint": null
     })
+}
+
+/// A loopback address whose TCP connect never completes, for connect-timeout tests: a listener
+/// that never accepts, with its accept queue filled by held connections. How many connections a
+/// queue admits is platform-specific (macOS: `backlog`; Linux: `backlog + 1`), so this opens and
+/// holds connections until one does not complete within a short window, and fails loudly if none
+/// ever hangs. Keep the value alive for as long as the address must stay a black hole.
+pub(crate) struct ConnectBlackHole {
+    /// The address a connect to hangs.
+    pub(crate) addr: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
+    held: Vec<tokio::net::TcpStream>,
+}
+
+impl ConnectBlackHole {
+    /// How long a connect may take before it counts as hanging.
+    const PROBE: Duration = Duration::from_millis(300);
+    /// How many connections may complete before the helper gives up.
+    const MAX_HELD: usize = 64;
+
+    pub(crate) async fn open() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let listener = socket.listen(1).expect("listen");
+        let mut held = Vec::new();
+        while held.len() < Self::MAX_HELD {
+            match tokio::time::timeout(Self::PROBE, tokio::net::TcpStream::connect(addr)).await {
+                Err(_) => {
+                    return Self {
+                        addr,
+                        listener,
+                        held,
+                    }
+                }
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(err)) => panic!(
+                    "ConnectBlackHole: a connect to a full accept queue was refused ({err}) after \
+                     {} held connections; this platform rejects instead of dropping, so no \
+                     offline connect timeout can be produced this way",
+                    held.len()
+                ),
+            }
+        }
+        panic!(
+            "ConnectBlackHole: {} connects to a listener that never accepts all completed; no \
+             connect ever hung on this platform",
+            Self::MAX_HELD
+        )
+    }
+
+    /// Accepts everything in the listener's queue and returns the peer addresses that are not
+    /// the hole's own held connections: a connection that got there completed its connect.
+    /// Call it only once nothing can still be connecting — accepting frees queue slots, so a
+    /// connect still retrying afterwards would complete.
+    pub(crate) async fn completed_connects(self) -> Vec<std::net::SocketAddr> {
+        let held: std::collections::HashSet<_> = self
+            .held
+            .iter()
+            .map(|stream| stream.local_addr().expect("local addr"))
+            .collect();
+        let mut others = Vec::new();
+        while let Ok(accepted) =
+            tokio::time::timeout(Duration::from_millis(100), self.listener.accept()).await
+        {
+            let (_, peer) = accepted.expect("accept");
+            if !held.contains(&peer) {
+                others.push(peer);
+            }
+        }
+        others
+    }
 }
 
 #[cfg(test)]

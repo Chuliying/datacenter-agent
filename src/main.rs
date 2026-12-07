@@ -197,12 +197,12 @@ fn init_tracing(debug_flag: bool) {
     // Determine the environment filter configuration based on RUST_LOG or the debug CLI flag.
     let filter = if env_set {
         EnvFilter::try_from_default_env().expect("RUST_LOG already validated")
-    } else if debug_flag {
-        EnvFilter::new(
-            "datacenter_agent=debug,tower_http=debug,axum=debug,info,hyper=warn,h2=warn,rustls=warn",
-        )
     } else {
-        EnvFilter::new("info,hyper=warn,h2=warn,rustls=warn")
+        // One definition shared with the log-filter test (`datacenter_agent::logging`): it
+        // silences rmcp, whose transport lines print the MCP endpoint URL.
+        EnvFilter::new(datacenter_agent::logging::default_log_directives(
+            debug_flag,
+        ))
     };
 
     // Initialize the global tracing registry with formatting and filters.

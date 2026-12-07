@@ -35,7 +35,7 @@
 |---|---|
 | crate / 版本 | `datacenter-agent` `0.4.0` |
 | HTTP / async | axum 0.8 · tokio 1 |
-| MCP / LLM | rmcp 0.17 client · async-openai 0.40 · OpenRouter |
+| MCP / LLM | rmcp 3.12 client · async-openai 0.40 · OpenRouter |
 | 對外端點 | 5 條（4 條 standard + OpenAI 相容 `/v1/chat/completions`） |
 | 主要編排 | [sub-agent pipeline](./modules/agent.md)（fetcher → analyst → charter/composer → finalizer/renderer） |
 | prompt 入口 | `/agent/stream`、`/v1/chat/completions`，**兩者都經過 prelude**——不存在無 guardrail 入口 |

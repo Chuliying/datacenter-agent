@@ -25,13 +25,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain. Anything matching on the old message text must match on the ref or the sentence instead.
 - **The MCP connect log field `url=` is now `endpoint=` and carries the origin only**
   (`scheme://host:port`), not the path or query.
+- **The agent recovers when the MCP server restarts.** With rmcp 0.17, the first `404` for the
+  agent's session (server restarted or expired the session) made every later tool call fail
+  until the agent was restarted. The client now re-runs the handshake once and retries the request
+  on the new session; a call that was in flight when the server restarted fails once (it is not
+  replayed), and the next one succeeds.
+- **A hung MCP call no longer wedges the connection.** With rmcp 0.17, one `tools/call` stalled
+  before its response header blocked every later call on the same connection, even after the
+  server recovered, and the per-call timeout did not cancel the request. A timed-out call now
+  sends `notifications/cancelled`, and the next call succeeds once the server answers again —
+  also after more stalled calls than the client's in-flight limit (16). A call stalled before
+  its response headers has its connection closed by the client at once; a call whose SSE stream
+  is open keeps that connection until its cancellation has been answered (or given up after
+  5 s; cancellations are sent one at a time, so with a server that ignores them the streams are
+  released one per ≤ 5 s, and the rest when it recovers). Slow but healthy calls against a
+  JSON-mode server no longer queue.
+- **The binary's default log filter turns off rmcp's own logs** (`rmcp=off`), whose lines printed
+  the full MCP URL including its query string. Set `RUST_LOG` to get them back; it replaces the
+  whole default. Failed tool calls are still logged by `mcp_client` (URLs redacted).
+- **The log line of a failed MCP call no longer carries HTTP-layer text the server wrote**
+  (response bodies, headers such as `Content-Type`, `WWW-Authenticate` challenges, a failed
+  re-handshake's message): only rmcp error values audited as free of server text are logged as
+  they are; every other one is replaced by a fixed description that keeps the HTTP status or
+  JSON-RPC code. A JSON-RPC error's `message` and `data` are still logged, with `scheme://` URLs
+  redacted, control characters escaped and the length capped.
 
 ### Added
 
-- **`[mcp].tool_call_timeout_ms` (default `60000`).** Bounds one MCP `tools/call`; a call that
-  runs past it fails as a timeout instead of hanging the request. It bounds one call, not a turn:
+- **`[mcp].tool_call_timeout_ms` (default `60000`).** One `tools/call` (fails as a timeout
+  instead of hanging the request), the whole startup handshake and the whole `tools/list` (all
+  pages) are given up after it — a slow but healthy handshake or listing too. MCP shutdown is not
+  bounded by it: rmcp gives up its session `DELETE` after 5 s. It bounds one call, not a turn:
   with the upstream hung, a report stage fails after at most (granted data tools + 1) × the
-  timeout. The handshake and `tools/list` are not covered.
+  timeout.
+- **Time bounds on MCP startup and the MCP HTTP client.** A handshake or `tools/list` the server
+  never answers used to hang startup for ever (also against the real server, which keeps every
+  request stream alive with keep-alives); both are now given up after the call timeout. The HTTP
+  client is now built by the agent instead of rmcp (rmcp's had no time bound): read timeout =
+  the call timeout + 5 s (from sending a request to its response headers, connect included, then
+  each wait for more body bytes), no connect or total timeout. The read timeout matters only
+  where no call timeout applies: a notification stream on which the server sends nothing, or
+  whose reconnect is stuck in a connect, is cut and reopened at each read timeout. rmcp's
+  settings (no idle pooled connections; only same-origin `307`/`308` redirects followed, at most
+  10) are kept, and the redirect policy is pinned by tests.
+- **MCP failure kinds `SessionLost`, `Unauthorized` and `ServerStatus { status }`.** A session the
+  server lost and the client could not re-establish, a `401`/`403` with an authentication
+  challenge, and an HTTP `429`/`5xx` are now told apart (each with its own fixed sentence; the
+  status code is the only server detail carried). Before, they were all "unusable response", and
+  a `500` with a JSON body or a malformed JSON body waited for the call timeout; both now fail at
+  once. The `Unauthorized` sentence tells the model that calling the tool again will not help and
+  the data is unavailable, so it must not estimate the missing figures. A call cut by a server
+  restart fails as `SessionLost` against the real server (after its 3 s `retry`).
 
 ### Changed
 
@@ -39,6 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (it was `connect_http(url)`), so no caller gets the default timeout by forgetting to pass the
   configured one. Code calling `connect_http` must pass a config (`&McpConfig::default()` for the
   default).
+- **rmcp 0.17 → 3.12 (client only).** The datacenter-mcp server stays on rmcp 0.17; the client
+  connects with `ClientLifecycleMode::Auto` — it probes `server/discover` and falls back to the
+  `initialize` handshake (protocol `2025-11-25`) when the server is older. The `Cargo.toml`
+  comment claiming client and server versions must match is gone (measured against the real
+  server, `examples/mcp_loopback_restart.rs`). `Cargo.lock` (against the previous release):
+  new crates `const-oid` 0.10.3, `hybrid-array` 0.4.15, `jiff` 1.1.0, `jiff-core` 1.1.0,
+  `jiff-static` 1.1.0, `portable-atomic-util` 0.2.8, `unicode-general-category` 1.1.0; a second
+  version next to the one already in the tree for `base64` 0.23.1 (0.22.1), `block-buffer` 0.12.1
+  (0.10.4), `cpufeatures` 0.3.1 (0.2.17), `crypto-common` 0.2.2 (0.1.7), `digest` 0.11.3
+  (0.10.7), `sha2` 0.11.3 (0.10.9) and `syn` 3.0.10 (2.0.118); upgraded in place `rmcp` 0.17.0 →
+  3.12.1, `sse-stream` 0.2.3 → 0.2.6, `rustversion` 1.0.22 → 1.0.23, `bumpalo` 3.20.3 → 3.20.4,
+  `js-sys`/`web-sys` 0.3.103 → 0.3.107, `wasm-bindgen` (and `-macro`, `-macro-support`,
+  `-shared`) 0.2.126 → 0.2.130, `wasm-bindgen-futures` 0.4.76 → 0.4.80. `reqwest` and `hyper` are
+  unchanged (one version each).
 
 ## [0.6.1] - 2026-09-15
 

@@ -4,9 +4,11 @@ version = "0.6.1"
 edition = "2021"
 
 [dependencies]
-# rmcp as a CLIENT only — same crate version (0.17) as the eomc-mcp server so
-# the MCP handshake/protocol versions match exactly. HTTP-only transport.
-rmcp = { version = "0.17", default-features = false, features = [
+# rmcp as a CLIENT only, HTTP-only transport. The client version does not have to match the
+# server's: a 3.12.1 client was measured against the rmcp 0.17 datacenter-mcp server (handshake,
+# tools/list, recovery after a server restart; `refactor-plan.md` appendix D, B19), and
+# `ClientLifecycleMode::Auto` falls back to the legacy `initialize` handshake for older servers.
+rmcp = { version = "3.12", default-features = false, features = [
     "client",
     "transport-streamable-http-client-reqwest",
 ] }
@@ -80,7 +82,7 @@ governor = "0.10.4"
 # up in memory, so no live server is needed. Neither reaches the shipped binary: the release build
 # still depends on rmcp as an HTTP client only.
 [dev-dependencies]
-rmcp = { version = "0.17", default-features = false, features = ["server"] }
+rmcp = { version = "3.12", default-features = false, features = ["server"] }
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["io-util"] }
 tokio-rusqlite = { version = "0.7.0", features = ["bundled"] }

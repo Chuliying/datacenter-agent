@@ -162,6 +162,12 @@ pub struct McpConfig {
     /// How long one `tools/call` may take, in milliseconds, before it fails as a timeout. Non-zero;
     /// default `60000`.
     ///
+    /// The same value bounds the whole startup handshake (`McpClient::connect_http`) and the whole
+    /// `tools/list` (`McpHandle::list_openrouter_tools`, all pages), and the MCP HTTP client's read
+    /// timeout is it plus 5 s; `McpClient::shutdown` is not bounded by it (rmcp bounds its session
+    /// `DELETE` at 5 s). One value on purpose: no separate key. It cuts total time, healthy or not:
+    /// a slow but healthy handshake, or a healthy paginated listing that takes longer, fails too.
+    ///
     /// It bounds one call, not a stage. Each `McpTool` absorbs its own first failure and tool calls
     /// run one after another, so on a hung upstream a stage can take up to (granted data tools + 1)
     /// × this before it fails — 7 × 60 s for the six report-fetcher tools (pinned by

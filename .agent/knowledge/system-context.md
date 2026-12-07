@@ -46,7 +46,7 @@ The runtime is partial, not a completed config-only platform. Current wiring and
 |---|---|
 | Language | Rust 2021 |
 | HTTP / async | axum 0.8.9 / tokio 1.52.3 |
-| MCP | rmcp 0.17.0 HTTP client |
+| MCP | rmcp 3.12.1 HTTP client |
 | LLM | async-openai 0.40.3 / OpenRouter |
 | HTTP client | reqwest 0.13.4 |
 | Middleware | tower / tower-http: trace, CORS, compression, timeout, headers, body limit; an **identity layer** (Falcon token → permissions → actor_key) on the prompt routes; a **two-layer `governor` limiter** (global + per-actor), boot-mandatory when the identity layer is on |

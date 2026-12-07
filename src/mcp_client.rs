@@ -43,10 +43,13 @@ use crate::config::McpConfig;
 use anyhow::{Context, Result};
 use async_openai::types::chat::{ChatCompletionTool, FunctionObjectArgs};
 use rmcp::{
-    model::CallToolRequestParams,
-    service::RunningService,
-    transport::{streamable_http_client::StreamableHttpError, StreamableHttpClientTransport},
-    Peer, RoleClient, ServiceError, ServiceExt,
+    model::{CallToolRequestParams, ProtocolVersion},
+    service::{ClientLifecycleMode, RunningService},
+    transport::{
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
+        StreamableHttpClientTransport,
+    },
+    ClientServiceExt, Peer, RoleClient, ServiceError,
 };
 
 /// The most characters of an upstream JSON-RPC error `message` that reach the model.
@@ -94,24 +97,60 @@ impl McpClient {
     /// Returns `Err` if the `initialize` handshake with `url` fails (e.g. the
     /// server is not running or the URL is wrong).
     pub async fn connect_http(url: &str, config: &McpConfig) -> Result<Self> {
-        let transport = StreamableHttpClientTransport::from_uri(url);
+        let transport =
+            StreamableHttpClientTransport::with_client(http_client(config)?, transport_config(url));
 
         // `()` is the unit client handler (we don't service server-initiated
-        // requests). `.serve()` runs the `initialize` handshake.
-        let service = ()
-            .serve(transport)
-            .await
-            .with_context(|| format!("MCP initialize handshake with {url} failed"))?;
+        // requests). The lifecycle runs the handshake: `server/discover` first, the legacy
+        // `initialize` handshake when the server is older than `2026-07-28`.
+        //
+        // The whole handshake is given up after the call timeout. Nothing else bounds it against
+        // a server that keeps the stream alive: rmcp 0.17 sends a priming event and a keep-alive
+        // every 15 s on each request stream, so the read timeout never fires.
+        //
+        // What giving up does NOT do (rmcp 3.12.1, `transport/`; the one place this is written
+        // down — the docs and tests point here): it does not end the two handshake requests the
+        // worker awaits inline. Dropping the half-built service drops the `WorkerTransport`, whose
+        // drop guard cancels the worker's token (`worker.rs` 264); the worker task itself is
+        // spawned (229) and its `JoinHandle` (262) is dropped, not aborted, so it runs on. A
+        // request the main loop tracks (`posts`/`control_posts`, e.g. `notifications/initialized`)
+        // IS ended: each POST watches a child of that token (`streamable_http_client.rs` 787–793)
+        // and so does the loop (1529), which then exits through the session cleanup (1987–2005).
+        // But these two awaits do not watch it:
+        // - `server/discover` never answered: the startup phase awaits the first response inline
+        //   (`streamable_http_client.rs` 1267–1290);
+        // - `server/discover` rejected, then `initialize` never answered: the fallback branch of
+        //   the main loop awaits it inline inside the `StartPost` handler (1647–1718), so the
+        //   loop's `transport_task_ct.cancelled()` arm (1529) is not polled.
+        // So the worker and its connection live until that response ends: at the read timeout
+        // (call + 5 s) for a silent server, never for one that sends keep-alives
+        // (`mcp_error_taint::a_handshake_the_server_never_answers_ends_at_the_call_timeout`).
+        // If such a late fallback `initialize` answer does arrive, the server's session is never
+        // deleted: `send_to_handler(..).await?` (1718) fails with the handler gone and returns
+        // from `run` before the session cleanup (1987–2005). Both callers (`main.rs`, the eval
+        // CLI) exit the process when the handshake fails, which closes everything; a caller that
+        // retries handshakes in the background must not rely on giving up to free anything.
+        let timeout = config.tool_call_timeout();
+        let service =
+            match tokio::time::timeout(timeout, ().serve_with_lifecycle(transport, lifecycle()))
+                .await
+            {
+                Ok(service) => service
+                    .with_context(|| format!("MCP initialize handshake with {url} failed"))?,
+                Err(_) => anyhow::bail!(
+                    "MCP initialize handshake with {url} did not finish within {} ms",
+                    timeout.as_millis()
+                ),
+            };
 
         // Only logs a subset of fiends, avoid display full instruction.
         let (server, version) = service
             .peer()
             .peer_info()
-            .map(|info| {
-                (
-                    info.server_info.name.clone(),
-                    info.server_info.version.clone(),
-                )
+            .and_then(|info| {
+                info.server_info
+                    .as_ref()
+                    .map(|server| (server.name.clone(), server.version.clone()))
             })
             .unwrap_or_else(|| ("unknown".into(), "unknown".into()));
         // The origin only: the path and query of an MCP endpoint may carry a credential.
@@ -156,6 +195,104 @@ impl McpClient {
     }
 }
 
+/// How much longer than one `tools/call` may take a read on an MCP connection may wait for its
+/// next bytes (see [`http_client`]).
+pub(crate) const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
+
+/// The HTTP client of the MCP transport. rmcp's own (`StreamableHttpClientTransport::from_config`)
+/// has no time bound at all. `tools/call`, the handshake and `tools/list` are bounded by the call
+/// timeout above this layer, the session `DELETE` at `shutdown` by rmcp's own 5 s; this client
+/// adds one bound of its own:
+///
+/// - `read_timeout` = `[mcp].tool_call_timeout_ms` + [`READ_TIMEOUT_MARGIN`]. In reqwest 0.13 it
+///   bounds the wait from `send()` to the response headers — its timer is created in
+///   `execute_request` and polled ahead of the in-flight hyper future, so it covers the connect
+///   too (`async_impl/client.rs` 2661–2665, 3082–3088) — and then each wait for the next body
+///   bytes (it restarts after every read; `async_impl/client.rs` `PendingRequest::poll`,
+///   `async_impl/body.rs` `ReadTimeoutBody`). Being longer than the call timeout, it never ends a
+///   request we still wait for. What it is for: a stream on which the server sends nothing — the
+///   standalone notification stream is then cut and reopened; a reconnect of that stream stuck in
+///   a connect that never completes; and a connection a server holds without sending a byte after
+///   its caller has gone. It cannot end a stream that receives
+///   keep-alives (the real server sends one every 15 s on every stream), and it fires only while
+///   the body is being read: rmcp stops reading a request stream once the call is cancelled, so
+///   it does not close that one (see `mcp-client.md`, 卡住的呼叫).
+/// - No total `timeout`: it would cut a healthy stream (the standalone notification stream lives
+///   as long as the session).
+/// - No `connect_timeout`: every connect it could end is already ended by the call timeout (a
+///   request we wait for) or by the read timeout (anything else, the stream reconnects included).
+///
+/// rmcp's own client settings are kept on purpose (rmcp 3.12.1
+/// `transport/common/reqwest/streamable_http_client.rs` 584–631): no idle pooled connections
+/// (`pool_max_idle_per_host(0)`), and only same-origin `307`/`308` redirects followed, at most 10
+/// — a `301`–`303` would turn the POST into a bodyless GET, and a cross-origin redirect would
+/// replay the session id elsewhere ([`same_origin_redirect_policy`]).
+fn http_client(config: &McpConfig) -> Result<reqwest::Client> {
+    let call = config.tool_call_timeout();
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(same_origin_redirect_policy())
+        .read_timeout(call + READ_TIMEOUT_MARGIN)
+        .build()
+        .context("building the MCP HTTP client")
+}
+
+/// rmcp 3.12.1's `same_origin_redirect_policy` (private there), without its `debug` line: only a
+/// same-origin `307` or `308` is followed (they keep the method and body), at most 10 times; any
+/// other redirect is returned to rmcp as the response.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    const MAX_REDIRECTS: usize = 10;
+    reqwest::redirect::Policy::custom(|attempt| {
+        let preserves_body = matches!(
+            attempt.status(),
+            reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|original| original.origin() == attempt.url().origin());
+        if !preserves_body || !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"))
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// The streamable-HTTP transport policy for `url`.
+///
+/// `reinit_on_expired_session` is rmcp's default; it is set here anyway so the behaviour is pinned
+/// in this crate: when the server answers a request on our session with `404` (it restarted, or
+/// expired the session), the transport re-runs the `initialize` handshake once and retries the
+/// request on the new session (`mcp_session_recovery` tests). The rest is rmcp 3.12.1's default
+/// (`transport/streamable_http_client.rs` 2400–2418): at most 16 ordinary POSTs in flight (a POST
+/// that has opened an SSE stream no longer counts), cancellation and reply POSTs run one at a
+/// time, each bounded at 5 s, a session re-handshake bounded at 5 s, SSE reconnects with
+/// exponential backoff from 1 s (or the server's `retry`) and no attempt limit.
+fn transport_config(url: &str) -> StreamableHttpClientTransportConfig {
+    StreamableHttpClientTransportConfig::with_uri(url.to_string()).reinit_on_expired_session(true)
+}
+
+/// `server/discover` first (protocol `2026-07-28`, no session), falling back to the legacy
+/// `initialize` handshake at `2025-11-25` when the server rejects discovery with a correlated
+/// error (the rmcp 0.17 datacenter-mcp answers `422` at once). The server picks the version it
+/// actually speaks in its `initialize` answer.
+///
+/// A discover the server never answers does NOT fall back, although rmcp's `Auto` mode has a 10 s
+/// probe timeout for it: on streamable HTTP the transport worker's startup phase awaits the first
+/// request's response and takes no other message until it ends, so the fallback `initialize` is
+/// never sent (`streamable_http_client.rs` 1267–1290). The handshake bound in
+/// [`McpClient::connect_http`] (the call timeout) ends it — and says what it leaves running
+/// (`mcp_error_taint::a_server_discover_never_answered_ends_the_handshake_at_the_call_timeout_without_fallback`).
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::LATEST],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
 impl McpHandle {
     /// List the server's tools and convert each into an async-openai
     /// [`ChatCompletionTool`].
@@ -169,10 +306,19 @@ impl McpHandle {
     /// Returns `Err` if the `tools/list` request fails or a returned schema
     /// cannot be turned into a function object.
     pub async fn list_openrouter_tools(&self) -> Result<Vec<ChatCompletionTool>> {
-        let tools = self
-            .peer
-            .list_all_tools()
+        // The whole listing (every page) is given up after the call timeout: a server that keeps
+        // the stream alive with keep-alives is not ended by the read timeout. Dropping the future
+        // drops rmcp's `list_tools` request, whose `AbandonedRequestGuard` sends
+        // `notifications/cancelled`; the worker then releases the request's stream as it does for
+        // an abandoned `tools/call` (see `mcp-client.md`, 卡住的呼叫).
+        let tools = tokio::time::timeout(self.tool_call_timeout, self.peer.list_all_tools())
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "listing tools from the MCP server did not finish within {} ms",
+                    self.tool_call_timeout.as_millis()
+                )
+            })?
             .context("listing tools from the MCP server")?;
 
         tools
@@ -207,12 +353,15 @@ impl McpHandle {
         name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolCallError> {
-        let params = CallToolRequestParams {
-            meta: None,
-            name: name.to_string().into(),
-            arguments: Some(args),
-            task: None,
-        };
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
+        // Dropping `call_tool`'s future when the timeout fires is what frees the handle: rmcp's
+        // `call_tool` sends `notifications/cancelled` for an abandoned request, and the
+        // streamable-HTTP worker then closes that request's POST at once if it is still waiting
+        // for its headers. An SSE response stream it releases only when that cancellation POST
+        // has finished — answered, or after rmcp's 5 s control timeout, one at a time — so a
+        // server that stalls both keeps those streams open meanwhile (`mcp_error_taint::
+        // stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`).
+        // `Peer::send_request` has no such guard — do not switch to it.
         let result =
             match tokio::time::timeout(self.tool_call_timeout, self.peer.call_tool(params)).await {
                 Ok(Ok(result)) => result,
@@ -250,8 +399,8 @@ pub enum ToolFailureKind {
     /// The request could not be delivered: the connection was refused, the transport reported an
     /// I/O error before a response, or the client's own transport was closed.
     ///
-    /// Not every lost connection is this: on rmcp 0.17 a server that reads the request and then
-    /// closes the socket without answering ends up [`Unclassified`](Self::Unclassified).
+    /// Not every lost connection is this: a server that reads the request and then closes the
+    /// socket without answering ends up [`Unclassified`](Self::Unclassified).
     Unreachable,
     /// The call did not complete within the tool-call timeout.
     Timeout,
@@ -260,9 +409,20 @@ pub enum ToolFailureKind {
         /// The JSON-RPC error code.
         code: i32,
     },
-    /// Anything this module cannot classify more precisely (e.g. an HTTP error status with a
-    /// `text/plain` body, which rmcp 0.17 reports only as an unexpected content type; a forgotten
-    /// session's `404` lands here too, because rmcp 0.17 does not expose the status). The conservative default: never more specific than the evidence.
+    /// The server no longer knew our session (`404`) and the transport could not re-establish
+    /// it: the re-handshake failed or timed out, or the retried request was refused again.
+    SessionLost,
+    /// The server refused the request's credentials (`401`/`403` with a `WWW-Authenticate`
+    /// challenge).
+    Unauthorized,
+    /// The server answered with this HTTP error status (`429` or `5xx`) and no JSON-RPC error.
+    ServerStatus {
+        /// The HTTP status code.
+        status: u16,
+    },
+    /// Anything this module cannot classify more precisely (e.g. a body that is not JSON-RPC, a
+    /// `401` without a challenge, a connection closed before any answer). The conservative
+    /// default: never more specific than the evidence.
     Unclassified,
 }
 
@@ -632,13 +792,17 @@ impl ToolCallError {
             ToolFailureKind::Unreachable => "the data server could not be reached",
             ToolFailureKind::Timeout => "the data server did not answer in time",
             ToolFailureKind::Protocol { .. } => "the data server reported an error",
+            ToolFailureKind::SessionLost => "the data server lost the session",
+            ToolFailureKind::Unauthorized => "the data server refused the credentials",
+            ToolFailureKind::ServerStatus { .. } => "the data server failed with an error status",
             ToolFailureKind::Unclassified => "the data server returned an unusable response",
         }
     }
 
     /// The tool message for the model: a fixed sentence per kind. The only runtime text in it is
-    /// `tool`, the ref id, and — for [`ToolFailureKind::Protocol`] — the JSON-RPC code and the
-    /// sanitised, truncated [`UpstreamMessage`]. Only `-32602` (invalid params) tells the model
+    /// `tool`, the ref id, the status of a [`ToolFailureKind::ServerStatus`], and — for
+    /// [`ToolFailureKind::Protocol`] — the JSON-RPC code and the sanitised, truncated
+    /// [`UpstreamMessage`]. Only `-32602` (invalid params) tells the model
     /// its arguments were wrong; any other code gets a neutral sentence.
     pub fn model_text(&self, tool: &str) -> String {
         let ref_id = &self.ref_id;
@@ -655,6 +819,20 @@ impl ToolCallError {
             ToolFailureKind::Unclassified => {
                 retry_same("the data server returned an unusable response")
             }
+            ToolFailureKind::SessionLost => {
+                retry_same("the data server lost the session and it could not be re-established")
+            }
+            // A retry cannot fix refused credentials: no "call once more" here.
+            ToolFailureKind::Unauthorized => format!(
+                "the data server refused the credentials of this agent, so this call returned NO \
+                 data and nothing was recorded (error ref {ref_id}). Calling `{tool}` again will \
+                 not help: this data is unavailable for now, so do NOT invent or estimate the \
+                 missing figures — call the other granted tools, then state plainly which data \
+                 could not be retrieved."
+            ),
+            ToolFailureKind::ServerStatus { status } => retry_same(&format!(
+                "the data server failed with error status {status}"
+            )),
             ToolFailureKind::Protocol { code } => {
                 // A message that is empty once sanitised (or only spaces) says nothing: no clause.
                 let server_says = match &self.upstream {
@@ -691,10 +869,13 @@ impl ToolCallError {
 /// Reduce an rmcp error to a [`ToolCallError`], logging the original once.
 ///
 /// This is the only place that looks inside rmcp's error types, so the rmcp upgrade changes this
-/// function and nothing else. Anything not recognised is [`ToolFailureKind::Unclassified`].
+/// function (and [`log_detail_of`]) and nothing else. Anything not recognised is
+/// [`ToolFailureKind::Unclassified`].
 fn classify(tool: &str, err: &ServiceError) -> ToolCallError {
-    let mut detail = error_chain(err);
     let (kind, upstream) = match err {
+        ServiceError::McpError(data) if is_rmcp_session_notice(data) => {
+            (ToolFailureKind::SessionLost, None)
+        }
         ServiceError::McpError(data) => (
             ToolFailureKind::Protocol { code: data.code.0 },
             Some(UpstreamMessage::from_protocol_error(data)),
@@ -702,16 +883,7 @@ fn classify(tool: &str, err: &ServiceError) -> ToolCallError {
         ServiceError::Timeout { .. } => (ToolFailureKind::Timeout, None),
         ServiceError::TransportClosed => (ToolFailureKind::Unreachable, None),
         ServiceError::TransportSend(transport) => {
-            let http_error = transport
-                .error
-                .downcast_ref::<StreamableHttpError<reqwest::Error>>();
-            // `TransportSend` and `StreamableHttpError::Client` declare no `source()`, so the
-            // chain above stops at reqwest's own message; walk reqwest's chain for the root cause
-            // (refused, DNS, TLS, reset), which is what the log line is for.
-            if let Some(StreamableHttpError::Client(e)) = http_error {
-                append_sources(&mut detail, e);
-            }
-            let kind = match http_error {
+            let kind = match http_error(transport) {
                 // A timeout first: reqwest flags a timed-out connect as both.
                 Some(StreamableHttpError::Client(e)) if e.is_timeout() => ToolFailureKind::Timeout,
                 Some(StreamableHttpError::Client(e)) if e.is_connect() => {
@@ -720,13 +892,153 @@ fn classify(tool: &str, err: &ServiceError) -> ToolCallError {
                 Some(StreamableHttpError::Io(_) | StreamableHttpError::TransportChannelClosed) => {
                     ToolFailureKind::Unreachable
                 }
+                Some(
+                    StreamableHttpError::SessionExpired
+                    | StreamableHttpError::SessionRecoveryTimeout
+                    | StreamableHttpError::ReinitializationFailed(_),
+                ) => ToolFailureKind::SessionLost,
+                Some(
+                    StreamableHttpError::AuthRequired(_)
+                    | StreamableHttpError::InsufficientScope(_),
+                ) => ToolFailureKind::Unauthorized,
+                Some(StreamableHttpError::HttpStatus(status)) => ToolFailureKind::ServerStatus {
+                    status: status.status,
+                },
                 _ => ToolFailureKind::Unclassified,
             };
             (kind, None)
         }
         _ => (ToolFailureKind::Unclassified, None),
     };
-    fail(tool, kind, upstream, &detail)
+    fail(tool, kind, upstream, &log_detail_of(err))
+}
+
+/// The streamable-HTTP error inside a transport error, if that is what it is.
+fn http_error(
+    transport: &rmcp::transport::DynamicTransportError,
+) -> Option<&StreamableHttpError<reqwest::Error>> {
+    transport
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+}
+
+/// The two JSON-RPC errors rmcp 3.12's streamable-HTTP worker synthesises for a caller whose
+/// request was lost with the session (`streamable_http_client.rs`: the SSE stream of an in-flight
+/// request ended with a `404`, or the session was re-initialised before the answer arrived).
+/// They are rmcp's words, not the server's, and say "HTTP": they become
+/// [`ToolFailureKind::SessionLost`] with no [`UpstreamMessage`]. A server sending exactly these
+/// words (code `-32603`, no `data`) is classified the same way, which only makes its error less
+/// specific.
+fn is_rmcp_session_notice(data: &rmcp::ErrorData) -> bool {
+    const NOTICES: [&str; 2] = [
+        "Session expired (HTTP 404)",
+        "streamable HTTP session was re-initialized before the response arrived",
+    ];
+    data.code == rmcp::model::ErrorCode::INTERNAL_ERROR
+        && data.data.is_none()
+        && NOTICES.contains(&data.message.as_ref())
+}
+
+/// The text logged for `err`, before redaction and escaping. An **allow-list**: only the rmcp
+/// errors audited (rmcp 3.12.1, variant by variant) to carry no text the *server* wrote log their
+/// `source()` chain (plus reqwest's own chain: `StreamableHttpError::Client` declares no
+/// `source()`, so the root cause — refused, DNS, TLS, reset — would otherwise be lost). Every
+/// other variant, and any variant a later rmcp adds, logs a fixed description, keeping a status
+/// or code rmcp exposes as a number. A server echoing the request's path or query into a body or
+/// header would otherwise put the endpoint's secrets into our log, and [`redact_urls`] only
+/// recognises `scheme://…`.
+///
+/// `ServiceError` (`rmcp::service`):
+/// - chain logged: `McpError` (the JSON-RPC error the server sent: `message` and `data` are
+///   logged *by design*, redacted, escaped and capped like every detail), `Timeout { timeout }`,
+///   `TransportClosed`, `UnexpectedResponse`, `SubscriptionLagged { capacity }`,
+///   `InputRequiredRoundsExceeded { max_rounds }`, `ListPaginationExceeded { max_pages }` —
+///   fixed words and numbers;
+/// - `TransportSend` is decided by [`transport_log_detail`];
+/// - everything else falls to the default arm, a fixed description: `Cancelled { reason }` (the
+///   reason comes from the server's `notifications/cancelled`) and any variant a later rmcp adds.
+fn log_detail_of(err: &ServiceError) -> String {
+    match err {
+        ServiceError::McpError(_)
+        | ServiceError::Timeout { .. }
+        | ServiceError::TransportClosed
+        | ServiceError::UnexpectedResponse
+        | ServiceError::SubscriptionLagged { .. }
+        | ServiceError::InputRequiredRoundsExceeded { .. }
+        | ServiceError::ListPaginationExceeded { .. } => error_chain(err),
+        ServiceError::TransportSend(transport) => {
+            format!("Transport send error: {}", transport_log_detail(transport))
+        }
+        // `Cancelled { reason }` and anything rmcp adds.
+        _ => "rmcp error not audited as free of server text (text withheld)".to_string(),
+    }
+}
+
+/// [`log_detail_of`] for a transport error. `StreamableHttpError` (rmcp 3.12.1,
+/// `transport/streamable_http_client.rs` 215–268, built in
+/// `transport/common/reqwest/streamable_http_client.rs`):
+/// - chain logged — no server text: `Sse` (sse-stream's parse errors are fixed words, its `Body`
+///   wraps a reqwest body error), `Io`, `Client` (reqwest: its URL is redacted, its sources are
+///   hyper's fixed words), `HttpStatus` (displays only `HTTP <status>`; `Retry-After` is not in
+///   its `Display`), `UnexpectedEndOfStream`, `ResponseBodyTooLarge { max_size }`,
+///   `ServerDoesNotSupportSse`, `ServerDoesNotSupportDeleteSession`, `TransportChannelClosed`,
+///   `MissingSessionIdInResponse`, `ReservedHeaderConflict` (a header name from our own
+///   config), `SessionExpired`, `SessionRecoveryTimeout`, `ControlRequestTimeout`;
+/// - withheld — server text: `UnexpectedServerResponse` (a response body; its leading
+///   `HTTP <status>` is kept), `UnexpectedContentType` (the `Content-Type` header),
+///   `AuthRequired` and `InsufficientScope` (the `WWW-Authenticate` challenge),
+///   `ReinitializationFailed` (the server's JSON-RPC message; its code is kept);
+/// - everything else falls to the default arm, a fixed description: `Deserialize` (serde_json
+///   quotes unknown variants and fields from the body), `TokioJoinError` (a panic message), the
+///   `auth` feature's `Auth` (not compiled here), and any variant a later rmcp adds; a transport
+///   error of another type gets its own fixed description.
+fn transport_log_detail(transport: &rmcp::transport::DynamicTransportError) -> String {
+    let Some(http) = http_error(transport) else {
+        return "transport error of an unexpected type (text withheld)".to_string();
+    };
+    match http {
+        StreamableHttpError::Client(e) => {
+            let mut detail = error_chain(http);
+            append_sources(&mut detail, e);
+            detail
+        }
+        StreamableHttpError::Sse(_)
+        | StreamableHttpError::Io(_)
+        | StreamableHttpError::HttpStatus(_)
+        | StreamableHttpError::UnexpectedEndOfStream
+        | StreamableHttpError::ResponseBodyTooLarge { .. }
+        | StreamableHttpError::ServerDoesNotSupportSse
+        | StreamableHttpError::ServerDoesNotSupportDeleteSession
+        | StreamableHttpError::TransportChannelClosed
+        | StreamableHttpError::MissingSessionIdInResponse
+        | StreamableHttpError::ReservedHeaderConflict(_)
+        | StreamableHttpError::SessionExpired
+        | StreamableHttpError::SessionRecoveryTimeout
+        | StreamableHttpError::ControlRequestTimeout => error_chain(http),
+        StreamableHttpError::UnexpectedServerResponse(text) => {
+            static STATUS: OnceLock<regex::Regex> = OnceLock::new();
+            let status = STATUS
+                .get_or_init(|| regex::Regex::new(r"^HTTP \d{3}").expect("status pattern is valid"))
+                .find(text)
+                .map_or("unexpected server response", |m| m.as_str());
+            format!("{status} (server text withheld)")
+        }
+        StreamableHttpError::UnexpectedContentType(_) => {
+            "unexpected content type (server text withheld)".to_string()
+        }
+        StreamableHttpError::AuthRequired(_) => {
+            "authorization required (challenge withheld)".to_string()
+        }
+        StreamableHttpError::InsufficientScope(_) => {
+            "insufficient scope (challenge withheld)".to_string()
+        }
+        StreamableHttpError::ReinitializationFailed(error) => format!(
+            "session re-initialization failed with JSON-RPC error {} (server text withheld)",
+            error.code.0
+        ),
+        // `Deserialize`, `TokioJoinError`, the `auth` feature's `Auth`, anything rmcp adds.
+        _ => "transport error not audited as free of server text (text withheld)".to_string(),
+    }
 }
 
 /// Build the [`ToolCallError`] and write the one log line about it.
@@ -1157,6 +1469,12 @@ mod tests {
             (ToolFailureKind::Unreachable, "could not be reached"),
             (ToolFailureKind::Timeout, "did not answer in time"),
             (ToolFailureKind::Unclassified, "unusable response"),
+            (ToolFailureKind::SessionLost, "lost the session"),
+            (ToolFailureKind::Unauthorized, "refused the credentials"),
+            (
+                ToolFailureKind::ServerStatus { status: 503 },
+                "error status 503",
+            ),
             (
                 ToolFailureKind::Protocol { code: -32603 },
                 "reported an error",
@@ -1231,8 +1549,34 @@ mod tests {
         .await
     }
 
-    /// A refused connect (`is_connect`, not `is_timeout`) is `Unreachable`. Deterministic: the
-    /// port was bound and released, so nothing listens on it.
+    /// A connect that times out is flagged by reqwest as both a connect error and a timeout; it is
+    /// a `Timeout` (the order of the two arms in `classify`). Driven offline by
+    /// [`ConnectBlackHole`](crate::test_support::ConnectBlackHole): a listener whose accept queue
+    /// is full leaves a further connect unanswered.
+    #[tokio::test]
+    async fn a_reqwest_connect_timeout_is_timeout() {
+        bounded(async {
+            let hole = crate::test_support::ConnectBlackHole::open().await;
+            let addr = hole.addr;
+            let reqwest_error = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(300))
+                .build()
+                .expect("client")
+                .post(format!("http://{addr}/mcp"))
+                .send()
+                .await
+                .expect_err("the connect is never answered");
+            assert!(
+                reqwest_error.is_connect() && reqwest_error.is_timeout(),
+                "precondition: {reqwest_error:?}"
+            );
+            let err = transport_error(StreamableHttpError::Client(reqwest_error));
+            assert_eq!(classify("t", &err).kind(), ToolFailureKind::Timeout);
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn a_refused_reqwest_connect_is_unreachable() {
         bounded(async {
@@ -1289,6 +1633,35 @@ mod tests {
         .await
     }
 
+    /// The lifecycle is `Auto`: `server/discover` first; a legacy server (here the fake, which
+    /// answers it as the rmcp 0.17 datacenter-mcp does: `422`, "expect initialize request") gets
+    /// the `initialize` handshake at `2025-11-25`, and the client works. The plain `initialize`
+    /// lifecycle would send no `server/discover`.
+    #[tokio::test]
+    async fn connect_probes_server_discover_then_falls_back_to_the_initialize_handshake() {
+        bounded(async {
+            use crate::test_support::{FakeMcpHttp, FakeMcpUrlShape};
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["bill_revenue"]).await;
+            let started = std::time::Instant::now();
+            let client = McpClient::connect_http(&fake.url, &McpConfig::default())
+                .await
+                .expect("handshake");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the fallback follows the rejection at once, not rmcp's 10 s probe timeout"
+            );
+            assert_eq!(fake.discovers(), 1, "probed with server/discover");
+            assert_eq!(fake.initializes(), 1, "then the legacy handshake");
+            assert_eq!(fake.init_protocol_version().as_deref(), Some("2025-11-25"));
+            client
+                .handle()
+                .call_tool_text("bill_revenue", serde_json::Map::new())
+                .await
+                .expect("the client works after the fallback");
+        })
+        .await
+    }
+
     #[test]
     fn only_invalid_params_tells_the_model_to_correct_its_arguments() {
         let invalid = classify("t", &protocol_error_with_code(-32602, "unknown field `x`"));
@@ -1309,8 +1682,9 @@ mod tests {
         }
     }
 
-    /// rmcp 0.17's `ServiceError` declares no `source()`, so today the walk in `error_chain` only
-    /// matters through `append_sources`; this pins it for an upgrade that adds `#[source]`.
+    /// rmcp 3.12's `ServiceError::TransportSend` declares `#[source]` (0.17's did not), and
+    /// `StreamableHttpError` chains `#[from]`/`#[source]` errors below it; `error_chain` walks them
+    /// and drops a source whose text its parent already printed.
     #[test]
     fn the_error_chain_walks_every_source_and_skips_repeated_text() {
         #[derive(Debug)]
@@ -1335,57 +1709,397 @@ mod tests {
         );
     }
 
+    /// Every arm of `classify`, against rmcp 3.12's own error values. `upstream` is whether the
+    /// error keeps an [`UpstreamMessage`]: only a JSON-RPC error the *server* sent does — the two
+    /// errors rmcp synthesises locally as `-32603` JSON-RPC errors do not.
     #[test]
     fn each_rmcp_error_arm_maps_to_its_kind() {
-        let cases: Vec<(ServiceError, ToolFailureKind)> = vec![
+        use rmcp::transport::streamable_http_client::{
+            AuthRequiredError, HttpStatusError, InsufficientScopeError,
+        };
+        let cases: Vec<(ServiceError, ToolFailureKind, bool)> = vec![
             (
                 ServiceError::Timeout {
                     timeout: Duration::from_secs(1),
                 },
                 ToolFailureKind::Timeout,
+                false,
             ),
-            (ServiceError::TransportClosed, ToolFailureKind::Unreachable),
+            (
+                ServiceError::TransportClosed,
+                ToolFailureKind::Unreachable,
+                false,
+            ),
             (
                 transport_error(StreamableHttpError::Io(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "reset by peer",
                 ))),
                 ToolFailureKind::Unreachable,
+                false,
             ),
             (
                 transport_error(StreamableHttpError::TransportChannelClosed),
                 ToolFailureKind::Unreachable,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::SessionExpired),
+                ToolFailureKind::SessionLost,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::SessionRecoveryTimeout),
+                ToolFailureKind::SessionLost,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::ReinitializationFailed(
+                    rmcp::ErrorData::internal_error("no", None),
+                )),
+                ToolFailureKind::SessionLost,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::HttpStatus(HttpStatusError::new(
+                    503,
+                    Some("5".into()),
+                ))),
+                ToolFailureKind::ServerStatus { status: 503 },
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::HttpStatus(HttpStatusError::new(
+                    429, None,
+                ))),
+                ToolFailureKind::ServerStatus { status: 429 },
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+                    "Bearer realm=\"r\"".into(),
+                ))),
+                ToolFailureKind::Unauthorized,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::InsufficientScope(
+                    InsufficientScopeError::new("Bearer scope=\"s\"".into(), Some("s".into())),
+                )),
+                ToolFailureKind::Unauthorized,
+                false,
+            ),
+            // A 401 without a challenge: rmcp keeps the status only inside a string.
+            (
+                transport_error(StreamableHttpError::UnexpectedServerResponse(
+                    "HTTP 401 Unauthorized: go away".into(),
+                )),
+                ToolFailureKind::Unclassified,
+                false,
             ),
             (
                 transport_error(StreamableHttpError::UnexpectedContentType(Some(
                     "text/plain".into(),
                 ))),
                 ToolFailureKind::Unclassified,
+                false,
+            ),
+            (
+                transport_error(StreamableHttpError::UnexpectedEndOfStream),
+                ToolFailureKind::Unclassified,
+                false,
             ),
             (
                 ServiceError::UnexpectedResponse,
                 ToolFailureKind::Unclassified,
+                false,
             ),
             (
                 ServiceError::Cancelled { reason: None },
                 ToolFailureKind::Unclassified,
+                false,
             ),
             (
                 protocol_error_with_code(-32603, "m"),
                 ToolFailureKind::Protocol { code: -32603 },
+                true,
+            ),
+            // What rmcp's streamable-HTTP worker sends the caller, as a JSON-RPC error, when the
+            // SSE stream of an in-flight request ends with a 404, or the session is re-initialised
+            // before the answer arrived. Not the server's words: no upstream message.
+            (
+                protocol_error_with_code(-32603, "Session expired (HTTP 404)"),
+                ToolFailureKind::SessionLost,
+                false,
+            ),
+            (
+                protocol_error_with_code(
+                    -32603,
+                    "streamable HTTP session was re-initialized before the response arrived",
+                ),
+                ToolFailureKind::SessionLost,
+                false,
+            ),
+            // The same words with another code, or with `data`, are the server's own.
+            (
+                protocol_error_with_code(-32602, "Session expired (HTTP 404)"),
+                ToolFailureKind::Protocol { code: -32602 },
+                true,
+            ),
+            (
+                ServiceError::McpError(rmcp::ErrorData::internal_error(
+                    "Session expired (HTTP 404)",
+                    Some(serde_json::json!({"x": 1})),
+                )),
+                ToolFailureKind::Protocol { code: -32603 },
+                true,
             ),
         ];
-        for (err, expected) in cases {
+        for (err, expected, upstream) in cases {
             let label = err.to_string();
             let classified = classify("t", &err);
             assert_eq!(classified.kind(), expected, "{label}");
-            // An upstream message exists for a JSON-RPC error and for nothing else.
-            assert_eq!(
-                classified.upstream.is_some(),
-                matches!(err, ServiceError::McpError(_)),
-                "{label}"
-            );
+            assert_eq!(classified.upstream.is_some(), upstream, "{label}");
         }
+    }
+
+    /// Text the *server* wrote that rmcp carries inside a transport error — a non-JSON-RPC body,
+    /// a `WWW-Authenticate` challenge, the message of a failed re-handshake — is not copied into
+    /// the log line: a server echoing the request path or query there would put the endpoint's
+    /// secrets into our log, and `redact_urls` only catches `scheme://…`. The HTTP status that
+    /// leads such a body stays.
+    /// C1. Every rmcp 3.12.1 error value we can construct — each `StreamableHttpError` variant
+    /// inside a `TransportSend`, each other `ServiceError` variant, and a transport error of
+    /// another type — with a marker in every position the server controls: `log_detail_of`
+    /// never carries the marker, and the allow-listed variants still carry their own words (a
+    /// refused connect still says `refused`). rmcp's enums are `#[non_exhaustive]`, so a
+    /// variant added by a later rmcp cannot be listed here; it falls to the default arm, which
+    /// `Deserialize`, `TokioJoinError` and `Cancelled` exercise.
+    #[tokio::test]
+    async fn no_rmcp_error_value_puts_server_text_into_the_log_detail() {
+        use rmcp::transport::streamable_http_client::{
+            AuthRequiredError, HttpStatusError, InsufficientScopeError, SseError,
+        };
+        const M: &str = "SRVMARK/p4th/mcp?token=t0kmark";
+        let leaks = |detail: &str| detail.contains("SRVMARK") || detail.contains("t0kmark");
+
+        let refused = bounded(async {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind")
+                .local_addr()
+                .expect("addr");
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client")
+                .post(format!("http://{addr}/mcp"))
+                .send()
+                .await
+                .expect_err("nothing listens")
+        })
+        .await;
+        let join_error = tokio::spawn(async move { panic!("{M}") })
+            .await
+            .expect_err("the task panicked");
+        #[derive(Debug, serde::Deserialize)]
+        enum Shape {
+            #[allow(dead_code)]
+            Known,
+        }
+        let serde_error =
+            serde_json::from_str::<Shape>(&format!("\"{M}\"")).expect_err("unknown variant");
+        assert!(serde_error.to_string().contains("SRVMARK"), "precondition");
+
+        // (error, words the logged detail must keep). A `None` means the variant is withheld.
+        let allowed: Vec<(ServiceError, &str)> = vec![
+            (
+                transport_error(StreamableHttpError::Client(refused)),
+                "refused",
+            ),
+            (
+                transport_error(StreamableHttpError::Sse(SseError::InvalidLine)),
+                "invalid line",
+            ),
+            (
+                transport_error(StreamableHttpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset by peer",
+                ))),
+                "reset by peer",
+            ),
+            (
+                // `Retry-After` is the server's text; only the status is displayed.
+                transport_error(StreamableHttpError::HttpStatus(HttpStatusError::new(
+                    503,
+                    Some(M.to_string()),
+                ))),
+                "HTTP 503",
+            ),
+            (
+                transport_error(StreamableHttpError::UnexpectedEndOfStream),
+                "unexpected end of stream",
+            ),
+            (
+                transport_error(StreamableHttpError::ResponseBodyTooLarge { max_size: 4096 }),
+                "4096",
+            ),
+            (
+                transport_error(StreamableHttpError::ServerDoesNotSupportSse),
+                "does not support SSE",
+            ),
+            (
+                transport_error(StreamableHttpError::ServerDoesNotSupportDeleteSession),
+                "delete session",
+            ),
+            (
+                transport_error(StreamableHttpError::TransportChannelClosed),
+                "channel closed",
+            ),
+            (
+                transport_error(StreamableHttpError::MissingSessionIdInResponse),
+                "Missing session id",
+            ),
+            (
+                transport_error(StreamableHttpError::ReservedHeaderConflict(
+                    "mcp-session-id".to_string(),
+                )),
+                "mcp-session-id",
+            ),
+            (
+                transport_error(StreamableHttpError::SessionExpired),
+                "Session expired",
+            ),
+            (
+                transport_error(StreamableHttpError::SessionRecoveryTimeout),
+                "recovery timed out",
+            ),
+            (
+                transport_error(StreamableHttpError::ControlRequestTimeout),
+                "Control POST timed out",
+            ),
+            (
+                ServiceError::Timeout {
+                    timeout: Duration::from_secs(3),
+                },
+                "request timeout",
+            ),
+            (ServiceError::TransportClosed, "Transport closed"),
+            (ServiceError::UnexpectedResponse, "Unexpected response type"),
+            (ServiceError::SubscriptionLagged { capacity: 7 }, "7"),
+            (
+                ServiceError::InputRequiredRoundsExceeded { max_rounds: 5 },
+                "5 MRTR rounds",
+            ),
+            (
+                ServiceError::ListPaginationExceeded { max_pages: 9 },
+                "9 pages",
+            ),
+        ];
+        for (err, kept) in &allowed {
+            let detail = log_detail_of(err);
+            assert!(!leaks(&detail), "{detail}");
+            assert!(detail.contains(kept), "`{kept}` missing: {detail}");
+            assert!(!detail.contains("withheld"), "allow-listed: {detail}");
+        }
+
+        let (sender, receiver) =
+            futures::channel::mpsc::channel::<rmcp::model::ClientJsonRpcMessage>(0);
+        drop(receiver);
+        let mut sender = sender;
+        let send_error = sender
+            .try_send(rmcp::model::ClientJsonRpcMessage::notification(
+                rmcp::model::ClientNotification::InitializedNotification(Default::default()),
+            ))
+            .expect_err("the receiver is gone")
+            .into_send_error();
+        type OtherTransport = rmcp::transport::sink_stream::SinkStreamTransport<
+            futures::channel::mpsc::Sender<rmcp::model::ClientJsonRpcMessage>,
+            futures::stream::Empty<rmcp::model::ServerJsonRpcMessage>,
+        >;
+        let other_transport =
+            ServiceError::TransportSend(rmcp::transport::DynamicTransportError::new::<
+                OtherTransport,
+                RoleClient,
+            >(send_error));
+
+        let withheld: Vec<(ServiceError, &str)> = vec![
+            (
+                transport_error(StreamableHttpError::UnexpectedServerResponse(
+                    format!("HTTP 418 I'm a teapot: {M}").into(),
+                )),
+                "HTTP 418",
+            ),
+            (
+                transport_error(StreamableHttpError::UnexpectedServerResponse(
+                    format!("could not parse JSON response as ServerJsonRpcMessage: {M}").into(),
+                )),
+                "unexpected server response",
+            ),
+            (
+                transport_error(StreamableHttpError::UnexpectedContentType(Some(format!(
+                    "text/html; p={M}"
+                )))),
+                "unexpected content type",
+            ),
+            (
+                transport_error(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+                    format!("Bearer realm=\"{M}\""),
+                ))),
+                "authorization required",
+            ),
+            (
+                transport_error(StreamableHttpError::InsufficientScope(
+                    InsufficientScopeError::new(format!("Bearer scope=\"{M}\""), None),
+                )),
+                "insufficient scope",
+            ),
+            (
+                transport_error(StreamableHttpError::ReinitializationFailed(
+                    rmcp::ErrorData::new(
+                        rmcp::model::ErrorCode(-32001),
+                        M.to_string(),
+                        Some(serde_json::json!({ "detail": M })),
+                    ),
+                )),
+                "-32001",
+            ),
+            (
+                transport_error(StreamableHttpError::Deserialize(serde_error)),
+                "not audited",
+            ),
+            (
+                transport_error(StreamableHttpError::TokioJoinError(join_error)),
+                "not audited",
+            ),
+            (
+                ServiceError::Cancelled {
+                    reason: Some(M.to_string()),
+                },
+                "not audited",
+            ),
+            (other_transport, "unexpected type"),
+        ];
+        for (err, kept) in &withheld {
+            // Precondition: rmcp's own rendering of the value carries the marker (except where
+            // the value has no server text slot to show).
+            let detail = log_detail_of(err);
+            assert!(!leaks(&detail), "{detail}");
+            assert!(detail.contains(kept), "`{kept}` missing: {detail}");
+            assert!(detail.contains("withheld"), "{detail}");
+        }
+        // Precondition: the values really carry the marker where rmcp renders them.
+        for (err, _) in withheld.iter().take(9) {
+            assert!(leaks(&error_chain(err)), "no marker to withhold: {err}");
+        }
+
+        // `McpError` is the server's JSON-RPC error: logged by design (then redacted, escaped
+        // and capped by `log_detail`).
+        let mcp = ServiceError::McpError(rmcp::ErrorData::new(
+            rmcp::model::ErrorCode(-32000),
+            "database is down".to_string(),
+            None,
+        ));
+        assert!(log_detail_of(&mcp).contains("database is down"));
     }
 
     #[test]
@@ -1443,7 +2157,8 @@ mod tests {
                 reqwest_error,
             )));
             let classified = classify("bill_revenue", &err);
-            let log_line = redact_urls(&error_chain(&err));
+            let log_line = log_detail(&log_detail_of(&err));
+            assert!(log_line.contains("[redacted-url]"), "{log_line}");
             assert!(!log_line.contains("pathsecret"), "{log_line}");
             assert!(!log_line.contains("tokensecret"), "{log_line}");
             for rendered in [
@@ -1508,6 +2223,9 @@ mod tests {
             ToolFailureKind::Unreachable,
             ToolFailureKind::Timeout,
             ToolFailureKind::Unclassified,
+            ToolFailureKind::SessionLost,
+            ToolFailureKind::Unauthorized,
+            ToolFailureKind::ServerStatus { status: 502 },
             ToolFailureKind::Protocol { code: -32602 },
         ] {
             let err = ToolCallError::new(kind, None);
@@ -1575,6 +2293,23 @@ mod tests {
                 retry("the data server returned an unusable response"),
             ),
             (
+                ToolCallError::new(ToolFailureKind::SessionLost, None),
+                retry("the data server lost the session and it could not be re-established"),
+            ),
+            (
+                ToolCallError::new(ToolFailureKind::Unauthorized, None),
+                "the data server refused the credentials of this agent, so this call returned NO \
+                 data and nothing was recorded (error ref REF). Calling `bill_revenue` again will \
+                 not help: this data is unavailable for now, so do NOT invent or estimate the \
+                 missing figures — call the other granted tools, then state plainly which data \
+                 could not be retrieved."
+                    .to_string(),
+            ),
+            (
+                ToolCallError::new(ToolFailureKind::ServerStatus { status: 503 }, None),
+                retry("the data server failed with error status 503"),
+            ),
+            (
                 classify("t", &protocol_error_with_code(-32602, "unknown field `x`")),
                 invalid(" The server's message: \"unknown field `x`\"."),
             ),
@@ -1595,6 +2330,51 @@ mod tests {
             let golden = golden.replace("REF", err.ref_id().as_str());
             assert_eq!(err.model_text("bill_revenue"), golden, "{err:?}");
         }
+    }
+
+    /// The static summaries, verbatim (they reach the HTTP response and audit through `McpTool`'s
+    /// fatal error), and each one distinct.
+    #[test]
+    fn every_kind_has_its_own_static_summary() {
+        let cases = [
+            (
+                ToolFailureKind::Unreachable,
+                "the data server could not be reached",
+            ),
+            (
+                ToolFailureKind::Timeout,
+                "the data server did not answer in time",
+            ),
+            (
+                ToolFailureKind::Protocol { code: -32603 },
+                "the data server reported an error",
+            ),
+            (
+                ToolFailureKind::SessionLost,
+                "the data server lost the session",
+            ),
+            (
+                ToolFailureKind::Unauthorized,
+                "the data server refused the credentials",
+            ),
+            (
+                ToolFailureKind::ServerStatus { status: 500 },
+                "the data server failed with an error status",
+            ),
+            (
+                ToolFailureKind::Unclassified,
+                "the data server returned an unusable response",
+            ),
+        ];
+        for (kind, summary) in cases {
+            assert_eq!(
+                ToolCallError::new(kind, None).summary(),
+                summary,
+                "{kind:?}"
+            );
+        }
+        let distinct: std::collections::HashSet<_> = cases.iter().map(|(_, s)| *s).collect();
+        assert_eq!(distinct.len(), cases.len());
     }
 
     #[test]

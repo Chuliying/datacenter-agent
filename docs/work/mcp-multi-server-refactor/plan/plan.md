@@ -121,7 +121,7 @@
 
 ### T02 | rmcp-client-upgrade
 
-- Status: pending
+- Status: done
 - Depends On: [T01]
 
 #### Intent
@@ -158,6 +158,21 @@
 - mutation T02-M2：拿掉讓卡住的請求結束的機制後，wedge 恢復測試必須失敗
 - 本機 datacenter-mcp 執行檔綁 loopback：重啟後同一個 client 的呼叫恢復
 - 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo test --lib mcp_session_recovery
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo test --lib mcp_error_taint
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T02-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T02-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T02-EVIDENCE | mutation T02-M1：關掉 reinit_on_expired_session 後，session 恢復測試必須失敗
+- PASS | local:../implement-report.md#T02-EVIDENCE | mutation T02-M2：拿掉讓卡住的請求結束的機制後，wedge 恢復測試必須失敗
+- PASS | local:../implement-report.md#T02-EVIDENCE | 本機 datacenter-mcp 執行檔綁 loopback：重啟後同一個 client 的呼叫恢復
+- PASS | local:../implement-report.md#T02-EVIDENCE | 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
 
 ### T03 | client-fault-boundary
 
@@ -243,6 +258,7 @@
 
 - `refactor-plan.md` 第 7 節 T5 的「驗證」四條全部成立，各有對應的變異。
 - T01 留下的缺口：開機流程搬進 lib 後，有測試證明 `[mcp]` 的設定值（工具呼叫時限）真的傳到每一條連線；把它換成預設值的變異必須讓測試失敗。
+- T02 留下的缺口：log 初始化跟著搬進 lib，有測試證明執行檔用的是 `logging::default_log_directives`；換回字面值 filter 的變異必須讓測試失敗。
 - 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
