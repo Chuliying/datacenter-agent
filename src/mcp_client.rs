@@ -221,7 +221,14 @@ impl McpClient {
             .unwrap_or_else(|| ("unknown".into(), "unknown".into()));
         // The origin only: the path and query of an MCP endpoint may carry a credential.
         let endpoint = endpoint_origin(endpoint.expose_url());
-        tracing::info!(%endpoint, %server, %version, "registered as MCP client");
+        // The upstream wrote `server` and `version`: escaped and bounded, quoted by `?`, so neither
+        // can start a line or pose as another field.
+        tracing::info!(
+            %endpoint,
+            server = ?log_field(&server),
+            version = ?log_field(&version),
+            "registered as MCP client"
+        );
         Ok(Self::from_service(service, config))
     }
 

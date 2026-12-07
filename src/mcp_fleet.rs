@@ -314,11 +314,7 @@ async fn close_all(sessions: Vec<(ServerName, McpClient)>, bound: Duration) {
     futures::future::join_all(sessions.into_iter().map(|(name, client)| async move {
         match tokio::time::timeout(bound, client.shutdown()).await {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(
-                server = %name,
-                detail = %log_detail(&format!("{err:#}")),
-                "MCP session close failed"
-            ),
+            Ok(Err(err)) => log_close_failure(&name, &err),
             Err(_) => tracing::warn!(
                 server = %name,
                 bound_ms = bound.as_millis() as u64,
@@ -327,6 +323,16 @@ async fn close_all(sessions: Vec<(ServerName, McpClient)>, bound: Duration) {
         }
     }))
     .await;
+}
+
+/// Log a failed close. rmcp's `cancel` fails only on a join error of its own task, but the chain
+/// is still escaped and bounded like every other logged detail.
+fn log_close_failure(server: &ServerName, err: &anyhow::Error) {
+    tracing::warn!(
+        server = %server,
+        detail = %log_detail(&format!("{err:#}")),
+        "MCP session close failed"
+    );
 }
 
 /// What a start failure logs. Two layers: `detail` is already built through the allow-list a

@@ -81,4 +81,5 @@ pub mod pipeline;
 pub mod report;
 pub mod ss_report;
 pub mod tools;
+pub mod toolset;
 pub mod wiring;

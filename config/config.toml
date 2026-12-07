@@ -199,7 +199,8 @@ template = "report_template/ss_report.html"
 # The MCP server advertises the starcharger tools alongside these, so the list names only the
 # six `ss_*` ones its prompt and template know about. It is a ceiling, not a guarantee: per-request narrowing intersects it with the
 # caller's Falcon permissions, and a report covering only some business lines degrades (the
-# unfetched sections are simply absent from the rendered report) rather than refusing.
+# unfetched sections are simply absent from the rendered report) rather than refusing. `fetcher`
+# must not be empty.
 [ss_report.grants]
 fetcher = [
     "datacenter__ss_sunshine_hours",

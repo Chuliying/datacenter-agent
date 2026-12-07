@@ -129,6 +129,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a grant names an undeclared server or a tool its server did not advertise. A listed tool whose
   prefixed name is over 64 characters or has a character outside `[A-Za-z0-9_-]` is left out
   (logged).
+- **Prompt change: MCP server conventions are per stage and attributed to their server.** The
+  heading `# MCP server conventions (apply to all tools)` followed by every server's instructions
+  is replaced by `# MCP server conventions` followed, for each server holding at least one tool of
+  that stage (server-name order), by `## Server \`<name>\``, one line saying the text comes from
+  that server, that its tools carry the `<name>__` prefix while the text names them without it,
+  and which of its tools the stage holds, then a blank line and the server's instructions
+  unchanged. A one-server deployment gets the same heading. A stage holding no tool of a server
+  is not shown that server's instructions (the fetcher with an empty grant now gets none); a
+  charter or composer granted an MCP tool now gets that server's block. The grant sentence and the
+  tool array are unchanged.
+- **Boot fails when `[ss_report.grants].fetcher` is empty**, as it already did for
+  `[ss_chat.grants].fetcher` (an empty grant built a report with no data tools).
+- **An MCP bearer token (`token_env`) must be an RFC 6750 `b64token`**: ASCII letters, digits and
+  `-._~+/`, optionally followed by `=` padding. Anything else (`"`, `\`, other punctuation) fails
+  boot as before with `InvalidToken`, naming only the variable and server.
+- **Prompt change: the `emit_ss_report` parameter schema names the data tools by their prefixed
+  names** (`datacenter__ss_sunshine_hours`, …; 13 mentions), matching the composer prompt and the
+  material keys.
+- The "registered as MCP client" log line escapes and quotes the server's self-reported name and
+  version.
 - Live eval (`eval --response` without `--replay`) scores refusals and fallbacks from the SSE
   frame structure instead of the answer text, fails a case on any refusal it does not expect, and
   fails a turn that ends without a `done` or `error` frame.

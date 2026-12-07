@@ -1284,3 +1284,88 @@ A、B、C 與 `an_error_before_the_intent_…` 沒有修正會失敗；D 其餘�
 - 逐段讀過的 production 差異：`tool_catalog.rs` 全檔、`boot.rs`、`main.rs`、`agent/tools.rs`、`agent/wiring.rs` 的 `build_chat_pipeline`／`compose_fetcher_instruction`／`build_stage_tools`／`build_tool`、`server/authz.rs`、`config/config.toml`、`mcp_fleet.rs` 與 `mcp_client.rs::connect_log_detail`（T05 修正輪）。
 - 觀察：授權不再需要上游廣告的清單（`expand_grant` 的 `advertised` 參數拿掉），符合 5.5「權限只看 Falcon 權限與 config」；出廠設定原本就是明列清單，這次只是加前綴；啟動失敗的 log 改走白名單，沒審過的錯誤種類一律「text withheld」。
 - 與 brief 不同而接受的三處：SS 的預設 grant 是刪掉而不是改名（Q1：沒有預設 grant，四個 grants 區段都變必填）；`ss_report.html` 與 `mcp-config.toml` 不改名（模型看不到／是上游自己的線上名稱）；audit 沒有任何欄位帶工具名（`ToolCalled`／`ToolResult` 從未被發出）。
+
+## T07-EVIDENCE
+
+### grep（非測試程式碼，`src/`）
+
+| 字串／名稱 | 次數 | 位置 |
+|---|---|---|
+| `"# MCP server conventions"` | 1 | `agent/toolset.rs` `CONVENTIONS_HEADER` |
+| `"## Per-turn tool grant"` | 1 | `agent/toolset.rs` `GRANT_HEADER` |
+| ``"## Server `…`"`` 歸屬標題 | 1 | `agent/toolset.rs` `server_heading` |
+| `granted data tools: ` | 1 | `StageToolset::grant_sentence` |
+| `build_stage_tools`／`build_tool`／`code_tool`（wiring）／`compose_fetcher_instruction`／`compose_with_mcp`／`ToolCatalog::conventions_text` | 0 | 已刪 |
+| `StageToolset::resolve` | 7 | `wiring.rs`：每個帶工具的 stage 一次（chat 2、report 2、ss_report 2、greeting 1） |
+| `dedup_grant` | 1 定義 + 1（`resolve` 內）+ 4（`server/authz.rs`，授權收窄，不產生 prompt 或 tool array） | |
+
+### 出貨單台 config 的 fetcher prompt 尾段（前／後）
+
+前（T06）：
+
+```
+## Per-turn tool grant
+For this turn you may call only these granted data tools: `datacenter__bill_revenue`, …. Fetch only what the question needs; never call a tool that is not listed.
+
+# MCP server conventions (apply to all tools)
+<datacenter 的 instructions 原文>
+```
+
+後（T07）：
+
+```
+## Per-turn tool grant
+For this turn you may call only these granted data tools: `datacenter__bill_revenue`, …. Fetch only what the question needs; never call a tool that is not listed.
+
+# MCP server conventions
+## Server `datacenter`
+The conventions below come from MCP server `datacenter`. Its tools carry the `datacenter__` prefix here; the text below names them without it. Its tools you hold this turn: `datacenter__bill_revenue`, ….
+
+<datacenter 的 instructions 原文>
+```
+
+### 規則 → 測試
+
+| 規則 | 測試（變異） |
+|---|---|
+| 任意 grant 子集：prompt 出現的工具名都在 tool array；array 的每支都在 grant 句；server 標題與原文只在它有工具在場時出現，標題只列它在場的工具 | `agent::toolset::tests::every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset`（窮舉 4 種 conventions 組合 × 32 子集 × 3 種排列 × 2 種 task；拿掉 `conventions_block` 的 `held` 過濾即失敗） |
+| 真的 `build_insight_pipeline` stage：沒有工具在場的 server，標題與 conventions 不出現；charter 只拿內建時沒有 conventions | `agent::wiring::tests::a_built_stage_shows_only_the_conventions_of_servers_it_holds_tools_of`（同上變異失敗） |
+| header／歸屬標題的確切字串（兩台、一個 stage） | `agent::toolset::tests::the_rendering_for_one_stage_over_two_servers_is_exact`（改任一 header 字串即失敗） |
+| 單台也有歸屬標題，原文不改 | `agent::toolset::tests::a_single_server_gets_the_attribution_heading` |
+| 沒送 conventions 的 server、只有內建的 stage：沒有區塊、instruction 不變 | `agent::toolset::tests::servers_without_conventions_and_builtin_only_stages_get_no_block` |
+| grant 句只列本輪工具、空 grant 的句子、報表 sweep（重複只算一次） | `the_grant_sentence_lists_only_the_effective_grant`、`a_report_turn_orders_the_fetcher_to_sweep_every_granted_tool` |
+| 內建名永遠是內建；MCP 工具以前綴名命名、key、路由到自己的 server；目錄沒有的名字解析失敗 | `a_builtin_name_is_always_the_builtin_even_when_a_server_advertises_it`、`an_mcp_grant_is_named_and_keyed_by_its_prefixed_name_and_routes_to_its_server`、`a_grant_missing_from_the_catalog_fails_to_resolve` |
+
+### T06 收尾（同一棵樹）
+
+| 項目 | 修正 | 測試（拿掉修正即失敗，已逐條實跑） |
+|---|---|---|
+| A 空的 `[ss_report.grants].fetcher` | `GrantError::EmptySsChatFetcher` → `EmptyFetcher { list }`，同一條規則套兩個 fetcher | `tool_catalog::tests::an_empty_ss_report_fetcher_grant_fails_the_static_check` |
+| B `emit_ss_report` schema 用原名 | `ss_report.rs` doc comment 13 處改成 `datacenter__ss_*` | `tool_catalog::tests::builtin_schemas_name_data_tools_only_by_their_prefixed_names`（修正前失敗於 `ss_sunshine_hours`） |
+| C token 字元集 | RFC 6750 `b64token`（`is_b64token`） | `mcp_topology::tests::a_token_with_a_space_or_a_non_ascii_character_is_rejected_without_echoing_it`（加 `"`、`\`、空白、`tok=en`）、`a_jwt_or_base64_token_is_accepted` |
+| D `registered as MCP client` | `server`／`version` 走 `?log_field` | `mcp_error_taint::the_registered_line_escapes_the_upstreams_name_and_version` |
+| E `/ss-report` 真的叫 MCP | 只加測試 | `tool_catalog::tests::ss_report_calls_every_granted_tool_by_wire_name_and_frames_it_prefixed`（advertised 換成 `&[]` 即失敗） |
+| F authz 清單打錯字 | 只加測試 | `tool_catalog::tests::a_typo_in_an_authz_list_is_reported_naming_that_list` |
+| G 收錄字元集／重複的 log／只有密碼的 userinfo | 只加測試 | `a_non_ascii_alphanumeric_name_is_not_admitted`、`a_name_listed_twice_by_one_server_is_admitted_once`（斷言 log）、`a_url_with_userinfo_is_rejected`（加 `https://:pw@…`） |
+| H 啟動失敗 log、關閉失敗 log、單一期限 | 關閉失敗的 warn 抽成 `log_close_failure` | `mcp_fleet::tests::a_start_failure_message_is_logged_as_one_escaped_line_with_urls_redacted`、`a_close_failure_is_logged_as_one_escaped_line_with_urls_redacted`、`the_start_deadline_is_not_restarted_when_a_server_finishes` |
+
+### Gate（T07 + T06 收尾，lib 509）
+
+```
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### exit=0 :: bash .agent/skills/_shared/scripts/work-items.sh check
+### exit=0 :: python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan
+### stability :: 10/10 green
+### GATE PASS
+```
+
+### T07 編排者複驗（2026-12-07）
+
+- 共用 gate（`gate.sh <worktree> <target> 10`）在未 commit 的 T07 樹上：fmt、clippy、`cargo test --offline`（lib 509）、兩個 eval、doc link、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。
+- 逐行讀過：`agent/toolset.rs` 全檔、`wiring.rs` 的七個 `StageToolset::resolve` 呼叫點、T06 修正輪的 `is_b64token`、`EmptyFetcher`。
+- 觀察：conventions 區塊在渲染時才由這個 toolset 持有的工具決定，沒有工具的 server 不會出現；charter 與 composer 只持有內建工具，prompt 與改動前相同；fetcher 的 conventions 標題多了一段 server 歸屬說明（模型看到的文字有變，列入請使用者確認的項目）。

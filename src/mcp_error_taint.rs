@@ -399,6 +399,51 @@ pub(crate) fn detail_line_owned(ref_id: &str) -> String {
     detail_line(&log, ref_id).to_string()
 }
 
+/// T06 close-out D: the upstream writes its `serverInfo` name and version; on the "registered as
+/// MCP client" line both are escaped and quoted, so a newline cannot start a forged line and a
+/// `key="value"` pair cannot pose as a field.
+#[tokio::test]
+async fn the_registered_line_escapes_the_upstreams_name_and_version() {
+    guarded(async {
+        let tag = format!("INFO-{}", uuid::Uuid::new_v4().simple());
+        let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+        fake.set_server_info(
+            &format!("name-{tag}\nlevel=ERROR forged=\"value\""),
+            &format!("version-{tag}\r\nforged=\"value\""),
+        );
+        let _client = connect(&fake).await;
+        let log = captured_log();
+        // rmcp's own `Service initialized` line (off in production, see `logging`) is not ours.
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains(&tag) && !line.contains("rmcp::"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one line carries both fields: {lines:#?}");
+        assert!(
+            lines[0].contains("registered as MCP client"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains(&format!("name-{tag}\\")), "{}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("version-{tag}\\")),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !log.contains("forged=\"value\""),
+            "an unescaped forged field: {}",
+            lines[0]
+        );
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("level=ERROR forged")),
+            "a forged line"
+        );
+    })
+    .await;
+}
+
 /// A JSON-RPC message with a newline and 300 KB of padding: the log line stays one line,
 /// bounded. Connected with [`GENEROUS_TIMEOUT`] — the payload's round trip must not race it.
 #[tokio::test]

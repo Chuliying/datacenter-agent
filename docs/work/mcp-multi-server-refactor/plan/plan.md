@@ -307,7 +307,7 @@
 
 ### T06 | tool-catalog-prefix-naming-fixtures
 
-- Status: in_progress
+- Status: done
 - Depends On: [T05]
 
 #### Intent
@@ -333,9 +333,19 @@
 - bash scripts/check-doc-links.sh
 - 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T06-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T06-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T06-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T06-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T06-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T06-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T06-EVIDENCE | 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
+
 ### T07 | stage-toolset-single-render
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T06, T04]
 
 #### Intent
@@ -349,7 +359,6 @@
 #### Definition of Done
 
 - `refactor-plan.md` 第 7 節 T7 的「驗證」三條全部成立（性質測試、缺席 server 的 conventions 不出現、header snapshot），各有對應的變異。
-- 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
 

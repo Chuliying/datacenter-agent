@@ -184,10 +184,23 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    stub_mcp_with_conventions(tool_names, [None, None]).await
+}
+
+/// [`stub_mcp_with_tools`], with `conventions` as the `datacenter` and `eng` servers' handshake
+/// instructions (in [`FIXTURE_SERVERS`] order).
+pub(crate) async fn stub_mcp_with_conventions<I, S>(
+    tool_names: I,
+    conventions: [Option<&str>; 2],
+) -> StubMcpSession
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let names: Vec<String> = tool_names.into_iter().map(Into::into).collect();
     let (datacenter_client, datacenter) = stub_server(&names).await;
     let handle = datacenter_client.handle();
-    let mut session = stub_mcp_beside(handle, names, Some(datacenter_client)).await;
+    let mut session = stub_mcp_beside(handle, names, Some(datacenter_client), conventions).await;
     session.datacenter = Some(datacenter);
     session
 }
@@ -203,7 +216,7 @@ pub(crate) async fn stub_mcp_over(datacenter: McpHandle) -> StubMcpSession {
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    let mut session = stub_mcp_beside(datacenter.clone(), names, None).await;
+    let mut session = stub_mcp_beside(datacenter.clone(), names, None, [None, None]).await;
     session.handle = datacenter;
     session
 }
@@ -212,13 +225,17 @@ async fn stub_mcp_beside(
     datacenter: McpHandle,
     names: Vec<String>,
     datacenter_client: Option<McpClient>,
+    conventions: [Option<&str>; 2],
 ) -> StubMcpSession {
     let (eng_client, eng) = stub_server(&names).await;
     let mut listings = Vec::new();
-    for (name, handle) in [
+    for ((name, handle), conventions) in [
         (FIXTURE_SERVERS[0], datacenter.clone()),
         (FIXTURE_SERVERS[1], eng_client.handle()),
-    ] {
+    ]
+    .into_iter()
+    .zip(conventions)
+    {
         let tools = handle
             .list_tools_unbounded()
             .await
@@ -227,7 +244,7 @@ async fn stub_mcp_beside(
             name: ServerName::parse(name).expect("fixture server name"),
             handle,
             tools,
-            conventions: None,
+            conventions: conventions.map(str::to_string),
         });
     }
     let mut clients = vec![eng_client];
@@ -328,6 +345,8 @@ pub(crate) enum StubListing {
     After(Duration),
     /// Never.
     Never,
+    /// At once, with a JSON-RPC `invalid_params` error carrying this message.
+    Error(&'static str),
 }
 
 /// A stub server whose `tools/list` answers as its [`StubListing`] says.
@@ -355,6 +374,9 @@ impl ServerHandler for ListingStub {
             StubListing::Answer => {}
             StubListing::After(delay) => tokio::time::sleep(delay).await,
             StubListing::Never => std::future::pending::<()>().await,
+            StubListing::Error(message) => {
+                return Err(rmcp::ErrorData::invalid_params(message, None));
+            }
         }
         Ok(ListToolsResult::with_all_items(self.tools.as_ref().clone()))
     }
@@ -578,6 +600,8 @@ struct FakeMcpState {
     /// When set, `tools/list` is answered `400 text/plain` echoing the request line and the
     /// `Authorization` header (raw and percent-encoded).
     echo_tools_list: std::sync::atomic::AtomicBool,
+    /// The `serverInfo` `(name, version)` the handshake answers with.
+    server_info: StdMutex<(String, String)>,
     /// The tool name of every `tools/call` that reached the server, in order.
     called: StdMutex<Vec<String>>,
     /// Session `DELETE`s that reached the server.
@@ -642,6 +666,7 @@ impl FakeMcpHttp {
             stall_tools_list: StdMutex::new(None),
             silent_discover: Default::default(),
             echo_tools_list: Default::default(),
+            server_info: StdMutex::new(("fake-mcp".into(), "0".into())),
             called: StdMutex::new(Vec::new()),
             deletes: AtomicUsize::new(0),
             stall_deletes: Default::default(),
@@ -770,6 +795,15 @@ impl FakeMcpHttp {
     /// Never answer `server/discover` (no bytes) instead of rejecting it with `422`.
     pub(crate) fn set_silent_discover(&self, silent: bool) {
         self.state.silent_discover.store(silent, Ordering::SeqCst);
+    }
+
+    /// Answer the handshake with this `serverInfo` name and version.
+    pub(crate) fn set_server_info(&self, name: &str, version: &str) {
+        *self
+            .state
+            .server_info
+            .lock()
+            .expect("fake MCP server info lock") = (name.to_string(), version.to_string());
     }
 
     /// Answer `tools/list` with a `400` echoing the request line and `Authorization` header.
@@ -1212,13 +1246,18 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
                 .lock()
                 .expect("fake MCP session lock")
                 .insert(session.clone());
+            let (info_name, info_version) = state
+                .server_info
+                .lock()
+                .expect("fake MCP server info lock")
+                .clone();
             let result = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": body["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fake-mcp", "version": "0"}
+                    "serverInfo": {"name": info_name, "version": info_version}
                 }
             });
             respond(

@@ -588,3 +588,93 @@ fn failure_detail_replaces_the_token_raw_and_percent_encoded() {
     );
     assert_eq!(failure_detail(detail, None), detail);
 }
+
+// ──── T06 close-out H ────
+
+/// The start deadline is ONE deadline from the start, not restarted after each server finishes:
+/// alpha lists at 60 % of it, beta never does, and start fails at exactly the deadline (a timer
+/// restarted after alpha would end it at 160 %).
+#[tokio::test(start_paused = true)]
+async fn the_start_deadline_is_not_restarted_when_a_server_finishes() {
+    guarded(async {
+        let started = tokio::time::Instant::now();
+        let err = start_in_memory(&[
+            (
+                "alpha",
+                &["a_one"],
+                StubListing::After(DEADLINE * 6 / 10),
+                None,
+            ),
+            ("beta", &["b_one"], StubListing::Never, None),
+        ])
+        .await
+        .err()
+        .expect("beta never lists");
+        assert_one_deadline(started.elapsed());
+        assert_eq!(pending_names(&err), ["beta"]);
+    })
+    .await;
+}
+
+/// The (by-design logged) JSON-RPC message of a failed start: a newline, a `key="forged"` pair
+/// and a URL with userinfo come out as ONE escaped line under the error's ref, the URL redacted.
+#[tokio::test(start_paused = true)]
+async fn a_start_failure_message_is_logged_as_one_escaped_line_with_urls_redacted() {
+    const MESSAGE: &str =
+        "H1-START-FAILURE bad\nkey=\"H1forged\" see https://user:pass@host.example/x";
+    guarded(async {
+        install_tracing_capture();
+        let err = start_in_memory(&[
+            ("alpha", &["a_one"], StubListing::Answer, None),
+            ("beta", &["b_one"], StubListing::Error(MESSAGE), None),
+        ])
+        .await
+        .err()
+        .expect("beta fails its listing");
+        let FleetError::Failed { ref_id, .. } = &err else {
+            panic!("expected Failed, got {err}");
+        };
+        let log = captured_log();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains(ref_id.as_str())
+                    || line.contains("H1-START")
+                    || line.contains("H1forged")
+            })
+            // rmcp's own lines are off in production (`logging`).
+            .filter(|line| !line.contains("rmcp::"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        let line = lines[0];
+        assert!(line.contains("MCP server failed to start"), "{line}");
+        assert!(line.contains("H1-START-FAILURE bad\\u{a}key="), "{line}");
+        for secret in ["user:pass", "host.example"] {
+            assert!(!line.contains(secret), "{secret}: {line}");
+        }
+    })
+    .await;
+}
+
+/// A failed close is logged as one escaped line, URLs redacted.
+#[test]
+fn a_close_failure_is_logged_as_one_escaped_line_with_urls_redacted() {
+    install_tracing_capture();
+    let err =
+        anyhow::anyhow!("H2-CLOSE-FAILURE bad\nkey=\"H2forged\" https://user:pass@host.example/y")
+            .context("cancelling the MCP service");
+    log_close_failure(&ServerName::parse("alpha").expect("valid name"), &err);
+    let log = captured_log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("H2-CLOSE-FAILURE") || line.contains("H2forged"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(
+        lines[0].contains("MCP session close failed"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("bad\\u{a}key="), "{}", lines[0]);
+    assert!(!lines[0].contains("user:pass"), "{}", lines[0]);
+}

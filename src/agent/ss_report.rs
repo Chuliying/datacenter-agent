@@ -68,17 +68,17 @@ pub struct SsReportData {
     pub report: SsReportMeta,
     /// The executive narrative panel — the analyst's insight, folded in by the composer.
     pub insight: ReportInsight,
-    /// `ss_sunshine_hours` — the nine-station solar comparison snapshot.
+    /// `datacenter__ss_sunshine_hours` — the nine-station solar comparison snapshot.
     pub solar: SolarSection,
-    /// `ss_energy_storage` — FTM bid statistics and per-case revenue.
+    /// `datacenter__ss_energy_storage` — FTM bid statistics and per-case revenue.
     pub storage: StorageSection,
-    /// `ss_power_wheeling` — green-power wheeling and revenue per site.
+    /// `datacenter__ss_power_wheeling` — green-power wheeling and revenue per site.
     pub wheeling: WheelingSection,
-    /// `ss_power_pipeline` — the sell / purchase development funnels.
+    /// `datacenter__ss_power_pipeline` — the sell / purchase development funnels.
     pub pipeline: PipelineSection,
-    /// `ss_btm_projects` — behind-the-meter case funnels.
+    /// `datacenter__ss_btm_projects` — behind-the-meter case funnels.
     pub btm: BtmSection,
-    /// `ss_ftm_projects` — front-of-meter construction progress.
+    /// `datacenter__ss_ftm_projects` — front-of-meter construction progress.
     pub ftm: FtmSection,
 }
 
@@ -119,7 +119,7 @@ pub struct SsReportMeta {
 // ss_sunshine_hours — the nine-station solar comparison snapshot
 // ===========================================================================
 
-/// `ss_sunshine_hours`: sunshine hours per weather station, with its own baselines.
+/// `datacenter__ss_sunshine_hours`: sunshine hours per weather station, with its own baselines.
 ///
 /// Not a time series — one row per station carrying the current period beside the year-ago and
 /// previous-period baselines, exactly as the tool returns it.
@@ -156,7 +156,8 @@ pub struct SolarStation {
 // ss_energy_storage — FTM bid statistics + per-case revenue
 // ===========================================================================
 
-/// `ss_energy_storage`: market-wide bid statistics plus this platform's per-case revenue.
+/// `datacenter__ss_energy_storage`: market-wide bid statistics plus this platform's per-case
+/// revenue.
 ///
 /// The two vectors come from the tool's two independent blocks (`bid_status`, `case_income`) and
 /// are kept apart because they are not row-comparable: one is a market bucket, the other a case.
@@ -220,7 +221,7 @@ pub struct StorageCase {
 // ss_power_wheeling — green-power wheeling and revenue
 // ===========================================================================
 
-/// `ss_power_wheeling`: generation, wheeled energy and fees per site per period.
+/// `datacenter__ss_power_wheeling`: generation, wheeled energy and fees per site per period.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WheelingSection {
@@ -228,9 +229,10 @@ pub struct WheelingSection {
     pub label: String,
     /// How many rows the tool returned in total, before any cap.
     ///
-    /// This is the **honesty field**. `ss_power_wheeling` multiplies sites by periods — a
-    /// year-to-date quarter query returns north of a hundred rows — so the report caps the detail
-    /// table rather than printing all of them. A cap is fine; a cap the reader cannot see is not.
+    /// This is the **honesty field**. `datacenter__ss_power_wheeling` multiplies sites by
+    /// periods — a year-to-date quarter query returns north of a hundred rows — so the report caps
+    /// the detail table rather than printing all of them. A cap is fine; a cap the reader cannot
+    /// see is not.
     /// When this exceeds `sites.len()`, the template says so beside the panel title.
     ///
     /// Set it equal to `sites.len()` when nothing was dropped.
@@ -286,7 +288,7 @@ pub struct FunnelStage {
     pub share_pct: f64,
 }
 
-/// `ss_power_pipeline`: the sell and purchase funnels, as a current-stage snapshot.
+/// `datacenter__ss_power_pipeline`: the sell and purchase funnels, as a current-stage snapshot.
 ///
 /// The two funnels measure **different physical quantities** — sell is energy (kWh), purchase is
 /// capacity (kW) — and the tool's own description warns they are never comparable. They therefore
@@ -306,7 +308,7 @@ pub struct PipelineSection {
     pub purchase: Vec<FunnelStage>,
 }
 
-/// `ss_btm_projects`: the behind-the-meter funnels.
+/// `datacenter__ss_btm_projects`: the behind-the-meter funnels.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BtmSection {
@@ -322,7 +324,7 @@ pub struct BtmSection {
 // ss_ftm_projects — front-of-meter construction progress
 // ===========================================================================
 
-/// `ss_ftm_projects`: construction progress, flattened into three keyed vectors.
+/// `datacenter__ss_ftm_projects`: construction progress, flattened into three keyed vectors.
 ///
 /// The tool returns `projects[].stages[]`; this protocol flattens it, joining `stages` and
 /// `receivables` back to [`FtmProject::name`] by string. That is deliberate — see the module docs'

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::agent::wiring::dedup_grant;
+use crate::agent::toolset::dedup_grant;
 use crate::config::AuthzConfig;
 
 /// The result of intersecting boot, permission, and intent grants.

@@ -240,7 +240,7 @@ impl Topology {
                 None => None,
                 Some(token_env) => {
                     let token = env.require(&name, VarRole::Token, token_env)?;
-                    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                    if !is_b64token(&token) {
                         return Err(TopologyError::InvalidToken {
                             server: name,
                             variable: token_env.clone(),
@@ -274,6 +274,17 @@ impl Topology {
     pub(crate) fn for_tests(servers: Vec<ServerSpec>) -> Self {
         Self { servers }
     }
+}
+
+/// `token` is an RFC 6750 `b64token`: one or more of `[A-Za-z0-9._~+/-]`, then any number of `=`.
+/// Nothing that a log's JSON escaping would rewrite (`"`, `\`, controls) can be in it, so the
+/// start-failure log's token replacement (raw and percent-encoded) always finds it.
+fn is_b64token(token: &str) -> bool {
+    let body = token.trim_end_matches('=');
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 /// `url` parses as an absolute `http://` or `https://` URL with no userinfo (`user:pass@`).
@@ -504,9 +515,9 @@ pub enum TopologyError {
         /// The variable.
         variable: String,
     },
-    /// A token variable's value has a space or a character outside printable ASCII.
+    /// A token variable's value is not an RFC 6750 `b64token`.
     #[error(
-        "env_error: {variable} (the bearer token of MCP server `{server}`) may only hold printable ASCII without spaces — give the token alone, without a `Bearer ` prefix"
+        "env_error: {variable} (the bearer token of MCP server `{server}`) may only hold ASCII letters, digits and `-._~+/`, optionally followed by `=` padding — give the token alone, without a `Bearer ` prefix"
     )]
     InvalidToken {
         /// The declaring server.
@@ -733,6 +744,10 @@ mod tests {
             "eng secret",
             "tok\u{e9}n",
             "tok\u{7}en",
+            "tok\"en",
+            "tok\\en",
+            "tok en",
+            "tok=en",
         ] {
             let err = resolve(&two_servers(), &env_with("ENG_MCP_TOKEN", bad)).expect_err(bad);
             assert!(
@@ -740,6 +755,22 @@ mod tests {
                 "{bad:?}: {err}"
             );
             assert_names_only(&err, &["ENG_MCP_TOKEN", "`eng`"], &["datacenter", bad]);
+        }
+    }
+
+    /// T06 close-out C: RFC 6750 `b64token` shapes are accepted.
+    #[test]
+    fn a_jwt_or_base64_token_is_accepted() {
+        for good in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-_value~",
+            "dGVzdCt0b2tlbi8xMjM+/==",
+            "eng-secret-tok3n",
+        ] {
+            let topology = resolve(&two_servers(), &env_with("ENG_MCP_TOKEN", good)).expect(good);
+            assert!(topology
+                .servers()
+                .iter()
+                .any(|server| server.token.is_some()));
         }
     }
 
@@ -926,6 +957,8 @@ mod tests {
         for bad in [
             "http://admin:hunter2@eng.example.internal/mcp",
             "https://admin@eng.example.internal/mcp",
+            // T06 close-out G: a password with no user name.
+            "https://:hunter2@eng.example.internal/mcp",
         ] {
             let err = resolve(&two_servers(), &env_with("ENG_MCP_URL", bad)).expect_err(bad);
             assert!(

@@ -429,8 +429,8 @@ pub(crate) async fn drive(
 }
 
 pub(crate) const STARCHARGER_FINANCE: &str = "hdrenewables:elecsvc:starcharger:finance";
-const STARTRADE_FINANCE: &str = "hdrenewables:elecsvc:startrade-power:finance";
-const SS_TOOLS: &[&str] = &[
+pub(crate) const STARTRADE_FINANCE: &str = "hdrenewables:elecsvc:startrade-power:finance";
+pub(crate) const SS_TOOLS: &[&str] = &[
     "ss_sunshine_hours",
     "ss_energy_storage",
     "ss_power_wheeling",

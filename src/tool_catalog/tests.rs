@@ -158,16 +158,50 @@ async fn a_name_outside_the_function_name_charset_is_rejected_and_logged_escaped
     .await;
 }
 
-/// A name a server lists twice is admitted once.
+/// T06 close-out G: the charset is ASCII — a non-ASCII letter or digit (`tööl`, `工具`, `٣`) is
+/// not admitted, though Unicode calls it alphanumeric.
+#[tokio::test]
+async fn a_non_ascii_alphanumeric_name_is_not_admitted() {
+    guarded(async {
+        let session = stub_mcp_with_tools(std::iter::empty::<String>()).await;
+        let catalog = catalog_of(
+            &session.handle,
+            &[(
+                "datacenter",
+                &["t\u{f6}\u{f6}l", "\u{5de5}\u{5177}", "n\u{663}", "ok"],
+                None,
+            )],
+        );
+        assert_eq!(catalog.tool_names(), vec!["datacenter__ok".to_string()]);
+    })
+    .await;
+}
+
+/// A name a server lists twice is admitted once, and the second listing's rejection is logged.
 #[tokio::test]
 async fn a_name_listed_twice_by_one_server_is_admitted_once() {
     guarded(async {
+        install_tracing_capture();
         let session = stub_mcp_with_tools(std::iter::empty::<String>()).await;
-        let catalog = catalog_of(&session.handle, &[("datacenter", &["a", "a"], None)]);
-        assert_eq!(catalog.tool_names(), vec!["datacenter__a".to_string()]);
+        let twice = format!("twice{}", uuid::Uuid::new_v4().simple());
+        let catalog = catalog_of(
+            &session.handle,
+            &[("datacenter", &[twice.as_str(), twice.as_str()], None)],
+        );
+        let admitted = format!("datacenter__{twice}");
+        assert_eq!(catalog.tool_names(), vec![admitted.clone()]);
         assert_eq!(
             catalog.servers().next().map(|s| s.tools().to_vec()),
-            Some(vec!["datacenter__a".to_string()])
+            Some(vec![admitted])
+        );
+        let log = captured_log();
+        let lines: Vec<&str> = log.lines().filter(|line| line.contains(&twice)).collect();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].contains("MCP tool not admitted")
+                && lines[0].contains("listed this name more than once"),
+            "{}",
+            lines[0]
         );
     })
     .await;
@@ -292,30 +326,6 @@ async fn a_taken_snapshot_survives_a_newer_publication() {
     .await;
 }
 
-// ──── conventions ────
-
-#[tokio::test]
-async fn conventions_are_each_servers_instructions_joined_in_name_order() {
-    guarded(async {
-        let session = stub_mcp_with_tools(std::iter::empty::<String>()).await;
-        let one = catalog_of(&session.handle, &[("datacenter", &[], Some("  use UTC\n"))]);
-        assert_eq!(one.conventions_text().as_deref(), Some("  use UTC\n"));
-        let two = catalog_of(
-            &session.handle,
-            &[
-                ("eng", &[], Some("ENG")),
-                ("blank", &[], Some("  \n")),
-                ("datacenter", &[], Some("DC")),
-                ("none", &[], None),
-            ],
-        );
-        assert_eq!(two.conventions_text().as_deref(), Some("DC\n\nENG"));
-        let none = catalog_of(&session.handle, &[("datacenter", &[], None)]);
-        assert_eq!(none.conventions_text(), None);
-    })
-    .await;
-}
-
 // ──── the static grant check ────
 
 #[test]
@@ -388,7 +398,37 @@ fn a_prefix_that_is_no_declared_server_fails_the_static_check() {
 fn an_empty_ss_chat_fetcher_grant_fails_the_static_check() {
     let mut config = shipped();
     config.ss_chat_grants.fetcher.clear();
-    assert_eq!(check_grants(&config), Err(GrantError::EmptySsChatFetcher));
+    let err = check_grants(&config).expect_err("empty");
+    assert_eq!(
+        err,
+        GrantError::EmptyFetcher {
+            list: "[ss_chat.grants].fetcher".into()
+        }
+    );
+    assert!(
+        err.to_string()
+            .contains("[ss_chat.grants].fetcher must not be empty"),
+        "{err}"
+    );
+}
+
+/// T06 close-out A: an empty `/ss-report` fetcher grant would boot a report with no data tools.
+#[test]
+fn an_empty_ss_report_fetcher_grant_fails_the_static_check() {
+    let mut config = shipped();
+    config.ss_report_grants.fetcher.clear();
+    let err = check_grants(&config).expect_err("empty");
+    assert_eq!(
+        err,
+        GrantError::EmptyFetcher {
+            list: "[ss_report.grants].fetcher".into()
+        }
+    );
+    assert!(
+        err.to_string()
+            .contains("[ss_report.grants].fetcher must not be empty"),
+        "{err}"
+    );
 }
 
 /// Built-ins need no prefix, in any list.
@@ -539,6 +579,130 @@ async fn the_sse_tool_call_frame_is_prefixed_and_the_wire_name_is_bare() {
             );
         }
         assert!(session.eng_calls().is_empty(), "{:?}", session.eng_calls());
+    })
+    .await;
+}
+
+/// T06 close-out B: the built-in sinks' parameter schemas name the shipped data tools only by
+/// their model-facing `<server>__<tool>` names — the spelling the prompts and the Material keys
+/// use — never by the bare wire name.
+#[test]
+fn builtin_schemas_name_data_tools_only_by_their_prefixed_names() {
+    use crate::agent::payload::Tool;
+    use crate::agent::tools::{emit_chart_tool, emit_report_tool, emit_ss_report_tool};
+    let config = shipped();
+    let mut prefixed: Vec<String> = grant_lists(&config)
+        .into_iter()
+        .flat_map(|(_, names)| names.iter().cloned())
+        .filter(|name| split_prefixed(name).is_some())
+        .collect();
+    prefixed.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    prefixed.dedup();
+    assert!(prefixed
+        .iter()
+        .any(|name| name.ends_with("__ss_ftm_projects")));
+    let schemas = [
+        emit_chart_tool().schema(),
+        emit_report_tool().schema(),
+        emit_ss_report_tool().schema(),
+    ];
+    for schema in schemas {
+        let mut text = format!("{} {}", schema.description, schema.parameters);
+        for name in &prefixed {
+            text = text.replace(name.as_str(), "<granted>");
+        }
+        for name in &prefixed {
+            let (_, wire) = split_prefixed(name).expect("prefixed");
+            assert!(
+                !text.contains(wire),
+                "`{}` names `{wire}` without its prefix",
+                schema.name
+            );
+        }
+    }
+}
+
+/// T06 close-out E: `/ss-report` through real MCP calls. The authorization gate must be handed
+/// the catalog's prefixed names (wire names or an empty list leave the fetcher no tool): every
+/// granted `ss_*` tool reaches the `datacenter` stub under its bare wire name, the SSE
+/// `tool_call` frames carry the prefixed names, and `eng` — advertising the same names — gets
+/// nothing.
+#[tokio::test]
+async fn ss_report_calls_every_granted_tool_by_wire_name_and_frames_it_prefixed() {
+    use crate::fault_taint::{drive, state_with, SS_TOOLS, STARTRADE_FINANCE};
+    guarded(async {
+        let llm =
+            crate::test_support::ScriptedChatCompletions::start_rotating_data_tools(SS_TOOLS.len());
+        let (state, session, _audit) =
+            state_with(&llm.base_url, SS_TOOLS, &[STARTRADE_FINANCE]).await;
+        let (status, body) = drive(
+            state,
+            "/ss-report",
+            serde_json::json!({ "prompt": "請產生完整的營運報告" }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let framed: BTreeSet<String> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data.trim()).ok())
+            .filter(|frame| frame["event"] == "tool_call")
+            .filter_map(|frame| frame["data"]["name"].as_str().map(str::to_string))
+            .filter(|name| BuiltinTool::from_name(name).is_none())
+            .collect();
+        let expected: BTreeSet<String> = SS_TOOLS
+            .iter()
+            .map(|tool| format!("datacenter__{tool}"))
+            .collect();
+        assert_eq!(framed, expected, "{body}");
+        let received: BTreeSet<String> = session.datacenter_calls().into_iter().collect();
+        let wire: BTreeSet<String> = SS_TOOLS.iter().map(|tool| (*tool).to_string()).collect();
+        assert_eq!(received, wire);
+        assert!(session.eng_calls().is_empty(), "{:?}", session.eng_calls());
+    })
+    .await;
+}
+
+/// T06 close-out F: a typo in `[authz.permission_tools]` or `[authz.intent_tools]` aborts boot
+/// naming that list, while every pipeline grant is advertised — so the check must walk the authz
+/// lists too, not only the pipeline grants.
+#[tokio::test]
+async fn a_typo_in_an_authz_list_is_reported_naming_that_list() {
+    guarded(async {
+        let session = stub_mcp_with_tools(SHIPPED_TOOLS).await;
+        let typo = "datacenter__bil_revenue".to_string();
+
+        let mut config = shipped();
+        let authz = config.authz.as_mut().expect("shipped authz");
+        let (code, tools) = authz
+            .permission_tools
+            .iter_mut()
+            .next()
+            .expect("a permission row");
+        let code = code.clone();
+        tools.push(typo.clone());
+        assert_eq!(
+            check_grants_advertised(&config, &session.catalog),
+            Err(GrantError::NotAdvertised {
+                list: format!("[authz.permission_tools].\"{code}\""),
+                name: typo.clone(),
+                server: "datacenter".into()
+            })
+        );
+
+        let mut config = shipped();
+        let authz = config.authz.as_mut().expect("shipped authz");
+        let (intent, tools) = authz.intent_tools.iter_mut().next().expect("an intent row");
+        let intent = intent.clone();
+        tools.push(typo.clone());
+        assert_eq!(
+            check_grants_advertised(&config, &session.catalog),
+            Err(GrantError::NotAdvertised {
+                list: format!("[authz.intent_tools].{intent}"),
+                name: typo,
+                server: "datacenter".into()
+            })
+        );
     })
     .await;
 }

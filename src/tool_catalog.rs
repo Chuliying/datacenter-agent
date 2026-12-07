@@ -305,19 +305,6 @@ impl ToolCatalog {
     pub fn servers(&self) -> impl Iterator<Item = &CatalogServer> {
         self.servers.values()
     }
-
-    /// Every server's non-blank conventions, in server-name order, joined by a blank line —
-    /// `None` when no server sent any. With one server this is its instructions unchanged.
-    /// (T07 replaces this with a per-stage rendering.)
-    pub fn conventions_text(&self) -> Option<String> {
-        let parts: Vec<&str> = self
-            .servers
-            .values()
-            .filter_map(|server| server.conventions())
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
 }
 
 // ──── grant checks ────
@@ -365,12 +352,15 @@ pub enum GrantError {
         /// Its prefix.
         server: String,
     },
-    /// The `/ss-chat` fetcher grant is empty.
+    /// A fetcher grant that must not be empty is (`[ss_chat.grants]`, `[ss_report.grants]`).
     #[error(
-        "config_error: [ss_chat.grants].fetcher must not be empty; an empty grant boots a \
-         fetcher with no tools that answers ungrounded"
+        "config_error: {list} must not be empty; an empty grant boots a fetcher with no tools \
+         that answers ungrounded"
     )]
-    EmptySsChatFetcher,
+    EmptyFetcher {
+        /// The grant list.
+        list: String,
+    },
     /// A granted tool its (connected) server did not advertise.
     #[error(
         "config_error: {list} grants `{name}`, but MCP server `{server}` did not advertise a tool \
@@ -431,7 +421,7 @@ fn grant_lists(config: &AppConfig) -> Vec<(String, &[String])> {
 /// - every `[mcp.servers]` key is a valid [`ServerName`];
 /// - no grant name contains `*` (no wildcard of any kind);
 /// - every grant name is a built-in or `<server>__<tool>`, and `<server>` is declared;
-/// - `[ss_chat.grants].fetcher` is not empty.
+/// - `[ss_chat.grants].fetcher` and `[ss_report.grants].fetcher` are not empty.
 ///
 /// # Errors
 ///
@@ -470,8 +460,16 @@ pub fn check_grants(config: &AppConfig) -> Result<(), GrantError> {
             }
         }
     }
-    if config.ss_chat_grants.fetcher.is_empty() {
-        return Err(GrantError::EmptySsChatFetcher);
+    for (list, grant) in [
+        ("[ss_chat.grants].fetcher", &config.ss_chat_grants.fetcher),
+        (
+            "[ss_report.grants].fetcher",
+            &config.ss_report_grants.fetcher,
+        ),
+    ] {
+        if grant.is_empty() {
+            return Err(GrantError::EmptyFetcher { list: list.into() });
+        }
     }
     Ok(())
 }
