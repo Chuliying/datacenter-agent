@@ -1418,6 +1418,35 @@ The conventions below come from MCP server `datacenter`. Its tools carry the `da
   - 交給 reviewer 特別確認的兩點：probe 失敗後「立刻重連並把 backoff 重設」，加上 `list_changed` 不合併，壞掉或惡意的上游能不能讓 supervisor 連續重連或連續重列（每一輪至少一次網路往返，但沒有下限間隔）；`log_changes` 把新增與移除的工具名整批放進一行（名字已過字元集與 64 字上限，數量沒有上限）。
   - 本機既有的 `datacenter-mcp` 執行檔只廣告六個 starcharger 工具、沒有 `ss_*`：T08 之前這會讓開機中止，現在開機成功、`/ready?strict=true` 回 503、SS 路由回 `upstream.source_unavailable`。本機端到端驗證會用到這個行為。
 
+### T08 修正輪與 T09 合併後的編排者複驗（2026-12-07）
+
+T08 的修正輪由 T08 的執行者在獨立 worktree 做（分支 `refactor/mcp-t8-review-fixes`，避免與 T09 互相覆蓋），T09 commit 之後 cherry-pick 到本分支。
+
+- 修正輪的內容（兩項 reviewer A 的 Important 與 reviewer B 的八項未守住的行為）：
+  - 探測（re-list）失敗與其他失敗一樣：先等目前的 backoff 再重連，backoff 加倍；只有就緒狀態維持滿 `retry_backoff_max_ms` 的 session 失敗時，backoff 才回到起點 `min(500 ms, 上限)`。
+  - 同一台 server 的兩次探測至少相隔一個起始 backoff；這段時間內的探測請求不會遺失。
+  - greeting 產生前先看 `insight_grants.fetcher` 的工具在這份目錄快照裡是否齊備；不齊就等目錄變更再試，每次嘗試只取一份快照（降級開機後 greeting 不再永遠缺席）。
+  - 新測試：SS 兩條路由的可用性判斷與權限優先、SS 路由單一快照、探測中的 `list_changed`、探測失敗會關閉 session、只有連線或 session 類的失敗才 nudge、嚴格 `/ready` 對「沒有任何授權工具的不可用 server」、重連時機、關閉順序。
+- 執行者回報的三個偏離，讀過後接受：關閉順序用真實 socket 的「DELETE 卡住」測試（drop 也是非同步關閉，in-process 分不出來）；`Drop` 的測試要同時拿掉「channel 關閉即停止」才會失敗；「每次 greeting 嘗試只取一份快照」由函式簽章（`build_one_greeting(state, &ToolCatalog)`）保證，沒有測試。
+- 我自己讀過正式程式的差異（`mcp_fleet.rs` 的 `run`／`serve`、`server/greeting.rs` 的等待迴圈、`config.rs` 與 `config/config.toml` 的說明），沒有發現問題。
+- 修正輪單獨的 gate（修正 worktree，沒有 `_shared` submodule，所以 work-items 與 planctl 兩步在那裡無法執行）：fmt、clippy、`cargo test --offline`（lib 539）、兩個 eval、doc link 都 `exit=0`，lib 穩定性 10/10。
+- 合併：兩處文字衝突（`mcp_fleet/tests.rs` 兩邊各加測試，都保留；`server/greeting.rs` 的 `greeting.failed` 保留 T09 的 `log_detail` 寫法、放進修正輪的迴圈），一處語意衝突（T09 的 `the_greeting_the_pipeline_writes_is_the_one_served` 呼叫的 `build_one_greeting` 多了目錄參數，改成傳 `state.tool_catalog()`）。
+- 合併後整棵樹的共用 gate（`gate.sh <worktree> <target> 10`，這次起多一步 `scripts/check-error-format.sh`）：fmt、clippy、`cargo test --offline`（lib 546）、兩個 eval、doc link、`check-error-format.sh`（0 筆）、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。（第一次跑在 clippy 就失敗——上面那處語意衝突；修掉後重跑。兩次執行有一段重疊、寫進同一份 log，通過的是修掉之後完整的那一次。）
+- T09 的差異我讀過正式程式側（兩行 log 欄位改走 `log_detail`、CI job、`check-error-format.sh` 的範圍與自我測試、設定檔註解）與新增的測試；`docs/reference` 裡依修正輪規則預先寫的三段（`modules/mcp-client.md` 的探測失敗與 backoff、`endpoints/greeting.md` 的等待）對著合併後的程式核對過，一致。
+- T07+T08 的 cargo-mutants（對 `cfe1831`）在第 46／187 個時因磁碟寫滿中斷：23 擋下、18 無法編譯、3 逾時（`ProbeSignal::requested`、`ProbeSignal::finish`、`Policy::initial_backoff`，測試卡住也算被發現）、2 漏（`BootedMcp::server_names`，T09 已補斷言；`ProbeSignal::begin` 換成空函式）。對最終樹重跑的範圍與結果另記在 `plan/journal.md`。
+
+### 最終版的本機端到端實測（2026-12-07）
+
+對合併後的 build（`4cdf5f8`），全部在 loopback、假資料：`datacenter-mcp` 執行檔（上游換成本機 stub）、假的 Falcon 後端、本機 `falcon-client`（另一個 worktree）、真的 LLM（OpenRouter 設定只餵給本機行程）。
+
+- API 層：
+  - 執行中把 MCP server 停掉：進行中的那個請求在串流裡以 `upstream.error` 結束（工具呼叫連續失敗）；之後 `/ready` 回 503、該 server `unavailable`；下一個請求在串流開始前回 `503 upstream.source_unavailable`。
+  - 把 MCP server 開回來：supervisor 依 backoff 重連（log 上的重試間隔 0.5、1、2、4、8、16、30 秒），第一次 21 秒、第二次 10 秒後 `/ready` 回 200，同一個 agent 行程不重啟、下一個請求四個 stage 跑完。
+  - MCP server 沒開就啟動 agent：2 秒內開始服務（連線被拒立刻失敗，不等開機期限），`/ready` 503、`/greeting` 503，log 三行 `greeting.deferred`；MCP server 開起來 16 秒後三行 `greeting.ready after waiting for MCP tools`，`/greeting` 回 200。
+- 前端（內建瀏覽器操作 `falcon-client`）：營收問題跑完四個 stage、兩次工具呼叫，表格與圖都出來；MCP server 停掉後提問顯示「AI 助理服務暫時發生錯誤，請稍後再試。」與 Retry；開回來後按 Retry，同一題成功。
+- 實測中的一次操作失誤：重啟本機 MCP server 時少帶了 `BIND_ADDR`／`BIND_PORT`，它用預設值綁在 `0.0.0.0:8000` 約一分鐘（只有 stub 的假資料、沒有憑證），發現後立刻停掉、改回 `127.0.0.1:8088`。
+- 做完後五個本機行程都已停止，`falcon-client` worktree 裡被 `next dev` 改動的 `AGENTS.md` 已還原。
+
 ## T09-EVIDENCE
 
 文件同步、不保證清單、第 12 節與附錄 B 的去向、錯誤格式化 ratchet、補的測試。只動測試、註解、文件與兩行 log 欄位的格式化（`greeting.failed`、`greeting: identity unavailable` 改走 `log_detail`；兩者輸出的只是 log 文字）。
@@ -1478,3 +1507,10 @@ stages:
   plan: { skill: plan-sync, file: plan/plan.md, status: done }
   implement: { skill: implement, file: implement-report.md, status: done }
 ```
+
+### T09 編排者複驗（2026-12-07）
+
+- 執行者的 gate：各步 `exit=0`（lib 535）；穩定性第一輪 9/10，失敗的那一次是 macOS 對新建執行檔的第一次執行回 126（`Permission denied`），沒有任何測試跑到；重跑 10/10。共用 gate 的穩定性迴圈因此加了一次暖機。
+- 我自己的驗證是在 T09 加上 T08 修正輪合併後的整棵樹上跑的（見上方「T08 修正輪與 T09 合併後的編排者複驗」）：`GATE PASS`，lib 546，穩定性 10/10，ratchet 自我測試 15/15、掃描 0 筆。
+- 上面「依修正輪的新規則寫的段落」一項寫的是 T09 當時的狀態（程式還是舊規則）；合併後程式已是新規則，三段都對得上。
+- `meta.yml` 依 T09 提的樣子改成 `work_status: completed`、加上 `prd` stage；`work-items.sh check` 與 `planctl.py check` 通過後才 commit。

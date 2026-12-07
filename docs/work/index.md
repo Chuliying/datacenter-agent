@@ -17,7 +17,7 @@ skill-commons v0.10.0 起，`work_status: completed` 的 v3 work item 必須宣�
 |---|---|---|---|---|---|---|
 | [eval-evaluator-registry-fix](./eval-evaluator-registry-fix/prd.md) | feature | runtime | eval | team-feature | PRD ready | — |
 | [evidence-pack-skillpackage-finalllmport](./evidence-pack-skillpackage-finalllmport/prd.md) | feature | runtime | evidence | team-feature | PRD ready | — |
-| [mcp-multi-server-refactor](./mcp-multi-server-refactor/plan/plan.md) | refactor | runtime + server | mcp / errors | refactor | T00–T07 完成；T08 已 commit、審查中；T09 實作中（設計依據：[refactor-plan.md](./mcp-multi-server-refactor/refactor-plan.md)） | — |
+| [mcp-multi-server-refactor](./mcp-multi-server-refactor/plan/plan.md) | refactor | runtime + server | mcp / errors | refactor | T00–T09 完成（未 push；待整體驗收審查與使用者確認對外行為變更）（設計依據：[refactor-plan.md](./mcp-multi-server-refactor/refactor-plan.md)） | — |
 | [reference-docs-040-sync](./reference-docs-040-sync/prd.md) | docs | reference | docs | refactor | Implement done（AC-001~005 PASS） | [PR #12](https://github.com/h-alice/datacenter-agent/pull/12) |
 | [runtime-falcon-identity-rbac](./runtime-falcon-identity-rbac/prd.md) | feature | server + runtime | auth / rbac | team-feature | QA validated（318 tests；AC 標記 23/24）| — |
 

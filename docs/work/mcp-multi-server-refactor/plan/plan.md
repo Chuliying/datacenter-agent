@@ -382,7 +382,7 @@
 
 ### T08 | catalog-refresh-availability-ready
 
-- Status: in_progress
+- Status: done
 - Depends On: [T07, T03]
 
 #### Intent
@@ -408,9 +408,19 @@ supervisor 的重試、nudge、更新；降級開機；授權第三種結果 `up
 - bash scripts/check-doc-links.sh
 - 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T08-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T08-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T08-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T08-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T08-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T08-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T08-EVIDENCE | 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
+
 ### T09 | docs-and-ratchet
 
-- Status: pending
+- Status: done
 - Depends On: [T08]
 
 #### Intent
@@ -436,9 +446,20 @@ supervisor 的重試、nudge、更新；降級開機；授權第三種結果 `up
 - bash scripts/check-doc-links.sh
 - bash .agent/skills/_shared/scripts/work-items.sh check
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T09-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T09-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T09-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T09-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T09-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T09-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T09-EVIDENCE | bash .agent/skills/_shared/scripts/work-items.sh check
+
 ## Change Log
 
 - 2026-12-04: Created the canonical plan from `refactor-plan.md` 第 7 節；T00 完成（基底 `7d6903c`）；T04 因 Q5 blocked。T04 的相依從文件的 T0 改成 T01（兩者都動 `src/llm_connector/agent.rs`）。
 - 2026-12-04: Q5 回答後 T04 解除 blocked；Q9(a) 把 `falcon-client` 的配合納入 T03 之後的工作（另一個 repo，不宣告成 `repo:` participant：它的相對路徑在 worktree 與 CI 上都不成立）。
 - 2026-12-04: T01 三輪審查後 refresh：汙點測試在 crate 內（`cargo test --lib mcp_error_taint`）；審查留下而不在 T01 修的項目寫進 T02、T05、T06 的 DoD（見 `journal.md`）。
 - 2026-12-04: T01 完成（五輪修正、四位獨立 reviewer，都沒有找到洩漏）；證據在 `implement-report.md` 的 `T01-EVIDENCE`。
+- 2026-12-07: T08 完成（`cfe1831`；兩位 reviewer 的審查之後一輪修正 `4cdf5f8`）；T09 完成（`152efd6`）。合併後整棵樹的 gate 通過，最終版做過本機端到端實測；證據在 `implement-report.md` 的 `T08-EVIDENCE`、`T09-EVIDENCE` 與其後的編排者複驗。
