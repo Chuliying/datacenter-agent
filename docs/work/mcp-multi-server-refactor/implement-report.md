@@ -1514,3 +1514,16 @@ stages:
 - 我自己的驗證是在 T09 加上 T08 修正輪合併後的整棵樹上跑的（見上方「T08 修正輪與 T09 合併後的編排者複驗」）：`GATE PASS`，lib 546，穩定性 10/10，ratchet 自我測試 15/15、掃描 0 筆。
 - 上面「依修正輪的新規則寫的段落」一項寫的是 T09 當時的狀態（程式還是舊規則）；合併後程式已是新規則，三段都對得上。
 - `meta.yml` 依 T09 提的樣子改成 `work_status: completed`、加上 `prd` stage；`work-items.sh check` 與 `planctl.py check` 通過後才 commit。
+
+### 整體驗收審查與修正輪（2026-12-07）
+
+- 審查者：全新 context、沒看過過程的一位（opus／high），審 `069d7ed` 的匯出樹。結論「可驗收、附後續項目」：Critical 0、Important 2、Minor 6。
+- 審查者自己跑的完整檢查（未改動的匯出樹）：fmt、clippy、`cargo test --offline`（lib 546）、兩個 eval、ratchet 自我測試 15/15 與掃描 0 筆都通過；doc link 在 worktree 唯讀執行通過（匯出樹沒有 git，腳本需要 `git ls-files`）。
+- 審查者做了 19 個錯誤修改，18 個被測試擋下（權限先於可用性、SS 路由可用性、探測合併、探測中的 list change、逾時不探測、探測間隔、backoff 重設、降級開機、探測失敗關閉 session、嚴格 `/ready`、greeting 等待、conventions 過濾、名稱收錄、token 遮蔽、content-type 允許清單、單一快照、上線前去掉前綴）；存活的一個是 rmcp 快取開關。
+- 修正輪（`fix(mcp): 整體驗收審查的修正` 這個 commit）：
+  - `mcp_fleet::tests::a_probe_failing_on_the_transport_is_not_answered_from_a_cached_list`：server 以 `ttlMs=1` 回清單後關掉，定期探測必須在 3 秒內把它標成 unavailable；拿掉 `ClientCacheConfig::disabled()` 時以 `Elapsed` 失敗。
+  - `ProbeSignal::finish` 改成先清 `pending`、遞增 generation、再重看 `relist`；`mcp_client::tests::a_list_change_during_a_probe_requests_another_after_it` 與 `a_probe_without_a_list_change_requests_none_after_it`。競態窗口本身無法在測試裡決定性地重現，靠的是 `finish` 註解裡逐一列出的交錯順序。
+  - `tools_list_the_server_never_answers_ends_at_the_callers_bound` 等取消計數到位（有上限）再斷言恰好一次，並在後續呼叫後再斷言一次。
+  - CHANGELOG 與文件的改正，逐項對著程式核對。
+- 我的驗證：讀過 `src/` 的全部差異與 CHANGELOG 的改寫；核對 gate log：各步 `exit=0`、lib 549、穩定性 10/10、`### GATE PASS`。
+- 沒有處理、列為後續的項目在 `plan/journal.md` 同日的 `scope_change`。
