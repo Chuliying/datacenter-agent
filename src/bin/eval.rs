@@ -15,6 +15,10 @@ fn main() {
         }
     };
 
+    if matches!(mode, EvalMode::ResponseLive { .. }) {
+        init_live_logging();
+    }
+
     match run(mode) {
         Ok(report) => {
             let failed = report.failed;
@@ -33,6 +37,9 @@ fn main() {
             for regression in report.regressions {
                 println!("regression: {regression}");
             }
+            for stages in report.stages {
+                println!("stages: {stages}");
+            }
             if failed > 0 {
                 std::process::exit(1);
             }
@@ -42,6 +49,20 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Live mode runs the production pipeline, whose failures are logged once, sanitised, under the
+/// error ref its output shows: send that log to stderr with the server binary's default filter
+/// (`RUST_LOG` overrides it, as it does for the server).
+fn init_live_logging() {
+    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(datacenter_agent::logging::default_log_directives(false))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .init();
 }
 
 #[derive(Debug, Parser)]

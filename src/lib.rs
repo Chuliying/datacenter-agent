@@ -18,7 +18,6 @@ pub mod agent;
 pub mod appstate;
 pub mod config;
 pub mod fault;
-pub mod llm_connector;
 pub mod logging;
 pub mod mcp_client;
 pub mod model;

@@ -24,7 +24,8 @@ version = 1
 # the call site that depends on it.
 #
 # Currently implemented, good for reference:
-#   * agent_system              — legacy monolith analytics prompt (eval baseline).
+#   * agent_system              — retired monolith prompt; no code loads it (kept as the
+#                                 chart-block reference, see src/agent/chart.rs).
 #   * greeting_fetcher_system   — greeting pipeline: the data-fetch stage.
 #   * greeting_analyst_system   — greeting pipeline: the C-suite greeting writer (terminal).
 #   * greeting_user             — greeting pipeline: the boot-time request prompt.

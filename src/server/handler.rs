@@ -27,8 +27,6 @@ use tracing::{instrument, warn, Instrument};
 
 use rand::seq::SliceRandom;
 
-use futures::StreamExt;
-
 use super::dto::{
     AgentRequest, GreetingResponse, IntentResolvedData, ReadyBody, ReadyChecks, StageData,
     StagePhase, StreamFrame, ToolArgsData, ToolCallData, UsageData,
@@ -52,10 +50,9 @@ use crate::agent::wiring::{
 use crate::fault::{seal, ClientFault, FaultCode, StableCode};
 use crate::runtime::audit::{hash_identifier, AuditCtx, AuditEvent, AuditWriter};
 use crate::runtime::guardrails::answer_policy::{AlwaysAnswerPolicy, AnswerPolicy};
-use crate::runtime::schema::{AgentTurnFrame, AgentTurnInput, NormalizedInput};
+use crate::runtime::schema::{AgentTurnInput, NormalizedInput};
 use crate::runtime::turn::{
-    append_memory_turn_if_enabled, plan_stream_turn, AgentPort, AgentTurnDeps, StreamPlan,
-    TurnEvent,
+    append_memory_turn_if_enabled, plan_stream_turn, AgentTurnDeps, StreamPlan,
 };
 use crate::server::authz::{
     authorize_pipeline, authorize_ss_chat, greeting_capabilities, greeting_scope_allows,
@@ -272,23 +269,6 @@ fn status_to_app_error(status: u16, code: &'static str) -> AppError {
     }
 }
 
-/// A no-op [`AgentPort`] to satisfy [`AgentTurnDeps`]. [`plan_stream_turn`] runs
-/// only the synchronous prelude and never touches the agent transport, but the
-/// shared deps struct requires one; `/agent/stream` drives the sub-agent pipeline
-/// itself rather than through this port.
-struct UnusedAgentPort;
-
-#[async_trait::async_trait]
-impl AgentPort for UnusedAgentPort {
-    async fn stream_turn(
-        &self,
-        _input: AgentTurnInput,
-    ) -> crate::runtime::error::RuntimeResult<futures::stream::BoxStream<'static, AgentTurnFrame>>
-    {
-        Ok(futures::stream::empty().boxed())
-    }
-}
-
 /// Server-Sent Events analytics front door that runs the **full runtime turn**
 /// (guardrails → intent → memory → audit) and then routes to the sub-agent
 /// pipeline the resolved intent selects: the report pipeline when a report was
@@ -298,9 +278,8 @@ impl AgentPort for UnusedAgentPort {
 /// `insight_stream` / `report_stream` handlers drove one fixed pipeline directly and bypassed the
 /// runtime; this one reuses the runtime's [`plan_stream_turn`] prelude verbatim (no
 /// duplicated guardrail/intent logic), then streams the chosen pipeline's rich stage
-/// frames through the `insight_frames` mapping — and replicates the runtime turn's
-/// two post-stream side effects
-/// (`ResponseCompleted` / `ResponseFailed` audit + session-memory append).
+/// frames through the `insight_frames` mapping — and writes the turn's two post-stream side
+/// effects (`ResponseCompleted` / `ResponseFailed` audit + session-memory append).
 ///
 /// The streaming body is shared with [`ss_chat_stream`] through [`run_chat_stream`]; this handler
 /// contributes the route's own two decisions: the runtime's configured answer policy (so
@@ -324,6 +303,23 @@ pub async fn agent_stream(
         session_id = req.session_id.as_deref().unwrap_or(""),
         option_id = req.option_id.as_deref().unwrap_or(""),
     );
+    agent_stream_turn(state, identity, req)
+        .instrument(span)
+        .await
+}
+
+/// One `/agent/stream` turn for a caller inside the process: the body [`agent_stream`] runs
+/// ([`run_chat_stream`] with the route's own gate, [`authorize_agent_route`], and selector,
+/// [`select_agent_pipeline`]), for an `identity` the caller supplies rather than one the identity
+/// middleware resolved from a Falcon token. Returns the same SSE response.
+///
+/// The eval CLI's live mode runs its cases through this, so it measures the pipeline production
+/// serves (see `runtime::eval::runner`).
+pub(crate) async fn agent_stream_turn(
+    state: AppState,
+    identity: IdentityContext,
+    req: AgentRequest,
+) -> Result<Response, AppError> {
     run_chat_stream(
         state,
         identity,
@@ -333,7 +329,6 @@ pub async fn agent_stream(
         authorize_agent_route,
         select_agent_pipeline,
     )
-    .instrument(span)
     .await
 }
 
@@ -642,8 +637,8 @@ fn select_ss_report_pipeline(
 /// The streaming body shared by every SSE chat front door ([`agent_stream`], [`ss_chat_stream`]).
 ///
 /// Runs the runtime prelude, acts on the resulting [`StreamPlan`], drives `select_pipeline`'s
-/// orchestrator on a [`ChannelSink`], maps its events into [`StreamFrame`]s, and replicates the
-/// runtime turn's two post-stream side effects (audit + session-memory append). A route
+/// orchestrator on a [`ChannelSink`], maps its events into [`StreamFrame`]s, and writes the turn's
+/// two post-stream side effects (audit + session-memory append). A route
 /// contributes exactly three things:
 ///
 /// - `route` — the audit `route` label, and the prefix on this handler's own warnings;
@@ -670,9 +665,7 @@ async fn run_chat_stream(
             ))?;
 
     // ── runtime prelude: audit, guardrails, intent, answer policy, memory ──
-    // Reuses the runtime turn's synchronous prelude verbatim. The dummy port +
-    // no-op emit are never exercised by `plan_stream_turn`; this handler owns
-    // the streaming itself.
+    // Reuses the runtime turn's synchronous prelude verbatim; this handler owns the streaming.
     let request_id = uuid::Uuid::new_v4();
     let audit_ctx = AuditCtx {
         request_id: request_id.to_string(),
@@ -700,8 +693,6 @@ async fn run_chat_stream(
         .map(|tool| tool.function.name.clone())
         .collect::<Vec<_>>();
     let plan = {
-        let unused = UnusedAgentPort;
-        let emit_noop = |_event: TurnEvent| {};
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
             input_pipeline: &runtime.input_pipeline,
@@ -709,9 +700,7 @@ async fn run_chat_stream(
             answer_policy: answer_policy.unwrap_or(runtime.answer_policy.as_ref()),
             llm_normalizer: runtime.llm_normalizer.as_deref(),
             sessions: runtime.sessions.as_deref(),
-            agent: &unused,
             audit: &audit,
-            emit: &emit_noop,
             authz: Some(&state.authz),
             advertised_tools: &advertised,
             insight_grant: &state.insight_grants.fetcher,
@@ -865,12 +854,12 @@ async fn run_chat_stream(
     let sessions = runtime.sessions.clone();
 
     let sse_stream = async_stream::stream! {
-        // `intent.resolved` first, mirroring the runtime turn's ordering.
+        // `intent.resolved` first, before any token.
         yield Ok::<_, Infallible>(sse_event(StreamFrame::IntentResolved {
             data: IntentResolvedData { intent, candidate_intents },
         }));
         // A disclaimer prefix, if the answer policy asked for one (transient — the
-        // pipeline's terminal `clear` supersedes it, exactly as the runtime turn does).
+        // pipeline's terminal `clear` supersedes it).
         if !prefix.is_empty() {
             yield Ok::<_, Infallible>(sse_event(StreamFrame::Token { data: prefix }));
         }
@@ -936,15 +925,20 @@ async fn run_chat_stream(
                 failure = Some(fault);
             }
             Err(join) => {
-                // The client already has its terminal frame; the failure is only logged.
-                warn!(%route, "chat stream: agent task failed after the terminal frame: {join}");
+                // The client already has its terminal frame; the failure is only logged — through
+                // the shared sanitiser, since a panic message is arbitrary text.
+                warn!(
+                    %route,
+                    detail = %crate::mcp_client::log_detail(&join.to_string()),
+                    "chat stream: agent task failed after the terminal frame"
+                );
             }
             // A `Final` whose `Finished` event the lossy channel dropped ends with no terminal
             // frame and no audit — a known gap, not handled here.
             Ok(_) => {}
         }
 
-        // ── post-stream side effects (parity with the runtime turn) ──
+        // ── post-stream side effects: audit, and memory on a completed answer ──
         let duration_ms = started.elapsed().as_millis() as u64;
         if let Some(fault) = failure {
             if let Err(e) = audit
@@ -981,7 +975,7 @@ async fn run_chat_stream(
                 warn!(error = %e, %route, "chat stream: audit ResponseCompleted failed");
             }
         }
-        // else: aborted (no Finished/Error) — mirror `stream_agent_response` (no extra audit).
+        // else: aborted (no Finished/Error) — no terminal audit record.
     };
 
     Ok(Sse::new(sse_stream)
@@ -1218,7 +1212,7 @@ async fn run_chat_completions(
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
 
     // ── runtime prelude, shared verbatim with /agent/stream: audit, guardrails, intent, answer
-    //    policy. The dummy port + no-op emit are never exercised by `plan_stream_turn`. ──
+    //    policy. ──
     let request_id = uuid::Uuid::new_v4();
     let audit_ctx = AuditCtx {
         request_id: request_id.to_string(),
@@ -1241,8 +1235,6 @@ async fn run_chat_completions(
     let audit = AuditWriter::new(runtime.audit_sink.clone(), runtime.audit_failure_policy);
 
     let plan = {
-        let unused = UnusedAgentPort;
-        let emit_noop = |_event: TurnEvent| {};
         let advertised = state
             .tools
             .iter()
@@ -1254,9 +1246,7 @@ async fn run_chat_completions(
             answer_policy: runtime.answer_policy.as_ref(),
             llm_normalizer: runtime.llm_normalizer.as_deref(),
             sessions: runtime.sessions.as_deref(),
-            agent: &unused,
             audit: &audit,
-            emit: &emit_noop,
             authz: Some(&state.authz),
             advertised_tools: &advertised,
             insight_grant: &state.insight_grants.fetcher,
@@ -2109,6 +2099,62 @@ mod tests {
         );
     }
 
+    /// `/agent/stream` streams the answer policy's disclaimer as a token right after
+    /// `intent.resolved`, before any pipeline frame. (The prelude half — that a low-confidence
+    /// turn carries the prefix — is `runtime::turn::tests::plan_carries_disclaimer_prefix`.)
+    #[tokio::test]
+    async fn agent_stream_streams_the_disclaimer_before_the_pipeline() {
+        let llm = crate::test_support::ScriptedChatCompletions::start();
+        let provider = crate::test_support::ScriptedPermissionsProvider::documented(
+            9,
+            &[
+                "hdrenewables:elecsvc:starcharger:finance",
+                "hdrenewables:elecsvc:starcharger:opperf",
+                "hdrenewables:elecsvc:starcharger:bizdev",
+            ],
+        );
+        let (state, _mcp) = crate::test_support::runtime_app_state_with_fixtures(
+            provider,
+            llm.base_url.clone(),
+            crate::mcp_error_taint::DATA_TOOLS,
+        )
+        .await;
+        let response = crate::server::route::build_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/agent/stream")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", crate::test_support::TEST_TOKEN),
+                    )
+                    .header("x-falcon-authorization", "Bearer delegated-local-token")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({"prompt": "營收 充電"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        let frames: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("a JSON frame"))
+            .collect();
+        assert_eq!(frames[0]["event"], "intent.resolved", "{body}");
+        assert_eq!(frames[1]["event"], "token", "{body}");
+        assert!(
+            frames[1]["data"]
+                .as_str()
+                .is_some_and(|data| data.starts_with("（以下為初步判讀")),
+            "{body}"
+        );
+        assert_eq!(frames[2]["event"], "stage", "{body}");
+    }
+
     /// The SS route through the real router with its real grant: an `unknown`-intent prompt is
     /// **answered**, only `ss_*` tools are exposed, and — the regression this test exists for —
     /// the second turn of a session actually sees the first turn's memory.
@@ -2508,6 +2554,21 @@ mod tests {
         /// Each test's markers are its own: tests share the process-wide log capture.
         const V1_PANIC_SECRET: &str = "sealedexitv1panic6e2b90";
         const UNKNOWN_SECRET: &str = "sealedexitunknownc2d9b8";
+        /// The drop-bomb panic's markers: a plain one to find the log line, and a URL with a token.
+        const DROP_SECRET: &str = "sealedexitdropbomb4c81e2";
+        const DROP_URL: &str =
+            "http://10.9.8.7/sealedexitdroppath7d20/probe?token=sealedexittok91f3";
+
+        /// Panics when dropped. Held by a stage, it goes off when the pipeline task drops its
+        /// orchestrator — after the run returned its `Final` and `Finished` went out — so the task
+        /// fails after the terminal frame.
+        struct DropBomb;
+
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("drop bomb {DROP_SECRET} {DROP_URL}");
+            }
+        }
         /// More deltas than the channel holds ([`INSIGHT_STREAM_BUFFER`]), so with the body not
         /// yet read the stage's terminal `Error` event is dropped.
         const FLOOD: usize = 9000;
@@ -2524,6 +2585,7 @@ mod tests {
             id: SubAgentId,
             behavior: Behavior,
             sink: Arc<dyn EventSink>,
+            _bomb: Option<DropBomb>,
         }
 
         #[async_trait::async_trait]
@@ -2568,6 +2630,14 @@ mod tests {
         }
 
         fn pipeline_of(behavior: Behavior, sink: Arc<dyn EventSink>) -> (Orchestrator, PipelineId) {
+            pipeline_with(behavior, sink, None)
+        }
+
+        fn pipeline_with(
+            behavior: Behavior,
+            sink: Arc<dyn EventSink>,
+            bomb: Option<DropBomb>,
+        ) -> (Orchestrator, PipelineId) {
             let id = PipelineId("scripted".into());
             let mut orch = Orchestrator::new();
             orch.insert(
@@ -2576,6 +2646,7 @@ mod tests {
                     id: SubAgentId("scripted".into()),
                     behavior,
                     sink,
+                    _bomb: bomb,
                 })],
             );
             (orch, id)
@@ -2622,6 +2693,14 @@ mod tests {
             sink: Arc<dyn EventSink>,
         ) -> Selected {
             Ok(pipeline_of(Behavior::Final, sink))
+        }
+        fn final_then_drop_bomb(
+            _: &AppState,
+            _: &NormalizedInput,
+            _: &AuthorizationDecision,
+            sink: Arc<dyn EventSink>,
+        ) -> Selected {
+            Ok(pipeline_with(Behavior::Final, sink, Some(DropBomb)))
         }
         fn unknown_pipeline(
             _: &AppState,
@@ -2866,6 +2945,50 @@ mod tests {
                         .any(|record| record.contains("response_completed")),
                     "{:?}",
                     out.audit
+                );
+            })
+            .await
+        }
+
+        /// The task fails *after* the terminal frame (the stage's drop bomb goes off once `Finished`
+        /// went out): the turn stays completed — one `done`, no `error` frame, one
+        /// `ResponseCompleted`, no `ResponseFailed` — and the panic text reaches the log only
+        /// through the sanitiser, its URL redacted.
+        #[tokio::test]
+        async fn a_task_failing_after_the_terminal_frame_stays_completed_and_logs_sanitised() {
+            guarded(async {
+                let out = sse_run(final_then_drop_bomb, Duration::ZERO).await;
+                assert_eq!(frames(&out.body, "done"), 1, "{}", out.body);
+                assert_eq!(frames(&out.body, "error"), 0, "{}", out.body);
+                let count = |kind: &str| out.audit.iter().filter(|r| r.contains(kind)).count();
+                assert_eq!(count("response_completed"), 1, "{:?}", out.audit);
+                assert_eq!(count("response_failed"), 0, "{:?}", out.audit);
+
+                let log = crate::mcp_error_taint::captured_log();
+                let ours: Vec<&str> = log
+                    .lines()
+                    .filter(|line| {
+                        crate::mcp_error_taint::line_target(line)
+                            .is_some_and(|target| target.starts_with("datacenter_agent"))
+                    })
+                    .collect();
+                let scheme_part = DROP_URL.split('?').next().expect("a URL");
+                for line in &ours {
+                    assert!(!line.contains(scheme_part), "a raw URL in the log: {line}");
+                    assert!(
+                        !line.contains("sealedexittok91f3"),
+                        "a token in the log: {line}"
+                    );
+                }
+                let logged = ours
+                    .iter()
+                    .filter(|line| line.contains(DROP_SECRET))
+                    .collect::<Vec<_>>();
+                assert_eq!(logged.len(), 1, "the failure is logged once: {logged:#?}");
+                assert!(
+                    logged[0].contains("failed after the terminal frame"),
+                    "{}",
+                    logged[0]
                 );
             })
             .await

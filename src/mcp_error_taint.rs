@@ -17,9 +17,8 @@
 //! Every test here goes through the **real** HTTP transport: `McpClient::connect_http` against a
 //! [`FakeMcpHttp`] on loopback, whose URL carries a random marker in its path and another in a
 //! `token` query parameter. Each failure mode is driven to every outward artifact it can reach —
-//! the model's tool message (pipeline and legacy loop), the fatal `AgentError`, and, through the
-//! real handlers, the SSE error frame, the OpenAI-compatible error object and the audit records —
-//! and each artifact is checked for the markers, `reqwest`, `rmcp::` and `http`. The server log
+//! the model's tool message, the fatal `AgentError`, and, through the real handlers, the SSE error
+//! frame, the OpenAI-compatible error object and the audit records — and each artifact is checked for the markers, `reqwest`, `rmcp::` and `http`. The server log
 //! must carry the `ref_id` the artifacts show, and our own log lines must not carry the markers.
 //!
 //! They live in the crate (not `tests/`) because the handler-level half needs `test_support`,
@@ -37,7 +36,6 @@ use crate::config::McpConfig;
 use crate::fault::FaultCode;
 use crate::fault_taint::{assert_fault_outward, Outward, SealLedger, Surface};
 use crate::mcp_client::{McpClient, ToolFailureKind, UPSTREAM_MESSAGE_MAX_CHARS};
-use crate::model::GenerationConfig;
 use crate::test_support::{
     install_tracing_capture, runtime_app_state_over_mcp, CapturingAuditSink, FakeMcpHttp,
     FakeMcpMode, FakeMcpUrlShape, FakeRedirectTarget, ScriptedChatCompletions,
@@ -544,8 +542,8 @@ async fn an_is_error_result_is_ok_with_one_warning_and_no_forged_line() {
     .await
 }
 
-/// A tool name is third-party input (the legacy loop passes the model's; later, servers advertise
-/// them): a newline in it must not start a forged line in our log.
+/// A tool name is third-party input (servers advertise them): a newline in it must not start a
+/// forged line in our log.
 #[tokio::test]
 async fn a_hostile_tool_name_cannot_forge_a_log_line() {
     guarded(async {
@@ -1480,24 +1478,6 @@ async fn a_json_rpc_error_message_reaches_the_model_truncated_and_never_the_agen
     .await
 }
 
-// ──── the legacy loop (`llm_connector`, the eval runner's path) ────
-
-fn legacy_cfg(base_url: &str) -> GenerationConfig {
-    GenerationConfig {
-        system: "system".into(),
-        user_prompt: "revenue please".into(),
-        history: Vec::new(),
-        api_key: "test-key".into(),
-        model: "test/model".into(),
-        base_url: base_url.into(),
-        app_url: None,
-        app_title: None,
-        temperature: 0.0,
-        top_p: 1.0,
-        max_tokens: 16,
-    }
-}
-
 /// The tool messages the model was sent, in order.
 fn tool_messages(llm: &ScriptedChatCompletions) -> Vec<String> {
     llm.request_bodies()
@@ -1514,64 +1494,6 @@ fn tool_messages(llm: &ScriptedChatCompletions) -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .collect()
-}
-
-async fn legacy_loop_tool_message(failure: &Failure) -> (FakeMcpHttp, String) {
-    let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
-    let client = connect(&fake).await;
-    let handle = client.handle();
-    let tools = Arc::new(handle.list_openrouter_tools().await.expect("tools/list"));
-    failure.apply(&fake).await;
-    let llm = ScriptedChatCompletions::start();
-    crate::llm_connector::generate(legacy_cfg(&llm.base_url), tools, handle)
-        .await
-        .expect("the legacy loop answers after a failed tool call");
-    let messages = tool_messages(&llm);
-    let message = messages
-        .first()
-        .cloned()
-        .expect("the failed call must reach the model as a tool message");
-    (fake, message)
-}
-
-#[tokio::test]
-async fn the_legacy_loop_tool_message_leaks_nothing() {
-    guarded(async {
-        for failure in [
-            Failure::Gone,
-            Failure::Mode(FakeMcpMode::Http500),
-            Failure::Mode(FakeMcpMode::SessionLost),
-        ] {
-            let (fake, message) = legacy_loop_tool_message(&failure).await;
-            assert!(message.contains("ERROR: tool call failed"), "{message}");
-            assert_clean(
-                &format!("legacy tool message ({failure:?})"),
-                &message,
-                &fake,
-            );
-            assert_log_correlates(&ref_ids(&message), &fake);
-        }
-    })
-    .await
-}
-
-#[tokio::test]
-async fn the_legacy_loop_shows_the_model_a_json_rpc_error_message() {
-    guarded(async {
-        let (message, kept, tail) = long_upstream_message();
-        let (fake, tool_message) =
-            legacy_loop_tool_message(&Failure::Mode(FakeMcpMode::JsonRpcError {
-                code: -32602,
-                message,
-            }))
-            .await;
-        assert_clean("legacy tool message (JSON-RPC)", &tool_message, &fake);
-        // JSON-escaped in the request body; the kept prefix is plain text plus `電`, which serde_json
-        // leaves unescaped.
-        assert!(tool_message.contains(&kept), "{tool_message}");
-        assert!(!tool_message.contains(&tail), "{tool_message}");
-    })
-    .await
 }
 
 // ──── through the real handlers ────

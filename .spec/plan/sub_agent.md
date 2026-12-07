@@ -35,7 +35,7 @@ exist in the tree. The real starting point:
   `/agent/stream` and `/report` + `/report/stream` differ **only by system prompt and
   `max_tokens`** (`agent_system` @ 4096 vs `report_system` @ 16384). All four feed the *same*
   full tool set into the *same* streaming tool-loop
-  ([`llm_connector::agent_stream`](../../src/llm_connector/agent.rs)).
+  (`llm_connector::agent_stream`).
 - **A pre-existing `runtime/` turn-orchestrator — NOT the contract's orchestrator.**
   [`runtime/orchestrator.rs`（現 `turn.rs`）](../../src/runtime/turn.rs) owns `run_agent_turn`, an
   `AgentPort` trait, and an *input* "pipeline" (normalize → guard → intent → slots) plus
@@ -96,7 +96,7 @@ it processes, i.e. the `run` procedure). Two provenances, one `SubAgent` trait: 
 **code-defined** (`agents.rs` — arbitrary Logic, any component absent). This plan's two
 endpoints (§10) are *all config* agents; `agents.rs` exists for the cases a prompt can't express
 and stays empty until one appears. The Logic can be iterative — the fetcher's "loop tool calls
-until the data is ready" *is* the built-in loop ([`llm_connector/agent.rs`](../../src/llm_connector/agent.rs),
+until the data is ready" *is* the built-in loop (`llm_connector/agent.rs`,
 `MAX_ITERATIONS`), driven by the model, not a fixed script.
 
 ---
@@ -334,7 +334,7 @@ granted tool subsets, that is wrong.
   agents may share one config; build one client per distinct config, not per agent).
 - **Global attribution block.** OpenRouter `HTTP-Referer` / `X-Title` identify the *app*, not a
   per-agent provider — keep them as one app-level block (they already live in
-  [`client.rs::build_client`](../../src/llm_connector/client.rs)), not per-`ResolvedLlm`.
+  `client.rs::build_client`), not per-`ResolvedLlm`.
 - **Exit check (factory):** a live smoke test against one real model per available provider kind;
   a unit test asserting one client is built for two agents sharing a `ResolvedLlm`.
 
@@ -396,7 +396,7 @@ channel drops on a full buffer and never stalls token generation. If lossless de
 use an unbounded channel or hand the blocking send to a spawned drainer — a later refinement, not
 a launch requirement.
 
-- `AgentEvent` **supersedes the monolith's [`LlmEvent`](../../src/llm_connector/agent.rs)** at the
+- `AgentEvent` **supersedes the monolith's `LlmEvent`** at the
   sub-agent layer: it keeps `Token`→`ContentDelta`, `ToolCalled`/`ToolResult`→`ToolStarted`/
   `ToolProduced`, `Done`→`Finished`, `Error`→`Error`, and **adds** `ReasoningDelta`, the `Stage*`
   trio, and artifact-keyed tool results. `LlmEvent::Clear` (the "these were thinking tokens, clear

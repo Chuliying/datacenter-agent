@@ -25,15 +25,14 @@
 //!   pipeline stage transitions, emitted from *outside* [`SubAgent::run`](crate::agent::engine::SubAgent),
 //!   so the normative `run(payload) -> Result<payload>` morphism is unchanged.
 //!
-//! This is the same idiom as the runtime's `TurnEmit` sink, one layer down: a no-op
-//! ([`NullSink`]) serves the buffered path and every unit test, while [`ChannelSink`] forwards to
-//! SSE.
+//! A no-op ([`NullSink`]) serves the buffered path and every unit test, while [`ChannelSink`]
+//! forwards to SSE.
 //!
 //! # References
 //!
 //! - Sub-agent plan §8 — the streaming event architecture (Path A)
 
-#![allow(dead_code)] // groundwork: emitted by the streaming path, drained once wired behind AgentPort.
+#![allow(dead_code)] // groundwork: some variants are emitted but not yet drained by any host.
 
 use crate::agent::config::SubAgentId;
 use crate::agent::payload::{ArtifactKey, PayloadKind};
@@ -52,10 +51,9 @@ pub enum StageOutcome {
 
 /// One event on the sub-agent layer's ordered stream.
 ///
-/// A superset of the monolith's `LlmEvent`: it keeps content / tool / done framing and adds a
-/// distinct reasoning channel, per-stage framing, and artifact-keyed tool results. The
-/// `PipelineAgentPort` is the single point that maps these down to the runtime's user-facing
-/// `TurnEvent`s (plan §8.2 / §9); internal variants stay audit-only on the wire.
+/// Content / tool / done framing plus a distinct reasoning channel, per-stage framing, and
+/// artifact-keyed tool results. The handlers map these onto their wire frames (`/agent/stream`'s
+/// `insight_frames`); internal variants are not sent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     // ── pipeline framing — emitted by the Orchestrator, from OUTSIDE run() ──
@@ -178,7 +176,7 @@ pub enum AgentEvent {
     Error(ClientFault),
 }
 
-/// The injected sink: sync, fire-and-forget (mirroring the runtime's `TurnEmit`).
+/// The injected sink: sync, fire-and-forget.
 ///
 /// Emission must never block the agent, so implementations drop rather than await.
 pub trait EventSink: Send + Sync {

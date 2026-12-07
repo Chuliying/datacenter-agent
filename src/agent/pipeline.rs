@@ -63,7 +63,7 @@
 //! - `config/prompt_guide/report_{analyst,composer}_system.md` — the `/report` stage instructions
 //! - `config/report_template/report.html` — the boot-loaded HTML template the renderer fills
 
-#![allow(dead_code)] // groundwork: the pipeline is assembled + tested, not yet wired behind AgentPort.
+#![allow(dead_code)] // groundwork: parts of the pipeline API have no production caller yet.
 
 use std::collections::HashMap;
 use std::sync::Arc;

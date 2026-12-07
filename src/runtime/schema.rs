@@ -80,33 +80,3 @@ pub struct NormalizedInput {
     /// Non-fatal warnings.
     pub warnings: Vec<RuntimeWarning>,
 }
-
-/// Internal turn frames used by the orchestrator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum AgentTurnFrame {
-    /// A token fragment.
-    Token { data: String },
-    /// Clear any accumulated answer buffer.
-    Clear,
-    /// Tool call metadata, internal only.
-    ToolCalled {
-        /// Tool name.
-        name: String,
-        /// SHA-256 hash of tool arguments.
-        args_hash: String,
-    },
-    /// Tool result metadata, internal only.
-    ToolResult {
-        /// Tool name.
-        name: String,
-        /// Result byte length.
-        bytes: usize,
-        /// Whether the tool call succeeded.
-        ok: bool,
-    },
-    /// Completed normally.
-    Done,
-    /// Terminal error.
-    Error { data: String },
-}

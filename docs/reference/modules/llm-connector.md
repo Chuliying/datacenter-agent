@@ -2,14 +2,14 @@
 
 > ← 回 [模組總覽](./index.md) ｜ [專案主體](../index.md)
 >
-> **Source**：[`src/llm_connector/mod.rs`](../../../src/llm_connector/mod.rs)（“OpenRouter LLM connector with MCP tool-calling”）
+> **Source**：`src/llm_connector/mod.rs`（“OpenRouter LLM connector with MCP tool-calling”）
 
 ## 職責
 OpenRouter（OpenAI-compatible）LLM 連接 + MCP tool-calling 迴圈 —— agentic flow 的心臟。
 
 ## 結構
 
-子檔案分工見各檔 `//!`（[`mod.rs`](../../../src/llm_connector/mod.rs) 入口與 `LlmEvent`、`agent.rs` tool-calling 迴圈、`client.rs` async-openai client → OpenRouter）。
+子檔案分工見各檔 `//!`（`mod.rs` 入口與 `LlmEvent`、`agent.rs` tool-calling 迴圈、`client.rs` async-openai client → OpenRouter）。
 
 ## 兩個入口
 

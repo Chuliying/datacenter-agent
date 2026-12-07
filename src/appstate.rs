@@ -29,7 +29,6 @@ use crate::config::{
     AppConfig, AuthzConfig, IdentityConfig, ReportGrants, ResolvedIdentityConfig, SsReportGrants,
 };
 use crate::mcp_client::McpHandle;
-use crate::model::{GenerationConfig, History};
 use crate::runtime::audit::{AuditFailurePolicy, AuditSink};
 use crate::runtime::config::RuntimeConfig;
 use crate::runtime::guardrails::answer_policy::AnswerPolicy;
@@ -121,7 +120,7 @@ fn resolve_identity_base_url(env: Option<&str>, config: Option<&str>) -> Result<
 
 /// LLM defaults sourced from the environment at startup.
 ///
-/// The per-request handler clones these into a fresh `GenerationConfig`.
+/// Every sub-agent pipeline resolves its LLM from these (see [`LlmDefaults::resolved`]).
 #[derive(Debug, Clone)]
 pub struct LlmDefaults {
     pub api_key: String,
@@ -187,10 +186,6 @@ impl LlmDefaults {
 /// cost up to kilobytes!).
 #[derive(Debug)]
 pub struct PromptBank {
-    /// Legacy monolith analytics system prompt. The live `/agent/stream` +
-    /// `/v1/chat/completions` endpoints drive the sub-agent pipeline (with its own per-stage
-    /// prompts under `config/prompt_guide/`); this prompt still backs the eval baseline runner.
-    pub agent_system: String,
     /// Greeting pipeline — the data-fetch stage's system prompt.
     pub greeting_fetcher_system: String,
     /// Greeting pipeline — the C-suite greeting writer (terminal stage) system prompt.
@@ -221,18 +216,17 @@ pub struct PromptBank {
 }
 
 impl PromptBank {
-    /// Pull the three required prompts out of an [`AppConfig`].
+    /// Pull the required prompts out of an [`AppConfig`].
     ///
     /// # Errors
     ///
-    /// Returns `Err` if any required prompt id — `agent_system`, the `greeting_*` ids, or the
+    /// Returns `Err` if any required prompt id — the `greeting_*` ids, or the
     /// `/insight` + `/report` stage prompts (`fetcher_system`, `analyst_system`, `charter_system`,
     /// `report_analyst_system`, `report_composer_system`), or the `/ss-chat` stage prompts
     /// (`ss_fetcher_system`, `ss_analyst_system`, `ss_charter_system`) — is missing from the
     /// loaded config.
     pub fn from_app_config(cfg: &AppConfig) -> Result<Self> {
         Ok(Self {
-            agent_system: cfg.get_prompt_by_id("agent_system")?.to_string(),
             greeting_fetcher_system: cfg.get_prompt_by_id("greeting_fetcher_system")?.to_string(),
             greeting_analyst_system: cfg.get_prompt_by_id("greeting_analyst_system")?.to_string(),
             greeting_user: cfg.get_prompt_by_id("greeting_user")?.to_string(),
@@ -339,6 +333,16 @@ pub struct AppRuntime {
     pub audit_failure_policy: AuditFailurePolicy,
 }
 
+/// The permissions provider of [`AppState::without_identity`]: no token resolves.
+struct NoIdentityProvider;
+
+#[async_trait::async_trait]
+impl PermissionsProvider for NoIdentityProvider {
+    async fn permissions(&self, _token: &str) -> crate::server::falcon::PermissionsResult {
+        Err(crate::server::falcon::PermissionsFailure::Unavailable)
+    }
+}
+
 impl AppState {
     pub fn new(
         app_config: &AppConfig,
@@ -349,7 +353,7 @@ impl AppState {
         prompts: Arc<PromptBank>,
         auth_token: String,
     ) -> Result<Self> {
-        let actor_key_pepper = Arc::new(crate::server::actor::load_actor_key_pepper()?);
+        let actor_key_pepper = crate::server::actor::load_actor_key_pepper()?;
         let identity_config = app_config
             .identity
             .as_ref()
@@ -359,13 +363,74 @@ impl AppState {
             FalconPermissionsClient::from_config(&identity_config)
                 .context("build Falcon permissions provider")?,
         );
+        require_rate_limit_for_identity(&app_config.rate_limit)?;
+        Self::assemble(
+            app_config,
+            mcp,
+            tools,
+            instructions,
+            llm,
+            prompts,
+            auth_token,
+            actor_key_pepper,
+            permissions_provider,
+        )
+    }
+
+    /// The state for a caller that runs turns inside the process and never serves HTTP — the eval
+    /// CLI's live mode, which hands [`agent_stream_turn`](crate::server::handler::agent_stream_turn)
+    /// an identity it built itself.
+    ///
+    /// The same runtime, grants, authorization mappings and boot validations as [`AppState::new`].
+    /// What it leaves out is the HTTP identity layer, so it needs neither `GLOBAL_TOKEN`,
+    /// `ACTOR_KEY_PEPPER` nor a Falcon base URL: the bearer token and the actor-key pepper are
+    /// random per process, and the permissions provider refuses every token. Never pass it to
+    /// [`build_router`](crate::server::build_router).
+    ///
+    /// # Errors
+    ///
+    /// The boot validations of [`AppState::new`] (grants, mappings, templates, runtime config).
+    pub fn without_identity(
+        app_config: &AppConfig,
+        mcp: McpHandle,
+        tools: Arc<Vec<ChatCompletionTool>>,
+        instructions: Arc<Option<String>>,
+        llm: LlmDefaults,
+        prompts: Arc<PromptBank>,
+    ) -> Result<Self> {
+        let random = || uuid::Uuid::new_v4().simple().to_string();
+        Self::assemble(
+            app_config,
+            mcp,
+            tools,
+            instructions,
+            llm,
+            prompts,
+            random(),
+            format!("{}{}", random(), random()).into_bytes(),
+            Arc::new(NoIdentityProvider),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        app_config: &AppConfig,
+        mcp: McpHandle,
+        tools: Arc<Vec<ChatCompletionTool>>,
+        instructions: Arc<Option<String>>,
+        llm: LlmDefaults,
+        prompts: Arc<PromptBank>,
+        auth_token: String,
+        actor_key_pepper: Vec<u8>,
+        permissions_provider: Arc<dyn PermissionsProvider>,
+    ) -> Result<Self> {
+        let actor_key_pepper = Arc::new(actor_key_pepper);
         let http = Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
             .context("build /ready probe http client")?;
         let runtime = build_runtime(app_config)?;
 
-        require_rate_limit_for_identity(&app_config.rate_limit)?;
         let authz = app_config
             .authz
             .clone()
@@ -458,49 +523,6 @@ impl AppState {
             authz,
             report_grants,
         })
-    }
-
-    /// Assemble a [`GenerationConfig`] for one legacy [`llm_connector`](crate::llm_connector)
-    /// tool-calling run.
-    ///
-    /// The effective system prompt is `base_system` with the MCP server's conventions appended
-    /// (when present), mirroring the orchestrator, plus a `# Current Time` header. LLM parameters
-    /// are cloned from [`LlmDefaults`]. The `/insight` and `/report` endpoints now drive the
-    /// sub-agent pipeline instead; this helper is retained for the monolith loop's remaining
-    /// callers.
-    pub fn generation_config(
-        &self,
-        base_system: &str,
-        user_prompt: String,
-        history: Vec<History>,
-    ) -> GenerationConfig {
-        let system_base = match self.instructions.as_deref() {
-            Some(instr) if !instr.trim().is_empty() => {
-                format!("{base_system}\n\n# MCP server conventions (apply to all tools)\n{instr}")
-            }
-            _ => base_system.to_string(),
-        };
-
-        // Make LLM time-aware. The header format is shared with the sub-agent path and the eval
-        // runner via `current_time_header`, so the three cannot drift.
-        let system = format!(
-            "{}{system_base}",
-            crate::agent::clock::current_time_header(&chrono::Local::now())
-        );
-
-        GenerationConfig {
-            system,
-            user_prompt,
-            history,
-            api_key: self.llm.api_key.clone(),
-            model: self.llm.model.clone(),
-            base_url: self.llm.base_url.clone(),
-            app_url: self.llm.app_url.clone(),
-            app_title: self.llm.app_title.clone(),
-            temperature: self.llm.temperature,
-            top_p: self.llm.top_p,
-            max_tokens: self.llm.max_tokens,
-        }
     }
 }
 

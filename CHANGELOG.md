@@ -130,6 +130,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `js-sys`/`web-sys` 0.3.103 → 0.3.107, `wasm-bindgen` (and `-macro`, `-macro-support`,
   `-shared`) 0.2.126 → 0.2.130, `wasm-bindgen-futures` 0.4.76 → 0.4.80. `reqwest` and `hyper` are
   unchanged (one version each).
+- **`eval --response --live` runs the production pipeline.** Each case now goes through the
+  `/agent/stream` turn — runtime prelude, authorization narrowing, sub-agent pipeline — as a
+  synthetic operator holding the three `starcharger` topic permission codes, instead of the legacy
+  single-loop tool caller. A failed turn (LLM or MCP error) fails its case with a `regression:`
+  line carrying only the stable code and the error ref, and the run goes on; the detail is logged,
+  sanitised, to stderr under that ref (the server's default log filter; `RUST_LOG` overrides).
+  It used to abort the whole run and print the raw error. Live mode prints one `stages:` line per
+  case, and `tokens` is now the sum of the pipeline's LLM usage, not a word count of the answer.
+
+### Removed
+
+- **The legacy tool-calling loop**: `llm_connector` (`agent_stream`, `generate`, `LlmEvent`),
+  `model::GenerationConfig`, `AppState::generation_config`, `PromptBank::agent_system`, and the
+  runtime turn's unused streaming half — `run_agent_turn`, `AgentPort`, `LlmAgentPort`,
+  `TurnEvent`, `AgentTurnOutcome`, `schema::AgentTurnFrame` and the `agent` / `emit` fields of
+  `AgentTurnDeps`. Production never ran any of it; `plan_stream_turn` is unchanged.
+  `config/prompt_guide/agent_system.md` and its `[prompts.agent_system]` entry stay (no code reads
+  them any more).
 
 ## [0.6.1] - 2026-09-15
 

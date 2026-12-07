@@ -29,7 +29,7 @@
 //!
 //! - Sub-agent contract, PART B — `.spec/contract/sub_agent/sub_agent.rs`
 
-#![allow(dead_code)] // groundwork: the orchestrator is not wired behind AgentPort yet.
+#![allow(dead_code)] // groundwork: parts of the orchestrator API have no production caller yet.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

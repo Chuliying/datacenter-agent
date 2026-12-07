@@ -171,9 +171,7 @@ pub struct McpConfig {
     /// It bounds one call, not a stage. Each `McpTool` absorbs its own first failure and tool calls
     /// run one after another, so on a hung upstream a stage can take up to (granted data tools + 1)
     /// × this before it fails — 7 × 60 s for the six report-fetcher tools (pinned by
-    /// `mcp_error_taint::a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`). The
-    /// legacy `llm_connector` loop has no per-stage failure cap: up to 16 iterations, each running
-    /// every tool call the model asks for, each failure costing up to this.
+    /// `mcp_error_taint::a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`).
     #[serde(default = "default_tool_call_timeout_ms")]
     pub tool_call_timeout_ms: std::num::NonZeroU64,
 }

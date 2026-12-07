@@ -1237,7 +1237,6 @@ fn llm_defaults() -> LlmDefaults {
 /// — only that the field is populated.
 fn prompt_bank() -> PromptBank {
     PromptBank {
-        agent_system: String::new(),
         greeting_fetcher_system: String::new(),
         greeting_analyst_system: String::new(),
         greeting_user: String::new(),

@@ -3,7 +3,7 @@
 ## Plan
 
 - Format: canonical-v2
-- Concurrency: 1
+- Concurrency: 2
 - Intent: 把 MCP 錯誤與所有對外錯誤換成不含 transport／內部文字的型別、把 rmcp client 升到 3.12、刪掉 legacy 迴圈，然後在這個基礎上從 `main` 重做「同時連多台 MCP server」（前綴命名、宣告式拓樸、工具目錄快照、catalog refresh）。
 - Scope: `refactor-plan.md` 第 7 節的 T0–T9。T01–T04 與多台無關，各自獨立進 `main`；T05–T08 是多台本身；T09 收尾。
 - Non-goals: `refactor-plan.md` 第 14 節全部，尤其是「哪個 Falcon 權限碼解鎖哪些工程工具」（X3、B17）、上游 server 升版、B10、`UnknownTool` 改可重試、`falcon-client` 的任何修改。
@@ -212,7 +212,7 @@
 
 ### T04 | delete-legacy-loop
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T01]
 - Blocker Reason: Q5 未回答：eval live 的遷移由這個 work item 做，還是 `eval-evaluator-registry-fix` 做。
 - Blocker Ref: local:../refactor-plan.md#Q5
@@ -228,7 +228,9 @@
 
 #### Definition of Done
 
-- `grep` 確認 `LlmAgentPort`、`generation_config`、`agent_stream` 在 `src`、`tests`、`examples` 為零。
+- `grep` 確認 `LlmAgentPort`、`generation_config`、`live_eval_system_prompt`、`llm_connector::agent_stream`、`llm_connector::generate` 在 `src`、`tests`、`examples` 為零（路由 handler `server::handler::agent_stream` 是另一個東西，保留）。
+- 一支測試用 stub 上游驅動 `run_response_live`，斷言跑的是正式 pipeline 的 stage 序列、給模型的工具就是合成權限集合放行的那些。
+- `run_agent_turn` 若沒有正式呼叫點就一併刪除，釘住 prelude 行為的測試改掛到 `plan_stream_turn` 或 handler，不直接丟掉。
 - CI 的兩個 eval 模式照過。
 - live 模式的人工驗證需要真的上游與 LLM key：列為使用者的後續項目，不在這裡做。
 
@@ -240,7 +242,7 @@
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
 ### T05 | declarative-topology-and-fleet
 

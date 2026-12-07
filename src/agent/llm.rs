@@ -253,8 +253,7 @@ fn build_client(resolved: &ResolvedLlm) -> Result<Client<OpenAIConfig>> {
 /// The OpenRouter app-attribution headers (`HTTP-Referer` / `X-Title`), baked in as reqwest default
 /// headers when present.
 ///
-/// Without these, OpenRouter shows the sub-agent's requests as "Unknown" on its dashboard. Parity
-/// with the legacy [`llm_connector`](crate::llm_connector) client, which sets the same headers.
+/// Without these, OpenRouter shows the sub-agent's requests as "Unknown" on its dashboard.
 ///
 /// # Errors
 ///

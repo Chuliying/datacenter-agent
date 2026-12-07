@@ -545,23 +545,31 @@ mod tests {
         let app = limited_app(1).await;
         let _ = app.clone().oneshot(authed("/agent/stream")).await.unwrap();
 
+        // The authored sentence, written out: its one variable part is the `Retry-After` value.
+        let sentence = |resp: &Response| {
+            let secs = resp.headers()[header::RETRY_AFTER]
+                .to_str()
+                .expect("an ASCII Retry-After")
+                .to_string();
+            format!("rate limited: retry after {secs}s")
+        };
+
         let standard = app.clone().oneshot(authed("/agent/stream")).await.unwrap();
         assert_eq!(standard.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_429_headers(&standard);
+        let expected = sentence(&standard);
         let body = body_json(standard).await;
-        assert!(
-            body["error"].is_string(),
-            "standard: {{\"error\": string}}, got {body}"
-        );
+        assert_eq!(body["error"], expected.as_str(), "standard: {body}");
         assert_eq!(body["code"], RATE_LIMIT_GLOBAL, "standard: {body}");
 
         let openai = app.oneshot(authed("/v1/chat/completions")).await.unwrap();
         assert_eq!(openai.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_429_headers(&openai);
+        let expected = sentence(&openai);
         let body = body_json(openai).await;
         assert_eq!(body["error"]["type"], "rate_limit_error");
         assert_eq!(body["error"]["code"], RATE_LIMIT_GLOBAL, "openai: {body}");
-        assert!(body["error"]["message"].is_string(), "got {body}");
+        assert_eq!(body["error"]["message"], expected.as_str(), "got {body}");
     }
 
     /// The per-actor limiter's wiring guard: without an identity on the request (the identity

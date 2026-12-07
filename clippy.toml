@@ -4,4 +4,5 @@
 disallowed-methods = [
     { path = "alloc::string::String::leak", reason = "turns run-time text into &'static str; outward error text must be authored" },
     { path = "alloc::boxed::Box::leak", reason = "turns run-time data into &'static; outward error text must be authored" },
+    { path = "alloc::vec::Vec::leak", reason = "turns run-time data into &'static; outward error text must be authored" },
 ]

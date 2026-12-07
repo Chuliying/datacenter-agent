@@ -1058,7 +1058,68 @@ test result: ok. 54 passed; 0 failed; 1 ignored（doctest）
 
 #### T09 待辦（文件、註解與測試健康度，不擋後續步驟）
 
-- `run_chat_stream` 的 `Err(join)`（terminal frame 之後）那一行 `warn!` 直接印 `{join}`，沒有經過共用的 `log_detail`。
 - `mcp_session_recovery` 的 `a_handshake_the_server_never_answers_ends_at_the_call_timeout` 在 6 個平行的負載下偶爾超過上界（執行者的穩定性重跑 1/20）；`server::rate_limit::tests::per_actor_rejection_audits_the_actor_without_leaking_network_metadata` 約 2%。
 - T03 的 `docs/reference` 敘述與第 12 節標記要對著最終程式再核一次。
+- `ErrorBody` 與 `OpenAiError` 欄位私有這件事沒有 `compile_fail` doctest；`clippy.toml` 的禁用清單被刪掉時沒有測試會失敗（lint 設定本來就只能靠 gate 的 clippy）。
+- `&'static str` 的型別守衛擋的是「順手把錯誤文字接上去」，不是蓄意繞過：`static OnceLock<String>` 加 `.as_str()` 仍然做得出 `&'static str`，參考文件要把它列在「不保證」。
+- `handler.rs` 已知缺口的註解可以補上「terminal frame 之後才 panic 或被取消」這個由 warn 分支處理的情況。
+
+#### T03 第二輪行為差異審查（一位全新 reviewer，opus／high，2026-12-07）
+
+沒有 Critical 或 Important。結論：任何事件順序下都不會出現 0 個或 2 個 terminal frame、也不會在 `done` 之後再送 `error`；找不到執行期失敗文字進到回應、frame、OpenAI 錯誤物件或 audit 的路徑；除 CHANGELOG 列出的項目外沒有其他對外行為差異。
+
+| 發現 | 處理 |
+|---|---|
+| terminal frame 之後 task 才 panic 時，那一行 `warn!` 直接印出 panic 訊息（reviewer 用 probe 讓一段含 token 的 URL 原樣進了 log） | 併入 T04 的工作樹修正：改走 `log_detail`，並加一支「`Final` 之後才 panic」的測試，同時釘住 `terminal_sent` 的兩個守衛 |
+| `clippy.toml` 沒擋 `Vec::leak` | 同上，加一條 |
+| rate-limit 與 `/v1` 逾時的句子沒有測試釘住確切文字 | 同上，在既有測試補斷言 |
+| client 斷線後 hyper 丟掉 body，stream 尾端的 audit 與 memory 寫入就不會執行（第一輪之前就是這個結構，reviewer 只靠讀碼判斷） | 範圍外，列為後續項目 |
+
+
+## T04-EVIDENCE
+
+### 呼叫端量測（第 3 項）
+
+| 名稱 | 正式程式的呼叫端 | 處置 |
+|---|---|---|
+| `run_agent_turn` | 0（只有 `runtime/turn.rs` 自己的測試） | 刪除 |
+| `AgentPort` | 2，都是 dummy：`server/handler.rs` 的 `UnusedAgentPort`（`run_chat_stream`、`run_chat_completions` 各一），只為了填 `AgentTurnDeps.agent`；`plan_stream_turn` 從不讀它。`LlmAgentPort` 從未被建構 | 刪除，連同 `AgentTurnDeps.agent` 與 `UnusedAgentPort` |
+| `TurnEvent` | 2，都是 no-op：上面兩處的 `emit_noop` 閉包，填 `AgentTurnDeps.emit`；`plan_stream_turn` 從不呼叫它 | 刪除，連同 `TurnEmit`、`AgentTurnDeps.emit` |
+| 只被它們用到的 | `AgentTurnOutcome`、`stream_agent_response`、`llm_event_to_turn_frame`、`schema::AgentTurnFrame` | 刪除 |
+
+`runtime/turn.rs` 測試 23 支：刪 8（7 支只釘被刪的迴圈：`maps_llm_events_to_runtime_frames`、`clear_frame_clears_buffer`、`tool_frames_are_audited`、`upstream_error_always_fails_truncation_aborts`、`streams_intent_resolved_then_tokens_then_done`、`an_upstream_error_frame_emits_the_sealed_fault_and_a_rejection_its_code`、`rest_consumes_same_turn_with_noop_emit`；1 支與既有 `plan_refuses_off_topic_input` 重複：`refusal_does_not_call_upstream`）／改接 10（9 支改接 `plan_stream_turn`：`prompt_injection_is_refused_and_audited`（原 `…_without_calling_upstream`）、`prompt_injection_refusal_is_not_persisted_to_memory`、兩支 `llm_normalizer_*`、`rejected_request_is_audited`、`memory_disabled_uses_client_history`、`memory_enabled_injects_context_and_clears_upstream_history`、`authorized_memory_context_drops_revoked_topics_and_audits_the_count`、`memory_scope_uses_actor_key_so_same_session_cannot_cross_users`；1 支改接 handler：`disclaimer_is_prepended_before_agent_tokens` → `server::handler::tests::agent_stream_streams_the_disclaimer_before_the_pipeline`）／保留 5（兩支 memory replay、三支 `plan_*`）。新增 1：`an_off_scope_refusal_is_persisted_to_memory`。`memory_enabled_…` 原本最後一段「回答後寫入記憶」是迴圈的行為；正式路徑由 `server::handler::tests::ss_chat_two_turn_memory_survives_the_replay_filter` 釘住。
+
+### legacy 洩漏測試 → 正式路徑的對應（第 4 項）
+
+| 刪除的測試 | 同一性質在正式路徑由誰釘住 |
+|---|---|
+| `mcp_error_taint::the_legacy_loop_tool_message_leaks_nothing`（Gone／500／SessionLost） | 模型看到的 tool message 就是 `McpTool` 的 `Rejected.reason`：`connection_refused_after_the_handshake_leaks_nothing`、`http_500_leaks_nothing`、`a_lost_session_leaks_nothing`（`tool_level` 檢查 reason 與 log 對應）；經過 handler：`an_unreachable_mcp_leaks_nothing_into_the_sse_error_frame_or_audit`、`an_http_500_leaks_nothing_into_the_sse_error_frame_or_audit`（`assert_handler_run_clean` 檢查 model tool messages） |
+| `mcp_error_taint::the_legacy_loop_shows_the_model_a_json_rpc_error_message` | `a_json_rpc_error_message_reaches_the_model_truncated_and_never_the_agent_error`、`a_json_rpc_error_message_reaches_the_model_but_no_handler_artifact` |
+| `tests/llm_connector.rs::live_generates_markdown_via_mcp`（`#[ignore]`，需真上游） | 沒有離線對應；live 模式改由 `runtime::eval::runner::tests::live_mode_runs_the_production_pipeline_with_the_operators_tools` 在 stub 上釘住，真上游的人工驗證仍是使用者的後續項目 |
+| `llm_connector::agent` 單元測試 12 支（tool-call 組裝、參數解析、finish reason） | 只釘被刪的迴圈，沒有對應；正式路徑的 LLM adapter 有 `agent::llm` 自己的測試 |
+| eval live 失敗（新增） | `runtime::eval::runner::tests::a_failing_mcp_tool_fails_the_case_with_only_the_code_and_ref`、`a_failing_llm_fails_the_case_with_only_the_code_and_ref` |
+
+### Gate
+
+```
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+test result: ok. 423 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### exit=0 :: bash .agent/skills/_shared/scripts/work-items.sh check
+### exit=0 :: python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan
+### stability :: 10/10 green
+### GATE PASS
+```
+
+### T04 編排者複驗（2026-12-07）
+
+- 共用 gate（`gate.sh`，含 lib 套件 10 次、6 個平行）在 T04 的樹上：fmt、clippy、`cargo test --offline`（lib 423、doctest 52）、兩支 eval、文件連結、work-item 與 plan 檢查全部 exit 0，穩定性 10/10，`### GATE PASS`。
+- 編排者逐行讀過正式程式的差異（`appstate.rs`、`handler.rs`、`runtime/eval/runner.rs`、`bin/eval.rs`、`turn.rs` 的非測試部分）。淨變動 −1,416 行。
+- 接受的偏離：整個 `llm_connector` 模組刪除（`build_client` 只有被刪的迴圈在用）；`run_agent_turn`、`AgentPort`、`TurnEvent` 沒有正式呼叫點，一併刪除，釘住 prelude 行為的 10 支測試改掛到 `plan_stream_turn` 或 handler；新增 `AppState::without_identity`（給不服務 HTTP 的 eval 用，權限 provider 拒絕所有 token）與 `pub(crate) handler::agent_stream_turn`；live eval 的合成身分是固定常數 `LIVE_EVAL_PERMISSION_CODES`。
+- 這個 commit 同時帶 T03 的三項收尾修正（見上一節的表）。
+- 審查（兩位全新 reviewer，一輪）與 mutation 的結果記在 `plan/journal.md`，修正以後續 commit 疊上。
 

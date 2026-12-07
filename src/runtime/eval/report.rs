@@ -19,4 +19,6 @@ pub struct EvalReport {
     pub provenance: Option<String>,
     /// Response eval regressions or case-level failure reasons.
     pub regressions: Vec<String>,
+    /// Live mode only: per case, `<id>: <agent:phase> …` — the pipeline stages the turn ran.
+    pub stages: Vec<String>,
 }

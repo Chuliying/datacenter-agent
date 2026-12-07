@@ -354,9 +354,9 @@ mod tests {
             .expect("timeout body must be JSON (the OpenAI error envelope)");
         assert_eq!(v["error"]["type"], "server_error");
         assert_eq!(v["error"]["code"], crate::server::codes::SERVER_UNAVAILABLE);
-        assert!(
-            v["error"]["message"].is_string(),
-            "envelope must carry a message string, got {v}"
+        assert_eq!(
+            v["error"]["message"], "request timed out after 600s",
+            "the authored timeout sentence, got {v}"
         );
     }
 

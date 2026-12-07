@@ -4,7 +4,7 @@
 **對應 Target PRD**：[`../prd.md`](../prd.md) v1.4.0
 **對應 Spec**：[`../spec/spec.md`](../spec/spec.md) v1.4.0
 **狀態**：Current test inventory；不是未實作測試的完成聲明  
-**Source**：[`src/**` module tests](../../../src/lib.rs)、[`tests/runtime_contract.rs`](../../../tests/runtime_contract.rs)、[`tests/llm_connector.rs`](../../../tests/llm_connector.rs)、[`src/test_support.rs`](../../../src/test_support.rs)、[`.github/workflows/runtime.yml`](../../../.github/workflows/runtime.yml)
+**Source**：[`src/**` module tests](../../../src/lib.rs)、[`tests/runtime_contract.rs`](../../../tests/runtime_contract.rs)、`tests/llm_connector.rs`、[`src/test_support.rs`](../../../src/test_support.rs)、[`.github/workflows/runtime.yml`](../../../.github/workflows/runtime.yml)
 
 > 本頁區分「test fn 存在」、「test 被一般 CI 執行」與「test 真正證明某個 production contract」。未覆蓋項目明確列為 gap，不以讀碼或 middleware 名稱冒充測試。
 

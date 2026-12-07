@@ -61,9 +61,8 @@
 //!   `/agent/stream` + `/v1/chat/completions` handlers.
 //!
 //! Both handlers run the runtime prelude (guardrails / intent / answer policy / memory / audit)
-//! *before* driving [`wiring`], so no prompt reaches this layer unguarded. But they still call
-//! [`wiring`] directly rather than through the runtime `AgentPort`; routing the pipeline *behind*
-//! that port is the plan's §9 step.
+//! *before* driving [`wiring`], so no prompt reaches this layer unguarded. They call [`wiring`]
+//! directly; there is no runtime port in between.
 //!
 //! # References
 //!

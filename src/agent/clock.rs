@@ -16,10 +16,9 @@
 //! breaking its "pure async function of its payload" property.
 //!
 //! An LLM has no clock: handed revenue that ends in the current, in-progress month, it reads the
-//! partial figure as a genuine drop. The fix is to state *now* in the conversation — exactly what
-//! the legacy serving path already does
-//! ([`AppState::generation_config`](crate::appstate::AppState) prepends a `# Current Time` header).
-//! The sub-agent port dropped that; this module restores it.
+//! partial figure as a genuine drop. The fix is to state *now* in the conversation: a
+//! `# Current Time` header, which the retired monolith loop prepended and the sub-agent port
+//! dropped; this module restores it.
 //!
 //! Under the payload contract, `now` is **turn data**: a [`Clock`] stamps it once at the boundary
 //! into [`InitialPrompt::now`](crate::agent::payload::InitialPrompt::now), it is threaded through

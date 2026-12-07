@@ -85,7 +85,7 @@ repo 本體沒有被修改、沒有 commit、沒有 stash、沒有切分支。`t
 
 | 類別 | 位置 | 送到哪裡 |
 |---|---|---|
-| A 模型 | [`llm_connector/agent.rs:491`](../../../src/llm_connector/agent.rs#L491) `"ERROR: tool call failed: {e:#}"` | tool message，下一輪進 OpenRouter。**只在 eval 路徑可達**：唯一的直接引用是 [`runtime/turn.rs:200`](../../../src/runtime/turn.rs#L200) 的 `LlmAgentPort`，而它從未被建構（[`llm_connector/mod.rs:19–22`](../../../src/llm_connector/mod.rs#L19) 自己寫明）；實際呼叫者是 eval runner 的 `generate`（[`runner.rs:257`](../../../src/runtime/eval/runner.rs#L257)）。正式服務的模型出口是下一列 |
+| A 模型 | `llm_connector/agent.rs:491` `"ERROR: tool call failed: {e:#}"` | tool message，下一輪進 OpenRouter。**只在 eval 路徑可達**：唯一的直接引用是 [`runtime/turn.rs:200`](../../../src/runtime/turn.rs#L200) 的 `LlmAgentPort`，而它從未被建構（`llm_connector/mod.rs:19–22` 自己寫明）；實際呼叫者是 eval runner 的 `generate`（[`runner.rs:257`](../../../src/runtime/eval/runner.rs#L257)）。正式服務的模型出口是下一列 |
 | A 模型 | [`agent/tools.rs:762`](../../../src/agent/tools.rs#L762) `Rejected { reason: "… Transport error: {e:#} …" }` | [`payload.rs:601`](../../../src/agent/payload.rs#L601) 組成 tool message；`last_rejections` 還會在後續 nudge 再引用一次 |
 | B HTTP client | [`agent/tools.rs:751`](../../../src/agent/tools.rs#L751) 第二次失敗時 `AgentError::Capability("… {e:#}")` | [`engine.rs:503`](../../../src/agent/engine.rs#L503) → [`handler.rs:1749`](../../../src/server/handler.rs#L1749) 的 SSE `StreamFrame::Error`；以及 `resolve_outcome` → [`handler.rs:1513`](../../../src/server/handler.rs#L1513)、[`:1667`](../../../src/server/handler.rs#L1667) 的 OpenAI 錯誤物件 |
 | C audit | 同一個字串被當成 `AuditEvent::ResponseFailed.error_code` | [`handler.rs:908`](../../../src/server/handler.rs#L908)、`:1505`、`:1659` |
@@ -154,7 +154,7 @@ repo 本體沒有被修改、沒有 commit、沒有 stash、沒有切分支。`t
 | X7 | 傳送失敗後 transport 沒有死：連線被拒時，第二次呼叫拿到的是同樣的送出錯誤，不是 `TransportClosed`。所以上游**短暫斷線**後回來，不必重啟 agent。但上游**重啟**是另一回事，見 X8 | 附錄 A |
 | X8 | **上游重啟後，現行 client 永久失效。** `datacenter-mcp` 用 `LocalSessionManager`（有 session）；重啟後舊 session 不存在，rmcp 0.17 client 不重新握手，之後每次呼叫都回 `Unexpected content type: None`。已用真實執行檔實測，`main` 上就有 | 附錄 D；`~/datacenter-mcp/src/main.rs:113` |
 | X9 | `/ready` 只檢查 LLM 的 api key 與 base URL，不看 MCP。X8 發生時 `/ready` 照樣回 200 | [`handler.rs:84`](../../../src/server/handler.rs#L84) |
-| X10 | legacy 路徑大半是死碼。`LlmAgentPort` 從未被建構；`AppState::generation_config` 連一個呼叫點都沒有（它是 N3 三處 header 之一）；`llm_connector::generate` 只剩 eval 的 live 模式在用 | [`llm_connector/mod.rs:19`](../../../src/llm_connector/mod.rs#L19)、[`appstate.rs:563`](../../../src/appstate.rs#L563)、[`runner.rs:257`](../../../src/runtime/eval/runner.rs#L257) |
+| X10 | legacy 路徑大半是死碼。`LlmAgentPort` 從未被建構；`AppState::generation_config` 連一個呼叫點都沒有（它是 N3 三處 header 之一）；`llm_connector::generate` 只剩 eval 的 live 模式在用 | `llm_connector/mod.rs:19`、[`appstate.rs:563`](../../../src/appstate.rs#L563)、[`runner.rs:257`](../../../src/runtime/eval/runner.rs#L257) |
 | X11 | eval 的 response baseline 是空的（`"status": "pending"`、`cases: []`），CI 跑的三個 eval 檔案裡也沒有任何工具名。所以改工具名、換掉 legacy 迴圈，都沒有既有基線會被弄壞 | [`response-baseline.json`](../../../config/runtime/evals/response-baseline.json) |
 | X12 | rmcp 釘在 0.17（2026-02-27），最新是 3.12.1（2026-12-02），中間隔三個 major。`Cargo.toml` 的註解說版本要跟 server 一樣「握手才會完全相符」，實測不成立：3.12.1 client 與 0.17 server 正常協商 | [`Cargo.toml`](../../../Cargo.toml)（第 7–8 行）；附錄 D |
 | X13 | pipeline 本來就是**每個請求**現建的（handler 裡每個端點都呼叫 `build_*_pipeline(&state.tools, …)`）。所以「每輪取一份工具目錄快照」不需要改請求流程，只是把參數從定型的 `Vec` 換成快照 | [`handler.rs:525`](../../../src/server/handler.rs#L525)、`:540`、`:568`、`:640` |
@@ -487,7 +487,7 @@ T1、T2、T3、T4 都跟「多台」無關，可以各自先進 `main`。T5 到 
 
 - `call_tool_text` 回 `Result<String, ToolCallError>`（5.1 的第一道）。分類只在 `mcp_client` 內做，因為只有它看得到 rmcp 的錯誤型別。
 - 同一個函式加上呼叫逾時（數值見 Q6）。
-- 改使用端：[`tools.rs:762`](../../../src/agent/tools.rs#L762) 的 `Rejected` 改用 `model_text()`；[`tools.rs:751`](../../../src/agent/tools.rs#L751) 的 `Capability` 先用固定字串，T3 再換型別；[`agent.rs:491`](../../../src/llm_connector/agent.rs#L491) 同樣改掉（T4 會把整個檔案刪掉，但 T1 要能獨立進 `main`，不能留著它漏）。
+- 改使用端：[`tools.rs:762`](../../../src/agent/tools.rs#L762) 的 `Rejected` 改用 `model_text()`；[`tools.rs:751`](../../../src/agent/tools.rs#L751) 的 `Capability` 先用固定字串，T3 再換型別；`agent.rs:491` 同樣改掉（T4 會把整個檔案刪掉，但 T1 要能獨立進 `main`，不能留著它漏）。
 - spike 裡三處不實的不變量敘述（[`mcp_client.rs:387–391`](../../../src/mcp_client.rs#L387) 的註解、`:799–801` 的測試註解、`mcp-client.md` 第 15 行）不要搬過來。文件只寫真的那一條，並指向下面的測試。
 
 **為什麼排第一。** 它現在就在 `main` 上漏；它不需要等任何開放問題；後面每一步都會動到呼叫路徑，先把型別立起來，之後就不可能把洩漏寫回去。
