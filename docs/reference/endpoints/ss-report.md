@@ -59,6 +59,10 @@ reasoning 是浪費，也是 payload 這麼寬時 token 截斷的直接來源。
 - composer prompt 明文禁止用零或佔位列填充空 section；
 - 空掉的 section 必須寫進 `report.dataNote`——section 被隱藏了，那行註記是讀者唯一得知它缺席的地方。
 
+這裡的「部分」只來自**權限**。工具**可用性**是全有或全無：權限允許的工具只要有一支在當下的目錄快照裡不可用
+（它的 MCP server 不可用、或 server 沒列出它），整份報表在跑 pipeline 之前就回 `503 upstream.source_unavailable`
+（JSON，不是 SSE），不會少掉那個 section 照樣出報表。
+
 唯一「零是真資料」的地方是漏斗階段：上游把漏斗補齊到固定階段骨架，所以 `quantity: 0` 的階段
 要保留。
 

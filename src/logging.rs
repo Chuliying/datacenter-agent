@@ -168,4 +168,13 @@ mod tests {
         assert_eq!(passing(filter), ["agent-info-line"]);
         assert!(warning.is_some());
     }
+
+    /// T09: `RUST_LOG=""` parses (to a filter with no directives) and replaces the default, so it
+    /// silences every line — the crate's own included — instead of falling back.
+    #[test]
+    fn an_empty_rust_log_silences_every_line() {
+        let (filter, warning) = env_filter(Some(""), false);
+        assert!(warning.is_none());
+        assert!(passing(filter).is_empty());
+    }
 }

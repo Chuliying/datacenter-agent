@@ -1417,3 +1417,64 @@ The conventions below come from MCP server `datacenter`. Its tools carry the `da
   - supervisor 不放棄握手：每次 connect 是獨立 task、同一台同時只有一個；代價是用 keep-alive 撐住握手的 server 會一直是 unavailable，直到那次嘗試結束（已寫在模組文件與 CHANGELOG）。
   - 交給 reviewer 特別確認的兩點：probe 失敗後「立刻重連並把 backoff 重設」，加上 `list_changed` 不合併，壞掉或惡意的上游能不能讓 supervisor 連續重連或連續重列（每一輪至少一次網路往返，但沒有下限間隔）；`log_changes` 把新增與移除的工具名整批放進一行（名字已過字元集與 64 字上限，數量沒有上限）。
   - 本機既有的 `datacenter-mcp` 執行檔只廣告六個 starcharger 工具、沒有 `ss_*`：T08 之前這會讓開機中止，現在開機成功、`/ready?strict=true` 回 503、SS 路由回 `upstream.source_unavailable`。本機端到端驗證會用到這個行為。
+
+## T09-EVIDENCE
+
+文件同步、不保證清單、第 12 節與附錄 B 的去向、錯誤格式化 ratchet、補的測試。只動測試、註解、文件與兩行 log 欄位的格式化（`greeting.failed`、`greeting: identity unavailable` 改走 `log_detail`；兩者輸出的只是 log 文字）。
+
+### 新增的測試與殺掉的 mutant
+
+每個 mutant 在工作樹的複本上套用、用獨立的 target 目錄並先 `cargo clean -p datacenter-agent`（共用 target 時 cargo 不重新編譯，第一次重跑因此無效，已重做）。
+
+| 測試 | 釘住什麼 | mutant（全部被抓到） |
+|---|---|---|
+| `runtime::eval::runner::tests::a_frame_before_the_intent_does_not_start_the_pipeline` | `read_sse_turn` 的 `resolved` guard | guard → `true` |
+| `mcp_topology::tests::the_process_view_holds_every_process_variable` | `EnvView::from_process` 讀到整份行程環境 | `from_process` → `Default::default()` |
+| `mcp_topology::tests::an_invalid_variable_names_text_is_exact_for_both_roles` | `VarRole::key`／`suffix` 在錯誤字句裡 | `VarRole::key` 的 Token → `""` |
+| `mcp_fleet::tests::a_fleet_errors_text_names_the_stage_the_servers_and_the_ref_exactly` | `FleetStage::as_str` 與 `FleetError` 全文 | `ListTools` → `""` |
+| `boot::tests::two_servers_boot_into_one_catalog_and_each_name_reaches_its_own_server`（加斷言） | `BootedMcp::server_names`；第二台的授權工具不在 `missing` | `server_names` → 空 |
+| `logging::tests::an_empty_rust_log_silences_every_line` | `RUST_LOG=""` 讓每一行消失、不退回預設 | 空字串 → 預設 filter |
+| `agent::toolset::tests::the_tool_array_carries_each_upstream_description_and_schema` | 送給 LLM 的工具定義帶上游的 description 與 schema | `McpToolEntry::description` → `"xyzzy"`、→ `""`；`parameters` → `Null` |
+| `server::route::tests::the_greeting_the_pipeline_writes_is_the_one_served` | greeting pipeline 寫的那句就是 `/greeting` 回的那句（本地 buffered `chat/completions` stub；`ScriptedChatCompletions` 只會串流，greeting 是 buffered） | `build_one_greeting` → `Ok(String::new())`、→ `Ok("xyzzy")` |
+| `server::error` 兩對、`server::openai` 三對 `compile_fail` doctest | `ErrorBody`、`OpenAiError`、`OpenAiErrorBody` 外部不能 struct literal、不能改欄位 | 每支改成一般 doctest 確認只因私有性失敗：E0451（三支）、E0616（兩支） |
+
+T08 留下的 shutdown 順序 lead：`sdA`（交換停止與關閉的順序）在 backoff 內是等價的，存活；`sdB` 被兩支 shutdown 測試抓到（`the ready session is closed`），不加測試。真正的順序反轉在 in-process 測試裡表達不出來。
+
+`ToolCatalog::mcp_tool` 沒有 production 呼叫端（只有 `tool_catalog/tests.rs`），沒刪，列在不保證清單。
+
+### 錯誤格式化 ratchet
+
+- 腳本：`scripts/check-error-format.sh`（`--self-test` 15/15）。CI：`.github/workflows/runtime.yml` 的 `error-format-ratchet` job（先 self-test 再掃）。允許清單是空的。
+- 第一次掃樹 2 筆，都以機械式修改移到 `log_detail` 後面（只改 log 文字）：`src/server/greeting.rs` 的 `error = ?e`（`greeting.failed`）、`src/server/handler.rs` 的 `error = ?err`（`PermissionsFailure` 是 unit-variant enum，輸出相同）。修後 0 筆。
+- 種下的違規（附加到複本的 `src/agent/tools.rs` 與 `src/mcp_client.rs`）：
+
+```
+src/agent/tools.rs:1336: error formatted outside seal()/log_detail()/log_field(): {e:#}
+src/mcp_client.rs:2708: error formatted outside seal()/log_detail()/log_field(): {err:?}
+error-format ratchet: 2 hit(s); the allow-list is empty — move each into seal() or the log sanitiser
+rc=1
+```
+
+- 範圍外、刻意不算的：`{s:?}`、`{expected:?}` 之類非錯誤名的 Debug；`%e`（Display）不在掃描範圍（例如 `ready()` 的 `warn!(error = %e, base_url = …)`）。
+
+### 附錄 B 重跑
+
+前八列全部變成「被抓到」或「已消失」，表在 `refactor-plan.md` 附錄 B 的新欄。D8（套在 `mcp_fleet.rs:615`）被 3 支抓到；N3 wiring（套在 `agent/toolset.rs:47` 的 `CONVENTIONS_HEADER`）被 2 支抓到；其餘六列的程式已刪除。
+
+### 文件
+
+刪掉的名字在 `docs/reference`、README、`.agent/knowledge`、`config/`、`.env.example` 的剩餘出現（全部是「已刪除」的標記、版本歷史列或仍存在的 `#[cfg(test)] connect_http`）：`llm_connector` 14、`run_agent_turn` 15、`AgentPort` 13、`TurnEvent` 2、`LlmEvent` 1、`connect_http` 3；`LlmAgentPort`、`list_openrouter_tools`、`load_mcp_url`、`expand_grant`、`from_peer_for_tests`、`validate_ss_chat_grants`、`validate_insight_grants`、`default_fetcher_grant`、`generation_config`、`GenerationConfig`、`UnusedAgentPort`、`build_stage_tools`、`AgentTurnOutcome` 為 0。`bash scripts/check-doc-links.sh`：PASS（92 檔）。
+
+依修正輪（T08 fix round）的新規則寫的段落：`docs/reference/modules/mcp-client.md:87`（探測失敗後先等目前的 backoff）、`:89`（backoff 只在 session 連續 ready 至少 `retry_backoff_max_ms` 後歸零；同一台兩次探測至少間隔初始 backoff）、`docs/reference/endpoints/greeting.md:50–52`（工具還不在時等下一份目錄快照）。這三處依協調者對修正輪的描述寫，本工作樹的程式還是舊規則。
+
+### PRD 快照與 work-item
+
+`prd.md`（to-prd，core tier）：`check-prd.py --tier core` PASS。在 `git init` 過的複本上把 `meta.yml` 改成下列樣子，`work-items.sh --work-root … check` 7/7 PASS：
+
+```yaml
+work_status: completed
+stages:
+  prd: { skill: to-prd, file: prd.md, status: done }
+  plan: { skill: plan-sync, file: plan/plan.md, status: done }
+  implement: { skill: implement, file: implement-report.md, status: done }
+```

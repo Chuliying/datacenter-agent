@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a run without a final result ended the stream with neither.
 - **Client-visible change: the `503` for `RUNTIME_ENABLED=false` on the SSE routes no longer names
   the route** (`… ; this route requires the runtime`).
+- **The `greeting.failed` and `greeting: identity unavailable` log lines go through the log
+  sanitiser** (`log_detail`: URLs redacted, control characters escaped, length capped) instead of
+  printing the error's `Debug` form raw.
 - **The MCP connect log field `url=` is now `endpoint=` and carries the origin only**
   (`scheme://host:port`), not the path or query.
 - **The agent recovers when the MCP server restarts.** With rmcp 0.17, the first `404` for the
@@ -84,6 +87,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redacted, control characters escaped and the length capped.
 
 ### Added
+
+- **CI ratchet against error formatting outside the sanitiser** (`scripts/check-error-format.sh`,
+  job `error-format-ratchet` in `.github/workflows/runtime.yml`). In the non-test code of
+  `src/server/`, `src/agent/` and the MCP / fault modules, a format placeholder with `#`
+  (`{e:#}`), a `?` placeholder of an error-named value (`{err:?}`) or tracing's `?err` shorthand
+  fails the job unless it is an argument of `seal()`, `log_detail()` or `log_field()`. The
+  allow-list is empty. It is a name-based backstop, not a proof (`%e` is not covered).
 
 - **`[mcp].retry_backoff_max_ms` (default `30000`) and `[mcp].refresh_interval_ms` (default
   `300000`)**: the cap on the wait between connect attempts to an unavailable MCP server, and how
@@ -128,7 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outcomes, in order: no permission → `authz.insufficient` (unchanged); permitted but a tool the
   request needs is on an unavailable server or not advertised → `503 upstream.source_unavailable`,
   before any LLM or MCP call, audited as `ResponseFailed { error_code: "upstream.source_unavailable" }`;
-  else the request runs. On `/agent/stream`, `/ss-chat/stream`, `/ss-report/stream` it is the JSON
+  else the request runs. On `/agent/stream`, `/ss-chat/stream`, `/ss-report` it is the JSON
   envelope `{"error":"A data source this request needs is temporarily unavailable. (error ref
   err-…)","code":"upstream.source_unavailable"}` (no stream is opened); on `/v1/chat/completions`
   the OpenAI error object with `"type":"server_error"` and the same `code`. The missing tool and

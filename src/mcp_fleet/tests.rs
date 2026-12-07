@@ -1079,3 +1079,35 @@ async fn shutdown_stops_the_supervisor_then_closes_each_session_bounded() {
     })
     .await;
 }
+
+/// T09: the operator-facing text of a start failure is exact — the stage names
+/// (`FleetStage::as_str`), the server by config name, the deadline, the ref — and nothing else.
+#[test]
+fn a_fleet_errors_text_names_the_stage_the_servers_and_the_ref_exactly() {
+    let name = |n: &str| ServerName::parse(n).expect("valid name");
+    let ref_id = ErrorRef::generate();
+    for (stage, shown) in [
+        (FleetStage::Connect, "connect"),
+        (FleetStage::ListTools, "tools/list"),
+    ] {
+        let err = FleetError::Failed {
+            server: name("eng"),
+            stage,
+            ref_id: ref_id.clone(),
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "mcp_error: MCP server `eng` failed at {shown} (detail in the log under {ref_id})"
+            )
+        );
+    }
+    let err = FleetError::NotReady {
+        servers: vec![name("datacenter"), name("eng")],
+        deadline: Duration::from_millis(1500),
+    };
+    assert_eq!(
+        err.to_string(),
+        "mcp_error: MCP server `datacenter`, `eng` not ready (handshake and tools/list) within 1500 ms"
+    );
+}

@@ -10,20 +10,21 @@ greeting 背景任務。是 runtime 核心與 sub-agent 層對外的唯一接觸
 
 ## 結構
 
-子檔案分工見 [`src/server/mod.rs`](../../../src/server/mod.rs) 的 `//!`（route／handler／openai／dto／auth／error／greeting，加上身份與授權新增的 actor／authz／codes／falcon／identity，共十二個子模組）。本頁只記 doc comment 沒說的部分：
+子檔案分工見 [`src/server/mod.rs`](../../../src/server/mod.rs) 的 `//!`（route／handler／openai／dto／auth／error／greeting，加上身份、授權與限流的 actor／authz／codes／falcon／identity／rate_limit，共十三個子模組）。本頁只記 doc comment 沒說的部分：
 
 - `dto.rs` 的 `AgentResponse` 隨非串流端點退役一併**移除**（0.4.0 breaking）。
 - <a id="auth"></a><a id="greeting"></a>greeting 由開機背景 task 跑兩階段 pipeline（fetcher → analyst）填 `AppState::greetings`。
-- <a id="identity"></a>身份與授權的四個新模組：`falcon.rs`（permissions client 與正/負向 cache）、`identity.rs`（middleware）、`actor.rs`（pepper HMAC 假名）、`authz.rs`（三方交集判定）；`codes.rs` 是三種信封共用的穩定 `code` 常數。
+- <a id="identity"></a>身份與授權的四個新模組：`falcon.rs`（permissions client 與正/負向 cache）、`identity.rs`（middleware）、`actor.rs`（pepper HMAC 假名）、`authz.rs`（權限的三方交集判定，加上可用性判斷 `decide`）；`codes.rs` 是三種信封共用的穩定 `code` 常數。
 
-## 兩條 agent 執行路徑
+## Agent 執行路徑
 
 | 路徑 | Handler | 編排 |
 |---|---|---|
-| 原生串流 | `agent_stream` | `plan_stream_turn` prelude → 依 resolved intent 選 pipeline → SSE |
-| OpenAI 相容 | `chat_completions` | 同 prelude → buffered / 偽串流封裝 |
+| 原生串流 | `agent_stream` | `plan_stream_turn` prelude → 授權判斷 → 依 resolved intent 選 pipeline → SSE |
+| SS 串流／SS 報表 | `ss_chat_stream`／`ss_report_stream` | 同 prelude → 授權判斷 → 固定 pipeline → SSE |
+| OpenAI 相容 | `chat_completions` | 同 prelude → 授權判斷 → buffered / 偽串流封裝 |
 
-**兩者都經過 prelude**，因此本模組不再有繞過 guardrails / audit 的 prompt 入口。
+**四者都經過 prelude**，因此本模組不再有繞過 guardrails / audit 的 prompt 入口。
 過去的第三類「直接驅動 pipeline」handler（`insight` / `insight_stream` / `report` /
 `report_stream`）已於 work item
 [`retire-superseded-agent-endpoints`](../../work/retire-superseded-agent-endpoints/prd.md) 移除，
@@ -31,11 +32,25 @@ greeting 背景任務。是 runtime 核心與 sub-agent 層對外的唯一接觸
 handler 層的 `validate_prompt` 與 `USER_PROMPT_LENGTH_CAP`。
 
 共用 helper：`insight_frames`（`AgentEvent` → `StreamFrame`）、`wants_report_pipeline`、
-`status_to_app_error`、`with_prefix`、`UnusedAgentPort`、
+`status_to_app_error`、`with_prefix`、`source_unavailable`、
 `INSIGHT_STREAM_BUFFER`。
 
 > 命名註記：`insight_frames` 與 `INSIGHT_STREAM_BUFFER` 保留了 `insight` 字樣，
 > 但它們服務的是兩條 pipeline 共用的事件映射與 channel，與已退役的端點無關（work item FU-002）。
+
+## 授權：權限，然後可用性
+
+`server::authz::decide` 在 prelude 放行之後、任何 pipeline／LLM／MCP 工作之前跑一次，三種結果（`AuthzOutcome`）：
+
+| 結果 | 條件 | 對外 |
+|---|---|---|
+| `Insufficient` | 權限不足；**不讀**工具目錄快照 | `200`，`authz.insufficient` 拒答 |
+| `SourceUnavailable` | 權限允許，但它會交給 stage 的任何一支工具（資料、charter、composer grant）不在這次 request 的快照裡 | `503 upstream.source_unavailable`（sealed；log 行列出每支缺的工具、它的 server 與原因，只用 config 名稱）＋一筆 `ResponseFailed` audit |
+| `Allowed` | 其餘 | 跑 pipeline |
+
+可用性是全有或全無：一支缺就整個 503，不會縮成部分答案；只有權限會讓報表降級成允許的主題。
+測試：`source_availability`（經真的 router：一台 server 掛了、需要它的請求 503、其他請求照常、server 回來後恢復；
+refresh 時消失的工具；中途發布的快照不影響進行中的 request）。
 
 ## 認證細節
 
@@ -43,14 +58,14 @@ handler 層的 `validate_prompt` 與 `USER_PROMPT_LENGTH_CAP`。
 
 | Middleware | 套用範圍 | 失敗 status | 失敗 body |
 |---|---|---|---|
-| `require_bearer` | standard sub-router（4 條，含 `/health`、`/ready`） | `418 I'm a teapot` | 茶壺訊息 + `auth.service_token_invalid` |
+| `require_bearer` | standard sub-router（6 條，含 `/health`、`/ready`） | `418 I'm a teapot` | 茶壺訊息 + `auth.service_token_invalid` |
 | `require_bearer_openai` | `/v1/chat/completions` | `401 Unauthorized` | OpenAI envelope `{"error":{"message","type","code"}}` |
 
 `/v1` 走 401 是為了讓 agentgateway 這類 OpenAI-compatible client 正確辨識認證失敗；
 其餘 standard routes 維持既有 418 契約。
 
 共通：scheme 名稱大小寫不敏感（RFC 6750）、token 用 `constant_time_eq` 比對（防 timing attack）。
-兩條 prompt route 另需 `X-Falcon-Authorization: Bearer <FALCON_ACCESS_TOKEN>`；身份 middleware
+prompt route 另需 `X-Falcon-Authorization: Bearer <FALCON_ACCESS_TOKEN>`；身份 middleware
 位於 service bearer／global limiter 之後、per-actor limiter 之前，並回傳
 `identity.header_missing`、`identity.token_refreshable` / `identity.token_terminal`、
 `identity.upstream_unavailable`（503）或 `identity.upstream_conflict`（500，上游回 400
@@ -71,8 +86,8 @@ Kubernetes probe 可配置 headers；實際相容性取決於 deployment profile
 `AppError` 是 host 路由的 HTTP 對外錯誤：`BadRequest`（400，`request.invalid`）與
 `ServiceUnavailable`（503，`server.unavailable`）只裝 `&'static str`——**我們自己寫的**固定句子或
 runtime error code 常數，執行期組出來的字串放不進去；任何來自失敗的東西都走
-`AppError::Fault(ClientFault)`，status 由 code 決定（`fault_status`，對三個 fault code 窮舉：
-`upstream.error` 502、`server.unavailable` 503、`server.internal` 500）。
+`AppError::Fault(ClientFault)`，status 由 code 決定（`fault_status`，對四個 fault code 窮舉：
+`upstream.error` 502、`upstream.source_unavailable` 503、`server.unavailable` 503、`server.internal` 500）。
 sub-agent 層的失敗在 `/agent/stream` 是 SSE `error` frame，在 `/v1/chat/completions` 是 OpenAI
 error 物件，兩者都從同一個 `ClientFault` 產生。
 
@@ -93,10 +108,10 @@ ref 記一筆 log。
 
 | 不變量 | 由什麼強制 |
 |---|---|
-| `ClientFault` 只有 `code: FaultCode`（`upstream.error`、`server.unavailable`、`server.internal` 三個值的封閉 enum；其他 stable code 不可能被 seal，`seal(StableCode::AuthzInsufficient, …)` 編譯不過）與 `ref_id: ErrorRef` 兩個私有欄位；沒有 `Display`、沒有 `std::error::Error`、沒有 `From<String>`、沒有 `From<anyhow::Error>`、沒有 `Default`、沒有 `new`：struct literal、`ClientFault::new`、`ClientFault::default()`、`text.into()`、從 `anyhow::Result` 用 `?`、`anyhow::Error::from(fault)`、`format!("{}", fault)` 都編譯不過 | `src/fault.rs` 的成對 doctest（`compile_fail` + 會編譯的對照組），`cargo test --doc fault` |
+| `ClientFault` 只有 `code: FaultCode`（`upstream.error`、`upstream.source_unavailable`、`server.unavailable`、`server.internal` 四個值的封閉 enum；其他 stable code 不可能被 seal，`seal(StableCode::AuthzInsufficient, …)` 編譯不過）與 `ref_id: ErrorRef` 兩個私有欄位；沒有 `Display`、沒有 `std::error::Error`、沒有 `From<String>`、沒有 `From<anyhow::Error>`、沒有 `Default`、沒有 `new`：struct literal、`ClientFault::new`、`ClientFault::default()`、`text.into()`、從 `anyhow::Result` 用 `?`、`anyhow::Error::from(fault)`、`format!("{}", fault)` 都編譯不過 | `src/fault.rs` 的成對 doctest（`compile_fail` + 會編譯的對照組），`cargo test --doc fault` |
 | 建構 `ClientFault` 只有兩條路：`seal(code, &detail)`（新的 `err-` ref），與 `ClientFault::from_tool_call(&ToolCallError)`（**沿用** MCP client 已記 log 的 `mcp-` ref，不再記一次、不產生第二個 ref） | 型別本身（欄位私有）；`mcp_error_taint` 的 `assert_handler_run_clean`（MCP 來源時對外的 ref 是 `mcp-` 開頭，且就是那一筆 `MCP tools/call failed` 的 ref）、`agent::tools::tests::an_mcp_transport_failure_is_retryable_once_then_fatal` 與 `mcp_error_taint` 的 `tool_level`（致命錯誤的 ref 是 `mcp-`，不是新的） |
-| `AgentError::Capability`、`AgentEvent::Error`、`TurnEvent::Error`、`StreamFrame::Error`、`AppError::Fault` 都裝 `ClientFault`，不裝 `String`：`AgentError::Capability(format!(…))`、`AgentEvent::Error(String::from(…))`、`TurnEvent::Error(String::from(…))`、`AppError::Fault(format!(…))` 編譯不過 | `agent::payload`、`agent::events`、`runtime::turn`、`server::error` 的成對 doctest |
-| 不是 fault 的對外錯誤文字都是 `&'static str`：`AppError::BadRequest`／`ServiceUnavailable`、`ErrorBody::new`／`with_code`、`OpenAiErrorBody::new`／`with_code`（兩個 body 的欄位都私有）、`openai_error`、`identity_error`、`status_to_app_error`、`StreamPlan::Error.code`、`MapError::to_openai`、`TurnEvent::Rejected.code`；`/v1` 逾時句子是編譯期 `concat!` 出來的常數（與 `Duration` 同源）；rate-limit 句子唯一的變數是 `u64` 秒數（`rate_limit_message`）。`AppError::BadRequest(format!(…))`、`ErrorBody::with_code(…, &format!(…))`、`OpenAiErrorBody::new(…, &format!(…))` 編譯不過 | `server::error`、`server::openai` 的成對 doctest；型別本身 |
+| `AgentError::Capability`、`AgentEvent::Error`、`StreamFrame::Error`、`AppError::Fault` 都裝 `ClientFault`，不裝 `String`：`AgentError::Capability(format!(…))`、`AgentEvent::Error(String::from(…))`、`AppError::Fault(format!(…))` 編譯不過 | `agent::payload`、`agent::events`、`server::error` 的成對 doctest |
+| 不是 fault 的對外錯誤文字都是 `&'static str`：`AppError::BadRequest`／`ServiceUnavailable`、`ErrorBody::new`／`with_code`、`OpenAiErrorBody::new`／`with_code`（兩個 body 的欄位都私有）、`openai_error`、`identity_error`、`status_to_app_error`、`StreamPlan::Error.code`、`MapError::to_openai`；`/v1` 逾時句子是編譯期 `concat!` 出來的常數（與 `Duration` 同源）；rate-limit 句子唯一的變數是 `u64` 秒數（`rate_limit_message`）。`AppError::BadRequest(format!(…))`、`ErrorBody::with_code(…, &format!(…))`、`OpenAiErrorBody::new(…, &format!(…))` 編譯不過；兩個 body 也不能從外面用 struct literal 建、不能改欄位（`ErrorBody { error: text, … }`、`body.error = text`、`OpenAiError { message: text, … }`、`OpenAiErrorBody { error }`、`body.error.message = text` 都編譯不過） | `server::error`、`server::openai` 的成對 doctest；型別本身。**這是絆線，不是保證**：見下方「不保證的事」 |
 | `seal` 記**恰好一筆** WARN log（`client fault sealed`，target `datacenter_agent::fault`，帶 `code=`、`error_ref=`、`detail=`）；`detail` 走與 MCP 同一個 `log_detail`：`scheme://…` 整段換成 `[redacted-url]`、控制與 bidi 字元跳脫成 `\u{…}`、上限 2000 字元（` …[cut]`）。LLM 錯誤記的是 `error_chain`（含 reqwest 的 source，例如 `Connection refused`） | `fault_taint::SealLedger`（每個 client 收到的 ref 恰好一行、level `WARN`、`code=` 對；而且本 crate 每一行帶識別字串的 log 都必須是某個 client 收到的 ref 的那一行——同一個失敗 seal 兩次會多出一行沒人收到的 ref，因此失敗）；`fault_taint::an_llm_http_500_with_a_hostile_body_leaks_nothing_and_cannot_forge_or_flood_the_log`（換行被跳脫、沒有偽造的行、300 KB 被截在 2600 字元內）、`a_refused_llm_connection_leaks_nothing`（URL 被遮、`refused` 在）、`a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing`（DSN 被遮） |
 | **sealed fault**（`AppError::Fault`、SSE `error` frame、OpenAI error 物件的 fault 形態）的句子與 code 一一對應：SSE frame 的 `data`、OpenAI 的 `message`、標準 envelope 的 `error` 都恰好是 `"<固定句子> (error ref <ref>)"`；frame 的 key 恰好是 `event`、`data`、`code`；OpenAI 物件恰好是 `message`、`type`、`code`。其他出口（`request.invalid` 的 JSON 拒絕與 `MapError`、`identity.*`、`auth.*`、`rate_limit.*`、runtime disabled／greeting 未就緒的 503、`/v1` 逾時 504、`StreamPlan::Error` 的 runtime code、`authz.insufficient` 的 `refusal` frame）**沒有 ref**，帶的是各自的固定句子或 code 常數——由上一列的 `&'static str` 型別強制，句子本身沒有逐字的 golden 測試 | `fault::tests::every_fault_code_has_its_own_golden_sentence`（句子逐字寫在測試裡）、`fault_taint::assert_fault_outward`（逐字比對句子、key 集合、code、`type`）、`tests/runtime_contract.rs` 的 `an_error_frame_carries_the_fixed_sentence_with_its_ref_and_the_stable_code` |
 | audit `ResponseFailed.error_code` 是 `StableCode`，不是 `String`：裝不進訊息全文 | 型別本身；`fault_taint::assert_fault_outward`（值屬於 `StableCode::ALL`，且等於預期 code）、`every_authored_code_keeps_its_status_through_the_router`（`authz.insufficient`） |
@@ -110,6 +125,7 @@ ref 記一筆 log。
 | 失敗 | code | HTTP（非串流）|
 |---|---|---|
 | LLM 呼叫失敗：HTTP 錯誤、frame 解不開、連不上、沒有 choice、被截斷、被內容過濾、串流無結束；MCP 工具連續失敗；stage 缺必要產物（`MissingArtifact`）、模型叫了沒授權的工具（`UnknownTool`）、stage 步數用完 | `upstream.error` | 502 |
+| 權限允許，但需要的工具不在這次 request 的快照裡（`authz::decide`） | `upstream.source_unavailable` | 503 |
 | pipeline 建構失敗（四個 selector、`/v1` 兩處）、未知 pipeline、stage 收到不接受的 payload（`Mismatch`）、pipeline 結束時不是 `Final`（`/v1` 與 SSE 路由都是）、pipeline task panic、async-openai 的 request／message builder 拒絕、OpenAI sub-router 的非逾時 middleware 錯誤 | `server.internal` | 500 |
 | runtime prelude 失敗（audit sink 等）、`PermissionDegraded` audit 寫入失敗 | `server.unavailable` | 503 |
 
@@ -122,6 +138,29 @@ ref）、task panic、不是 `Final` 的結束，各補一個 sealed `error` fra
 沒有 audit（未處理）。由 `server::handler::tests::sealed_exits` 經真的 handler 本體固定。
 
 詳見 [runtime error](./runtime-error.md)。
+
+### 錯誤格式化 ratchet
+
+`scripts/check-error-format.sh`（CI：`.github/workflows/runtime.yml` 的 `error-format-ratchet` job，先跑 `--self-test` 再掃）掃
+`src/server/`、`src/agent/`、`src/mcp_client.rs`、`src/mcp_fleet.rs`、`src/tool_catalog.rs`、`src/boot.rs`、`src/fault.rs` 的非測試程式碼
+（略過註解、`#[cfg(test)]` 項目與 `tests.rs`），找出把錯誤格式化成文字的地方：格式字串裡任何帶 `#` 的 placeholder（`{e:#}`、`{:#?}`）、
+引數名像錯誤（`e`、`err`、`error`、`source`、`cause`、`rejection`、`panic`、`join`，或以 `_err`／`_error` 等結尾）的 `?` placeholder（`{err:?}`），
+以及 tracing 的 `?err` 簡寫。這些只准出現在 `seal(…)`、`log_detail(…)`、`log_field(…)` 的引數裡。**允許清單是空的**：命中一律失敗。
+它是後備的絆線，不是證明：見「不保證的事」。
+
+### 不保證的事
+
+下列各項沒有型別或測試強制；寫在這裡，免得被當成保證。
+
+- `&'static str` 擋得住的是「直接把執行期字串放進去」：一個 `OnceLock<String>`（或 `Box::leak`）就能把執行期文字變成 `&'static str` 塞進
+  `AppError::BadRequest` 之類的位置，編譯照過。那些 `compile_fail` doctest 是絆線。
+- `compile_fail` doctest 以**外部 crate** 的身分編譯：crate 內把欄位或建構子改成 `pub(crate)`，沒有測試會發現。
+- 錯誤格式化 ratchet 是以名字判斷的啟發式：把錯誤綁到不像錯誤的名字（`let x = err;`）、或用 `%e`（Display）而不是 `{e:#}`／`?e`，它都看不到；
+  `#` 在註解或字串字面值裡的寫法若騙過它的簡單 tokenizer 也一樣。真正的保證是上面那些型別。
+- `clippy.toml` 若被刪掉，只有 gate 的 clippy 那一步會發現。
+- `ToolCatalog::mcp_tool` 沒有 production 呼叫端（只有自己的測試用它），它的行為沒有被任何 production 路徑依賴。
+- MCP 這一側的不保證項目（上游 message 刻意放行給模型、server 慣例原樣進 prompt、前綴名對模型行為的影響、log 相關、supervisor panic 等）見
+  [mcp_client · 不保證的事](./mcp-client.md#log)。
 
 ## Timeout
 

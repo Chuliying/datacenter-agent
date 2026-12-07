@@ -1,6 +1,6 @@
 # datacenter-agent 現況技術規格
 
-**Spec 版本**：v1.4.0（對應 crate 0.4.0，2026-08-20 同步）
+**Spec 版本**：v1.4.1（MCP／錯誤相關章節對應 crate 0.6.1，2026-12-07；其餘仍為 crate 0.4.0 基準）
 **對應 Target PRD**：[`../prd.md`](../prd.md) v1.4.0
 **狀態**：Current-state contract  
 **Source**：[`src/server/dto.rs`](../../../src/server/dto.rs)、[`src/server/route.rs`](../../../src/server/route.rs)、[`src/server/handler.rs`](../../../src/server/handler.rs)、[`src/test_support.rs`](../../../src/test_support.rs)、[`src/runtime/turn.rs`](../../../src/runtime/turn.rs)、[`src/runtime/config.rs`](../../../src/runtime/config.rs)
@@ -16,6 +16,7 @@
 | v1.2.0 | 2026-06-29 | 對照 target Capability/Evidence architecture，記錄現況直接 LLM→MCP gap | v1.2.0 |
 | v1.3.0 | 2026-06-30 | 同步 runtime default cutover、rollback-before-config、injection/memory、provider terminal 與 eval process gate | v1.3.0 |
 | v1.3.1 | 2026-07-01 | 全文逐條對照程式碼複核，內容確認與現況一致，無需修正；容器化封裝（`Dockerfile`／`chore(docker)` commit）屬部署範疇，不在本 spec（HTTP/runtime contract）涵蓋範圍內 | v1.3.0 |
+| v1.4.1 | 2026-12-07 | MCP 多台重構同步：路由表補上 `/ss-chat/stream`、`/ss-report`；§4、§5、§6 移除已刪除的 `AgentPort`／`TurnEvent`／`llm_connector`；§7 加 `upstream.source_unavailable`。其餘章節仍是 v1.4.0 基準 | v1.4.0 |
 | v1.4.0 | 2026-08-20 | 同步 crate 0.4.0：路由表收斂為 5 條＋outer fallback 統一 404（`Router::merge` 帶走 sub-router fallback 的成因）；`AgentResponse` DTO 與 legacy serving path 移除；SSE validation error 改回 HTTP status；channel bounded；`run_agent_turn` 記為 dormant | v1.4.0 |
 
 ## 1. 系統邊界
@@ -29,9 +30,9 @@ HTTP client
       → OpenRouter LLM ⇄ MCP tools
 ```
 
-startup 由 `main.rs` 載入 top-level config、連 MCP、建立 AppState、啟動 Router。`AppState::new` 預設組裝 runtime；明確 `RUNTIME_ENABLED=false/0` 時在讀 capability config 前跳過 runtime build。
+startup 由 `main.rs` 載入 top-level config、`boot::start_mcp`（靜態 grant 檢查 → `[mcp.servers.*]` topology → MCP fleet；上游沒好時降級開機）、建立 AppState、啟動 Router。`AppState::new` 預設組裝 runtime；明確 `RUNTIME_ENABLED=false/0` 時在讀 capability config 前跳過 runtime build。
 
-0.4.0 起**沒有 legacy serving path**：兩個 prompt 端點（`/agent/stream`、`/v1/chat/completions`）都要求 runtime，rollback 時回 503，僅剩 `/health`、`/ready`、`/greeting` 可用。`run_agent_turn` 與 `AgentPort` trait 仍存在但 **dormant**——production 只呼叫其前段 `plan_stream_turn`，streaming 由 handler 直接驅動 sub-agent pipeline。
+0.4.0 起**沒有 legacy serving path**：每個 prompt 端點（`/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1/chat/completions`）都要求 runtime，rollback 時回 503，僅剩 `/health`、`/ready`、`/greeting` 可用。production 呼叫 `plan_stream_turn`，streaming 由 handler 直接驅動 sub-agent pipeline。
 
 ## 2. HTTP contract
 
@@ -43,9 +44,11 @@ startup 由 `main.rs` 載入 top-level config、連 MCP、建立 AppState、啟�
 | GET | `/ready` | `ready` | 418 JSON | 64 KiB | 120 s |
 | GET | `/greeting` | `greeting` | 418 JSON | 64 KiB | 120 s |
 | POST | `/agent/stream` | `agent_stream` | 418 JSON | 64 KiB | 120 s（只限建立 Response 前的 handler future） |
+| POST | `/ss-chat/stream` | `ss_chat_stream` | 418 JSON | 64 KiB | 同上 |
+| POST | `/ss-report` | `ss_report_stream` | 418 JSON | 64 KiB | 同上 |
 | POST | `/v1/chat/completions` | `chat_completions` | **401 + OpenAI error envelope** | 64 KiB | **600 s**，逾時回 504 + envelope |
 
-Router 由兩個 sub-router merge 而成：standard 群（前四條，`require_bearer`、120 s `TimeoutLayer`）與 OpenAI 群（`require_bearer_openai`、600 s tower timeout + `HandleErrorLayer` 產生 envelope）。auth 與 timeout 都 layer 在各自群上，不在外層。
+Router 由兩個 sub-router merge 而成：standard 群（前六條，`require_bearer`、120 s `TimeoutLayer`）與 OpenAI 群（`require_bearer_openai`、600 s tower timeout + `HandleErrorLayer` 產生 envelope）。auth 與 timeout 都 layer 在各自群上，不在外層。
 
 **未匹配路徑**：外層 router 在兩次 merge 之後設明確 `fallback`，對所有未匹配路徑回統一 `404`（body 刻意為空——任一群的 error envelope 都不該擁有它），**與 `Authorization` header 無關**。這是路由層行為，不是 auth 行為。成因：`Router::merge` 會把 sub-router 的 fallback 一起帶走，0.4.0 之前 merged fallback 是 OpenAI 群的、包在該群 auth layer 內，導致任何未匹配路徑無 token 回 401、有效 token 回 404——每條路徑都成為 token 有效性的 oracle。router-level 迴歸測試：`retired_paths_return_404_regardless_of_authorization`、`unmatched_paths_do_not_leak_token_validity`、`surviving_paths_are_still_routed`（[`src/server/route.rs`](../../../src/server/route.rs)）。
 
@@ -91,7 +94,7 @@ JSON 使用 snake_case 欄位；只有 `prompt` 必填。所有 `JsonRejection` 
 | `done` | — | 正常終止 |
 | `error` | string | 錯誤終止 |
 
-v1.3.x 記錄的「`ToolCalled`/`ToolResult` 不映射到外部 SSE」描述的是已 dormant 的 runtime `TurnEvent` 路徑，**不適用**現行 handler 直驅 pipeline 的 wire。逐 frame 契約與範例見 [`../endpoints/agent-stream.md`](../endpoints/agent-stream.md)。
+`error` frame 帶 `code`（`{"event":"error","data":"<固定句子> (error ref <ref>)","code":"<code>"}`）；權限不足另有 `refusal` frame。逐 frame 契約與範例見 [`../endpoints/agent-stream.md`](../endpoints/agent-stream.md)。
 
 ## 3. Serving path 與 rollback
 
@@ -116,38 +119,9 @@ timeout 以 sub-router 群為單位：standard 群 120 s（`TimeoutLayer::with_s
 
 ## 4. Runtime contracts
 
-### 4.1 Core traits and enums
+### 4.1 Shared orchestration
 
-```rust
-#[async_trait]
-pub trait AgentPort: Send + Sync {
-    async fn stream_turn(
-        &self,
-        input: AgentTurnInput,
-    ) -> RuntimeResult<BoxStream<'static, AgentTurnFrame>>;
-}
-
-pub enum AgentTurnOutcome {
-    Final { response: String, intent: String },
-    Refused { reason: String, copy: String },
-    Error { code: String, status: u16 },
-    Aborted { response: String },
-}
-
-pub enum TurnEvent {
-    IntentResolved { intent: String, candidate_intents: Vec<String> },
-    Token { data: String },
-    Clear,
-    Done,
-    Error { data: String },
-}
-```
-
-### 4.2 Shared orchestration
-
-兩個 prompt 端點都呼叫 **`plan_stream_turn`**（runtime prelude：audit request → prompt validation → input pipeline → optional LLM normalizer → answer policy → optional memory context），拿到 `StreamPlan` 後由 **handler 自己**驅動 intent-selected sub-agent pipeline（`agent::wiring`）並做 streaming／envelope 組裝。
-
-`run_agent_turn` 與 `AgentPort` trait 仍在 [`src/runtime/turn.rs`](../../../src/runtime/turn.rs) 但 **dormant**——沒有 production caller；handler 傳入的 `UnusedAgentPort` + no-op emit 不會被 prelude 執行。把 pipeline 收回 `AgentPort` seam 之後是計劃工作，不是現況。
+每個 prompt 端點都呼叫 **`plan_stream_turn`**（runtime prelude：audit request → prompt validation → input pipeline → optional LLM normalizer → answer policy → optional memory context），拿到 `StreamPlan`（`Error { code: &'static str, status }`／`Refused`／`Proceed`）後，handler 先做授權判斷（`server::authz::decide`：權限，然後工具可用性），再**自己**驅動 intent-selected sub-agent pipeline（`agent::wiring`）並做 streaming／envelope 組裝。舊的 `run_agent_turn`、`AgentPort`、`TurnEvent` 已刪除。
 
 SSE streaming 現況：**bounded** `tokio::sync::mpsc::channel(8192)` + spawned orchestrator task；handler 在 stream 收尾時 `run.await` 觀察 JoinError 並寫 memory／terminal audit。client disconnect 的明確 abort/cancellation contract 與 slow-consumer 行為仍未以測試固定。
 
@@ -189,14 +163,12 @@ normalize_text → injection detector → classify_intent → extract_slots
 
 ## 5. LLM/MCP adapter behavior
 
-`llm_connector::agent_stream` 讀 OpenAI-compatible chunks、累積 content/tool calls、執行 MCP 並將結果回灌下一輪。
+LLM 由 sub-agent 層的 `agent::llm`（async-openai）呼叫；MCP 工具由每個 stage 的 `StageToolset`（`agent::toolset`）從這次 request 的工具目錄快照解析，呼叫經 `McpHandle::call_tool_text` 送到該工具所屬的 server。MCP 的設定、fleet、目錄與錯誤分類見 [mcp_client](../modules/mcp-client.md)。
 
 已知 failure semantics：
 
-- transport stream `Err` 會 emit `LlmEvent::Error`。
-- final turn 只接受 `finish_reason=stop`；tool turn 只接受相容的 tool finish + 完整 calls。自然 EOF、length、content filter 或不相容 terminal 都 emit Error。
-- `generate` 若 inner stream 結束且沒收到 Done/Error，仍回 `Ok(out)`。
-- MCP `CallToolResult.is_error=true` 只記 warning，`call_tool_text` 回 `Ok(text)`；caller 因此 emit `ToolResult { ok: true }`。
+- LLM 的 HTTP 錯誤、解不開的 frame、沒有 choice、被截斷、被內容過濾、串流沒有結束，都以 sealed `upstream.error` 失敗（見 [server · 對外錯誤邊界](../modules/server.md#對外錯誤邊界fault)）。
+- MCP `CallToolResult.is_error=true` 只記 warning，`call_tool_text` 回 `Ok(text)`；`agent::tools::McpTool` 因此把它當成成功的工具結果交給模型。
 
 ## 6. Capability / Evidence architecture gap
 
@@ -205,7 +177,7 @@ Target PRD v1.2.0 定義：Capability Registry → controlled Gateway/Tool Hub �
 目前程式相反：
 
 ```text
-GenerationConfig + discovered MCP tool schemas
+stage prompt + StageToolset（MCP tool schemas）
     → OpenRouter LLM
     → model emits tool calls
     → McpHandle.call_tool_text
@@ -223,7 +195,7 @@ GenerationConfig + discovered MCP tool schemas
 - 不持有 tool/MCP/DB/RAG handle 的 `FinalLlmPort`。
 - `OutputValidator` 的 schema/citation validation與bounded repair。
 
-目前 `LlmAgentPort` 持有 `tools: Arc<Vec<ChatCompletionTool>>` 與 `McpHandle`，因此無法滿足 Final LLM isolation。這是 target architecture 的**缺口**，不是 current implementation contract。
+目前每個帶工具的 stage 的 LLM 呼叫同時拿到工具陣列，工具經 `McpHandle` 直接呼叫 MCP，因此無法滿足 Final LLM isolation。這是 target architecture 的**缺口**，不是 current implementation contract。
 
 ## 7. Error mapping
 
@@ -231,7 +203,7 @@ GenerationConfig + discovered MCP tool schemas
 |---|---|
 | `AppError::BadRequest` | 400 + `{ "error": <固定文字>, "code": "request.invalid" }`（文字是 `&'static str`） |
 | `AppError::ServiceUnavailable` | 503 + `{ "error": <固定文字>, "code": "server.unavailable" }`（文字是 `&'static str`） |
-| `AppError::Fault(ClientFault)` | status 由 code 決定（`upstream.error` 502、`server.unavailable` 503、`server.internal` 500，三值窮舉）+ `{ "error": "<固定句子> (error ref <ref>)", "code": <code> }` |
+| `AppError::Fault(ClientFault)` | status 由 code 決定（`upstream.error` 502、`upstream.source_unavailable` 503、`server.unavailable` 503、`server.internal` 500，四值窮舉）+ `{ "error": "<固定句子> (error ref <ref>)", "code": <code> }` |
 | auth rejection（standard 群） | 418 + error body，繞過 `AppError` |
 | auth rejection（OpenAI 群） | 401 + OpenAI error envelope（`require_bearer_openai`） |
 | 未匹配路徑 | 404、空 body、與 Authorization 無關（outer fallback，見 §2.1） |

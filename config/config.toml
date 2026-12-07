@@ -94,7 +94,7 @@ file = "prompt_guide/ss_charter_system.md"
 
 
 # ──── Insight pipeline tool grants ───
-# Which tools each /insight sub-agent exposes to its LLM.
+# Which tools each insight-pipeline sub-agent exposes to its LLM.
 # Edit these to change grants WITHOUT recompiling.
 #
 #   * An MCP tool is named `<server>__<tool>`: a server declared under [mcp.servers]
@@ -347,9 +347,8 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # fails as a timeout and the model is told no data came back. Non-zero; 60000 when the
 # section or key is absent. It does not bound a stage: each tool absorbs its own first
 # failure and calls run one after another, so on a hung upstream a stage can take up to
-# (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The legacy
-# eval loop has no per-stage failure cap: up to 16 iterations, each running every tool call
-# the model asks for, each failure costing up to this. The same value is also the boot
+# (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The same
+# value is also the boot
 # deadline (one value on purpose, no separate key): every declared server connects and lists
 # concurrently, and at the deadline serving starts with the servers that are ready — the rest
 # are unavailable and retried in the background (the `eval` binary alone still requires every

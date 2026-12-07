@@ -4,7 +4,7 @@
 **對應 Target PRD**：[`../prd.md`](../prd.md) v1.4.0
 **對應 Spec**：[`../spec/spec.md`](../spec/spec.md) v1.4.0
 **狀態**：Current test inventory；不是未實作測試的完成聲明  
-**Source**：[`src/**` module tests](../../../src/lib.rs)、[`tests/runtime_contract.rs`](../../../tests/runtime_contract.rs)、`tests/llm_connector.rs`、[`src/test_support.rs`](../../../src/test_support.rs)、[`.github/workflows/runtime.yml`](../../../.github/workflows/runtime.yml)
+**Source**：[`src/**` module tests](../../../src/lib.rs)、[`tests/runtime_contract.rs`](../../../tests/runtime_contract.rs)、[`src/test_support.rs`](../../../src/test_support.rs)、[`.github/workflows/runtime.yml`](../../../.github/workflows/runtime.yml)
 
 > 本頁區分「test fn 存在」、「test 被一般 CI 執行」與「test 真正證明某個 production contract」。未覆蓋項目明確列為 gap，不以讀碼或 middleware 名稱冒充測試。
 
@@ -30,9 +30,9 @@
 | Level | 定義 | 現有例子 |
 |---|---|---|
 | L2 module unit | `src/**` 內 `#[cfg(test)]`，測單一 module/function | normalizer、policy、config、memory、audit |
-| L3 component/handler | `src/**` 內以 fake dependency 測多元件或 wire mapping | orchestrator fake `AgentPort`、handler mapping |
+| L3 component/handler | `src/**` 內以 fake dependency 測多元件或 wire mapping | handler mapping、`source_availability`（經真的 router） |
 | L4 crate integration/contract | `tests/**`，從 crate 公開 API 測契約 | `tests/runtime_contract.rs` |
-| L5 external/manual | ignored live test、staging script、live eval | `tests/llm_connector.rs`、`staging-smoke.sh` |
+| L5 external/manual | ignored live test、staging script、live eval | `staging-smoke.sh`、`examples/mcp_loopback_restart.rs`、live eval |
 
 原本把所有 orchestrator fake tests 都標成 L4、把 pipeline-only eval 標成 L5，會混淆 Cargo test location 與外部整合程度；v1.1.0 起使用上表。
 
@@ -41,7 +41,7 @@
 | AC | Current contract | Automated evidence | Coverage verdict |
 |---|---|---|---|
 | AC-001 | 單一 cap 4000（runtime prelude） | runtime input_guard 4000/4001 tests | **partial**：cap 的 Router-level status test 仍缺（0.4.0 起 validation error 已是 pre-stream HTTP status，見 spec §3.2）。~~legacy cap 2000~~ 已隨 `/insight`/`/report` 端點退役移除 |
-| AC-002 | runtime intent.resolved → token → done | `turn::streams_intent_resolved_then_tokens_then_done` | **partial**：fake AgentPort；真 provider transport test仍缺 |
+| AC-002 | runtime intent.resolved → token → done | handler event mapping tests（`insight_frames`）；原本的 `turn::streams_intent_resolved_then_tokens_then_done` 已隨 `run_agent_turn` 刪除 | **partial**：真 provider transport test仍缺 |
 | AC-003 | runtime 預設 on；false/0 rollback 且壞 config 不阻擋 legacy | `appstate::runtime_enabled_env_defaults_on_with_explicit_rollback`、`explicit_rollback_skips_invalid_runtime_config` | **covered at component level** |
 | AC-004 | config 可調部分領域資料/元件，但不是任意 stage dispatch | config/registry tests | **partial**：builder existence 不等於 production request wiring |
 | AC-005 | config 真正 dispatch stages/guardrails/extractors/evaluators | builder/config unit tests | **missing/partial**：stage order ignored、evaluators noop |
@@ -80,7 +80,7 @@ qa source 驗證曾展開 79 個 Rust test function references；79/79 都有 te
 | TC | Source | Evidence boundary |
 |---|---|---|
 | TC-U20 | `injection::versioned_detector_matches_zh_and_en_injection` | detector 單元 |
-| TC-U21 | `pipeline::detects_prompt_injection_and_warns` + `turn::prompt_injection_is_refused_without_calling_upstream` | production producer→policy→zero-upstream |
+| TC-U21 | `pipeline::detects_prompt_injection_and_warns`（`turn::prompt_injection_is_refused_without_calling_upstream` 已隨 `run_agent_turn` 刪除） | production producer→policy→zero-upstream |
 | TC-U21b | `turn::prompt_injection_refusal_is_not_persisted_to_memory` | rejected attack 不寫 memory |
 | TC-U22 | `answer_policy::refuses_unknown_or_low_confidence_off_scope` | config-backed policy threshold |
 | TC-U23 | `answer_policy::adds_disclaimer_for_gray_confidence` | config-backed policy threshold |
@@ -121,8 +121,8 @@ qa source 驗證曾展開 79 個 Rust test function references；79/79 都有 te
 | TC-U54 | 4 個 `bin/eval` parse tests | CLI argument parse |
 | TC-I11 | `tests/eval_cli.rs::reported_regression_exits_nonzero` | failed report 的 process exit contract |
 | TC-I12 | `tests/deployment_contract.rs::dockerfile_runtime_stage_copies_default_config_tree` | final runtime stage 的 COPY/CMD 與 source config tree 靜態契約；另有 local image build evidence |
-| TC-U55 | 3 個 `llm_connector::agent` assemble/parse/hash tests | utility functions |
-| TC-U56 | `llm_connector::agent` finish/tool completeness tests | finish reason、truncated JSON、blank identity、partial multi-call classification；helpers 接 production loop |
+| ~~TC-U55~~ | ~~3 個 `llm_connector::agent` assemble/parse/hash tests~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
+| ~~TC-U56~~ | ~~`llm_connector::agent` finish/tool completeness tests~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
 
 ### 4.6 Handler / orchestrator / public contract
 
@@ -132,17 +132,17 @@ qa source 驗證曾展開 79 個 Rust test function references；79/79 都有 te
 | ~~TC-U04~~ | ~~`handler::runtime_route_selection_requires_built_enabled_runtime`~~ | **已刪除**：0.4.0 起 runtime 必要、無 legacy 分支；rollback 503 行為由 handler 直接回傳，尚無專屬測試（gap） |
 | TC-U04b | `appstate::runtime_enabled_env_defaults_on_with_explicit_rollback` + `explicit_rollback_skips_invalid_runtime_config` | cutover + startup rollback |
 | ~~TC-U05~~ | ~~3 個 `agent_response_*` tests~~ | **已刪除**：`AgentResponse` DTO 隨非串流端點退役移除 |
-| TC-C01 | `turn::maps_llm_events_to_runtime_frames` + `tests/runtime_contract.rs` wire serialization | `LlmEvent`→`AgentTurnFrame` 與 `StreamFrame` wire 兩段映射 |
-| TC-I01 | `turn::streams_intent_resolved_then_tokens_then_done` | fake AgentPort ordering |
-| TC-I02 | `turn::rest_consumes_same_turn_with_noop_emit` | shared core turn（`run_agent_turn` 本身 dormant，此為 module test） |
+| TC-C01 | `tests/runtime_contract.rs` wire serialization | `StreamFrame` wire 映射（`turn::maps_llm_events_to_runtime_frames` 已隨 `LlmEvent` 刪除） |
+| ~~TC-I01~~ | ~~`turn::streams_intent_resolved_then_tokens_then_done`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
+| ~~TC-I02~~ | ~~`turn::rest_consumes_same_turn_with_noop_emit`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
 | TC-I03 | 2 個 `tests/runtime_contract.rs` stream serialization tests | public wire serialization |
 | TC-I03b | 2 個 `tests/runtime_contract.rs` request serde tests | history default、metadata fields |
-| TC-I04 | `turn::refusal_does_not_call_upstream` | off-scope refusal；不證明 injection E2E |
+| ~~TC-I04~~ | ~~`turn::refusal_does_not_call_upstream`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
 | TC-I05 | 2 個 memory orchestration tests | fake/in-memory path |
 | TC-I06 | 2 個 audit orchestration tests | fake sink event calls |
-| TC-I07 | `turn::clear_frame_clears_buffer` | core buffer |
-| TC-I08 | `turn::disclaimer_is_prepended_before_agent_tokens` | core ordering |
-| TC-I09 | `turn::upstream_error_always_fails_truncation_aborts` | fake AgentPort frames；不測 live adapter EOF |
+| ~~TC-I07~~ | ~~`turn::clear_frame_clears_buffer`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
+| ~~TC-I08~~ | ~~`turn::disclaimer_is_prepended_before_agent_tokens`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
+| ~~TC-I09~~ | ~~`turn::upstream_error_always_fails_truncation_aborts`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
 | TC-I10 | 2 個 LLM normalizer orchestration tests | fake normalizer |
 
 ### 4.7 Route-level（0.4.0 新增）
@@ -161,7 +161,7 @@ qa source 驗證曾展開 79 個 Rust test function references；79/79 都有 te
 
 | ID | Source type | Current status |
 |---|---|---|
-| TC-E01 | `tests/llm_connector.rs::live_generates_markdown_via_mcp` | test fn 存在、`#[ignore]`；一般 CI 不執行 |
+| ~~TC-E01~~ | ~~`tests/llm_connector.rs::live_generates_markdown_via_mcp`~~ | **已刪除**（MCP 多台重構：`run_agent_turn`／`AgentPort`／`llm_connector` 與其測試一併移除） |
 | TC-E02 | `scripts/staging-smoke.sh` | script；只檢查基本 response keys/event allowlist，不覆蓋全部 AC |
 | TC-E03 | eval CLI command | reported failure exit nonzero；evaluator quality scope仍有限 |
 | TC-B05 | Router middleware reference | 不是 test；body >64 KiB 最終 status 未固定 |
@@ -189,8 +189,8 @@ qa source 驗證曾展開 79 個 Rust test function references；79/79 都有 te
 |---|---|---|
 | empty/overlong prompt | helper/input_guard unit tests | runtime SSE external status/frame |
 | invalid auth | TC-R03（未匹配路徑一致性）；envelope 仍 read code only | Router oneshot 418/401 envelope body/header |
-| upstream error | fake orchestrator test | real LlmAgentPort EOF/transport combinations |
-| off-scope refusal | orchestrator fake | route-level REST/SSE contract |
+| upstream error | `fault_taint`、`mcp_error_taint`（真的 HTTP transport 對假的 LLM／MCP server，經真的 handler） | 真的 provider 的 EOF/transport 組合 |
+| off-scope refusal | `runtime::turn` prelude tests | route-level REST/SSE contract |
 | injection refusal | producer→consumer→zero-upstream/no-memory component tests | Router-level REST/SSE |
 | config invalid | config unit tests + flag false invalid-ref startup regression | staging rollback smoke |
 | audit sink fail | fail-open/fail-closed unit tests | handler external mapping |

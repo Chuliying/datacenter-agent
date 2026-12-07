@@ -9,10 +9,10 @@
 > | 檔案 | 同步基準 | 已知落差 |
 > |---|---|---|
 > | `prd.md` | crate 0.4.0（2026-08-20） | 無已知落差 |
-> | `spec/spec.md` | crate 0.4.0（2026-08-20） | 無已知落差 |
-> | `tests/qa-plan.md` | crate 0.5.0（2026-09-09 fresh run，含 live test） | §3–§9 inventory 仍為 0.4.0 基準；docker build 證據停在 0.3.x image |
-> | `endpoints/**` | 2026-08-17 兩次校正（sub-agent 層＋`/v1/chat/completions`；退役端點移除） | 無已知落差 |
-> | `modules/**` | 2026-08-17 校正；2026-08-20 依 §1 規則 4 縮減 | 無已知落差 |
+> | `spec/spec.md` | crate 0.4.0（2026-08-20）；MCP／錯誤相關章節（§1、§2.1、§4、§5、§6、§7）2026-12-07 同步到 0.6.1 | 其餘章節未逐條對照 0.6.1 |
+> | `tests/qa-plan.md` | crate 0.5.0（2026-09-09 fresh run，含 live test） | §3–§9 inventory 仍為 0.4.0 基準（2026-12-07 只把隨 MCP 重構刪除的測試標成已刪除，新增的測試未收錄）；docker build 證據停在 0.3.x image |
+> | `endpoints/**` | 2026-12-07 MCP 多台重構同步（client 契約、`/ready`、`upstream.source_unavailable`） | 無已知落差 |
+> | `modules/**` | 2026-12-07 MCP 多台重構同步（`mcp_client` 頁涵蓋 topology／fleet／catalog／boot；`llm_connector` 頁刪除） | 無已知落差 |
 >
 > 下次落後時把該檔移回本表的落差欄，不整段警告。
 
@@ -33,13 +33,13 @@
 
 | 項目 | 現況 |
 |---|---|
-| crate / 版本 | `datacenter-agent` `0.4.0` |
+| crate / 版本 | `datacenter-agent` `0.6.1` |
 | HTTP / async | axum 0.8 · tokio 1 |
-| MCP / LLM | rmcp 3.12 client · async-openai 0.40 · OpenRouter |
-| 對外端點 | 5 條（4 條 standard + OpenAI 相容 `/v1/chat/completions`） |
+| MCP / LLM | rmcp 3.12 client，可連多台 MCP server（`[mcp.servers.<name>]`，工具名 `{server}__{tool}`） · async-openai 0.40 · OpenRouter |
+| 對外端點 | 7 條（6 條 standard + OpenAI 相容 `/v1/chat/completions`），見 [endpoints](./endpoints/index.md) |
 | 主要編排 | [sub-agent pipeline](./modules/agent.md)（fetcher → analyst → charter/composer → finalizer/renderer） |
-| prompt 入口 | `/agent/stream`、`/v1/chat/completions`，**兩者都經過 prelude**——不存在無 guardrail 入口 |
-| runtime 現況 | partial；prelude（guardrails、intent、answer policy、memory、audit）已接線並覆蓋全部 prompt 入口。完整的 `run_agent_turn` 連同 `AgentPort` 仍 dormant，production 只走同步前段 `plan_stream_turn` |
+| prompt 入口 | `/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1/chat/completions`，**都經過 prelude**——不存在無 guardrail 入口 |
+| runtime 現況 | partial；prelude（`plan_stream_turn`：guardrails、intent、answer policy、memory、audit）已接線並覆蓋全部 prompt 入口 |
 
 ## 3. 導覽
 
@@ -57,9 +57,11 @@
 
 ## 4. 啟動與組裝（top-level 接線）
 
-- [`src/main.rs`](../../src/main.rs)：讀 CLI/env/config、連 MCP、建立 AppState/Router、啟動 server。
-- [`src/appstate.rs`](../../src/appstate.rs)：持有 MCP handle、tools、LLM defaults、`PromptBank`、
-  auth token、greetings、`InsightGrants`、boot 載入的 `report_template`，與 optional `AppRuntime`。
+- [`src/main.rs`](../../src/main.rs)：讀 CLI、初始化 log、載入 `.env`、讀 config、`boot::start_mcp`（靜態 grant 檢查 →
+  topology → MCP fleet；只有設定錯誤會中止開機，上游沒好就降級開機）、建立 AppState/Router、啟動 server；結束時關閉 fleet。
+  MCP 的設定與環境變數契約見 [mcp_client](./modules/mcp-client.md#設定與環境變數契約)。
+- [`src/appstate.rs`](../../src/appstate.rs)：持有工具目錄快照的接收端（每個 request 取一份，`AppState::tool_catalog()`）、
+  LLM defaults、`PromptBank`、auth token、greetings、四段 grants、boot 載入的 report templates，與 optional `AppRuntime`。
 - [`src/config.rs`](../../src/config.rs)：解析 top-level config 與相對檔案路徑；含
   `[insight.grants]` → `InsightGrants`（改 tool grant 不需重新編譯）。
 - `AppState::new` 先解析 `RUNTIME_ENABLED`；明確 `false/0` 時跳過 runtime config/build，其他值（含未設）必須有 `[runtime]` 並組裝 `AppRuntime`，缺失則 fail-fast。

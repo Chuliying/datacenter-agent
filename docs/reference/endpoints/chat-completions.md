@@ -80,6 +80,7 @@ drain 出來的。answer policy 要求 disclaimer 時，disclaimer 會被 prepen
 | body > 64 KiB | 413 | `invalid_request_error` / `request.invalid` |
 | `RUNTIME_ENABLED=false` | 503 | `server_error` / `server.unavailable` |
 | runtime prelude 失敗（audit sink 等）、授權 audit（`PermissionDegraded`）寫入失敗 | 503 | `server_error` / `server.unavailable`（sealed） |
+| 權限允許，但這次需要的工具不可用（MCP server 不可用、或工具不在目前目錄裡）；在跑任何 pipeline 之前判斷 | 503 | `server_error` / `upstream.source_unavailable`（sealed） |
 | stage 失敗：LLM 或 MCP 錯誤、缺必要產物、模型叫了沒授權的工具 | 502 | `upstream_error` / `upstream.error`（sealed） |
 | pipeline 建構失敗、pipeline 接線錯誤（未知 pipeline、`Mismatch`、結束時不是 `Final`）、task panic | 500 | `server_error` / `server.internal`（sealed） |
 | 逾時（600 s） | 504 | `server_error` / `server.unavailable` |

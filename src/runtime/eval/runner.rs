@@ -1144,6 +1144,24 @@ mod tests {
         assert!(!plain.fallback);
     }
 
+    /// T09: only a frame *after* `intent.resolved` starts the pipeline. A frame before it (the
+    /// mutant `_ if true` counts it) must not, or the disclaimer that follows the intent is no
+    /// longer scored as a fallback.
+    #[test]
+    fn a_frame_before_the_intent_does_not_start_the_pipeline() {
+        let turn = read_sse_turn(&sse(&[
+            usage(1),
+            intent(),
+            token("（以下為初步判讀）"),
+            stage(),
+            serde_json::json!({"event": "clear"}),
+            token("answer"),
+            done(),
+        ]));
+        assert!(turn.fallback, "{turn:?}");
+        assert!(!turn.refused && turn.failure.is_none(), "{turn:?}");
+    }
+
     #[test]
     fn an_error_after_partial_tokens_is_a_failure() {
         let turn = read_sse_turn(&sse(&[

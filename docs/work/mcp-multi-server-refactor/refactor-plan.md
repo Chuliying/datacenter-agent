@@ -794,6 +794,33 @@ T03 標記（2026-12-07，證據在 [`implement-report.md`](implement-report.md#
 - **B6 已關閉**：pipeline 建構失敗（四個 selector 與 `/v1` 兩處）與 LLM 錯誤一律 `seal`。修法：`AppError::BadGateway(String)` → `AppError::Fault(ClientFault)`、`llm.rs` 九個建構點。測試：`fault_taint::every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing`（六個建構點）、`an_llm_http_500_with_a_hostile_body_leaks_nothing_and_cannot_forge_or_flood_the_log`、`an_llm_http_400_error_object_leaks_nothing`、`a_broken_llm_stream_frame_leaks_nothing`、`a_refused_llm_connection_leaks_nothing`（每支三個對外面：SSE frame、OpenAI 物件、OpenAI 串流），另有 prelude 與授權 audit 失敗（`a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_nothing`、`a_failing_authorization_audit_is_server_unavailable_and_leaks_nothing`）、OpenAI middleware（`route::tests::an_openai_middleware_internal_error_is_sealed_as_server_internal`）、JSON 拒絕文字（`a_malformed_request_body_is_request_invalid_without_type_names_or_body_echo`）。
 - **B7 已關閉**：`AuditEvent::ResponseFailed.error_code` 的型別是 `StableCode`。測試：`fault_taint::assert_fault_outward`（每支汙點測試：值屬於 `StableCode::ALL` 且等於預期 code）、`every_authored_code_keeps_its_status_through_the_router`（`authz.insufficient`）。
 
+T09 標記（2026-12-07，全部 19 項的去向；證據在 [`implement-report.md`](implement-report.md#t09-evidence)）。「已修」＝有測試釘住；「已消失」＝那段程式或狀態不存在了；「仍開著」＝沒處理。
+
+| # | 去向 | 依據 |
+|---|---|---|
+| B1 | 已修 | `mcp_error_taint::*`（模型、HTTP、audit 三類出口）、`fault_taint::*`；型別面是 `mcp_client`、`fault` 的成對 doctest |
+| B2 | 已修 | 同 B1 |
+| B3 | 已修 | `mcp_session_recovery::*`；`examples/mcp_loopback_restart.rs`（真的 server，現在經 `boot::start_mcp`） |
+| B4 | 一半已修、一半仍開著 | 工具呼叫逾時：`mcp_error_taint::a_hung_upstream_times_out_as_timeout_and_leaks_nothing`、`boot::tests::the_configured_call_timeout_reaches_the_fleet_deadline_and_every_handle`。整輪／整個 stage 的時限**仍開著**（最壞 (授權資料工具數 + 1) × 時限，`a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`） |
+| B5 | 已修 | `source_availability::ready_reports_each_server_and_strict_requires_every_granted_tool` |
+| B6 | 已修 | `fault_taint::every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing` 與 LLM 各失敗模式的 `fault_taint` 測試 |
+| B7 | 已修 | `ResponseFailed.error_code: StableCode`（型別）；`fault_taint::assert_fault_outward` |
+| B8 | 已修 | `tool_catalog::tests::an_upstream_emit_chart_is_prefixed_and_never_the_builtin`、`agent::toolset::tests::a_builtin_name_is_always_the_builtin_even_when_a_server_advertises_it`；`"*"` grant 已消失（`tool_catalog::tests::a_wildcard_of_any_kind_fails_the_static_check`） |
+| B9 | 已修 | `mcp_fleet::tests::degraded_start_serves_the_ready_server_at_the_deadline_and_recovers_the_other`、`a_degraded_start_returns_once_every_first_attempt_ended`；`source_availability::a_request_needing_a_down_server_is_source_unavailable_and_recovers_without_restart` |
+| B10 | 仍開著 | 範圍外；`mcp-client.md`「Tool result semantics」記載 |
+| B11 | 已修 | 宣告了就必須有 URL（`mcp_topology::tests::declared_with_its_url_unset_names_that_server_and_variable_only`）；沒人用的 token 讓開機中止（`a_token_no_declaration_uses_is_an_error_naming_only_it`、`unused_mcp_variables_are_recognised_by_suffix_in_any_case_unless_blank`） |
+| B12 | 已修 | 錯誤訊息只說宣告的變數（`declared_with_its_url_unset_names_that_server_and_variable_only`）；出貨 config 只宣告 `datacenter`（`the_shipped_config_declares_only_datacenter_on_its_existing_variable`）；`.env.example` 與文件改成「每台宣告的 server 都要有」 |
+| B13 | 已修 | `agent::toolset::tests::every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset`、`the_rendering_for_one_stage_over_two_servers_is_exact` |
+| B14 | 已消失 | 路由表與撞名檢查（`same_endpoint`、`build_routes`）已刪除；同一端點宣告兩次只是兩組不同前綴的工具 |
+| B15 | 已消失 | 「多台禁用 `"*"`」的檢查隨萬用字元一起刪除；萬用字元在靜態檢查就被拒（`a_wildcard_of_any_kind_fails_the_static_check`） |
+| B16 | 已修 | `mcp_fleet::tests::two_hung_servers_fail_start_after_one_deadline_not_two`、`servers_start_concurrently_so_two_slow_ones_fit_one_deadline` |
+| B17 | 仍開著 | 範圍外（X3）：出貨 config 仍沒有任何 grant 用到工程工具 |
+| B18 | 已消失 | `config/config.spike.toml` 不在這個分支（`git log --all -- config/config.spike.toml` 沒有紀錄，`config/` 下沒有這個檔） |
+| B19 | 已修 | `Cargo.toml` 註解；`mcp_client::tests::connect_probes_server_discover_then_falls_back_to_the_initialize_handshake`、`examples/mcp_loopback_restart.rs` |
+
+合計：已修 13（B1、B2、B3、B5、B6、B7、B8、B9、B11、B12、B13、B16、B19），已消失 3（B14、B15、B18），仍開著 3（B4 的整輪時限那一半、B10、B17）。
+第 9 節兩張表沒有狀態欄，沒有標記。
+
 B3 值得單獨確認一次：我測的是本機那支 2026-06-26 建的執行檔，行為由 `LocalSessionManager` 決定，線上版本的原始碼（`~/datacenter-mcp/src/main.rs`）也是這樣寫的。但線上是否曾經有人因為這個重啟過 agent，我不知道。如果有，那就是它。
 
 ## 13. 開放問題
@@ -881,21 +908,23 @@ greeting 列的是意圖名稱，不是工具名（[`authz.rs:67`](../../../src/
 
 指令：`cargo test --offline --lib --bins --tests`，每次從乾淨複本套一個變異。每次都確認過 crate 有重新編譯。
 
-| 變異 | 位置 | 結果 |
-|---|---|---|
-| （基線） | | 通過，lib 366 passed |
-| D5：拿掉述詞的 `!` | `mcp_client.rs:363` | **存活** |
-| D6：`server_count()` 回 `1` | `mcp_client.rs:340` | **存活** |
-| D8：拿掉 `tools/list` 的 timeout 與常數 | `mcp_client.rs:228–235`、`:473` | **存活** |
-| D9：多台 bail 換成取第一台 | `mcp_client.rs:328–334` | **存活** |
-| 多台禁用 `"*"` 的條件換成 `if false` | `appstate.rs:517` | **存活** |
-| N3：header 改字（`appstate.rs`） | `appstate.rs:571` | **存活** |
-| N3：header 改字（`runner.rs`） | `runner.rs:315` | **存活** |
-| N3：header 改字（`wiring.rs`） | `wiring.rs:662` | **存活** |
-| 拿掉 `route()` 的單台捷徑 | `mcp_client.rs:383–385` | 被抓到，3 個測試失敗 |
-| `same_endpoint` 改成不做事 | `appstate.rs:706` | 被抓到，1 個測試失敗 |
+| 變異 | 位置 | 結果 | T09 重跑（2026-12-07） |
+|---|---|---|---|
+| （基線） | | 通過，lib 366 passed | 通過，lib 528 passed（`ac0ca0c` 的複本，不含本輪新增的測試） |
+| D5：拿掉述詞的 `!` | `mcp_client.rs:363` | **存活** | 已消失：那個述詞隨萬用字元與單台 API 刪除（T6） |
+| D6：`server_count()` 回 `1` | `mcp_client.rs:340` | **存活** | 已消失：`server_count()` 隨路由表刪除（T6） |
+| D8：拿掉 `tools/list` 的 timeout 與常數 | `mcp_client.rs:228–235`、`:473` | **存活** | 被抓到（同一個變異套在現在的位置 `mcp_fleet.rs:615`）：`mcp_fleet::tests::degraded_start_serves_the_ready_server_at_the_deadline_and_recovers_the_other`、`source_availability::a_request_needing_a_down_server_is_source_unavailable_and_recovers_without_restart`、`source_availability::ready_reports_each_server_and_strict_requires_every_granted_tool` |
+| D9：多台 bail 換成取第一台 | `mcp_client.rs:328–334` | **存活** | 已消失：單台 API 刪除（T6） |
+| 多台禁用 `"*"` 的條件換成 `if false` | `appstate.rs:517` | **存活** | 已消失：萬用字元不再支援，靜態檢查直接拒絕（`a_wildcard_of_any_kind_fails_the_static_check`） |
+| N3：header 改字（`appstate.rs`） | `appstate.rs:571` | **存活** | 已消失：這處渲染刪除，只剩 `agent/toolset.rs` 一處（T7） |
+| N3：header 改字（`runner.rs`） | `runner.rs:315` | **存活** | 已消失：隨 legacy eval 迴圈刪除（T4） |
+| N3：header 改字（`wiring.rs`） | `wiring.rs:662` | **存活** | 被抓到（同一個變異套在唯一剩下的 `CONVENTIONS_HEADER`，`agent/toolset.rs:47`）：`agent::toolset::tests::a_single_server_gets_the_attribution_heading`、`the_rendering_for_one_stage_over_two_servers_is_exact` |
+| 拿掉 `route()` 的單台捷徑 | `mcp_client.rs:383–385` | 被抓到，3 個測試失敗 | 已消失：沒有單台捷徑了，路由一律經 `ToolCatalog::route` |
+| `same_endpoint` 改成不做事 | `appstate.rs:706` | 被抓到，1 個測試失敗 | 已消失：`same_endpoint` 隨路由表刪除（T6） |
 
 第 7 節每一步的驗證都應該包含「對應的變異會失敗」。上表前八列在做完之後應該全部變成「被抓到」或「那段程式已不存在」。
+
+T09 重跑：前八列全部是「被抓到」（D8、N3 wiring 兩列）或「已消失」（其餘六列）。指令同上（`cargo test --offline --lib`），每個變異在 `git archive HEAD` 的複本上、各用獨立的 target 目錄並先 `cargo clean -p datacenter-agent`（共用 target 時 cargo 沒有重新編譯，第一次重跑因此無效，已重做）。
 
 ## 附錄 C：從 `config/config.spike.toml` 搶救的資料
 

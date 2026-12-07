@@ -44,3 +44,17 @@ jobs:
       # 只驗外層 repo 的連結——submodule 內容由 gitlink 釘住，不是本 gate 的職責
       - name: Doc link gate
         run: bash scripts/check-doc-links.sh
+
+  error-format-ratchet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 非測試程式碼裡的錯誤格式化（`{e:#}`、`{err:?}`、`error = ?e` …）只准出現在
+      # seal() 與 log sanitiser 的引數裡；允許清單是空的（見腳本開頭）
+      - name: Scanner self-test
+        run: bash scripts/check-error-format.sh --self-test
+
+      - name: Error-format ratchet
+        run: bash scripts/check-error-format.sh

@@ -90,7 +90,11 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
                     info!(idx = i, total, "greeting.ready");
                 }
                 Err(e) => {
-                    error!(idx = i, error = ?e, "greeting.failed");
+                    error!(
+                        idx = i,
+                        error = %crate::mcp_client::log_detail(&format!("{e:?}")),
+                        "greeting.failed"
+                    );
                 }
             }
         });

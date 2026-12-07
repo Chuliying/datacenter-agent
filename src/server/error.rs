@@ -43,6 +43,54 @@ use crate::fault::{ClientFault, FaultCode};
 /// use datacenter_agent::server::error::ErrorBody;
 /// let _ = ErrorBody::with_code("server.internal", "a fixed sentence");
 /// ```
+///
+/// Nor can code outside the crate build one from its fields:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::error::ErrorBody;
+/// fn forge(text: String) -> usize {
+///     let len = text.len();
+///     let _forged = ErrorBody { error: text, code: "server.internal" };
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — the same code minus the forging line, which compiles:
+///
+/// ```
+/// use datacenter_agent::server::error::ErrorBody;
+/// fn forge(text: String) -> usize {
+///     let len = text.len();
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Or rewrite the text of one it was given:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::error::ErrorBody;
+/// fn rewrite(mut body: ErrorBody, text: String) -> ErrorBody {
+///     let len = text.len();
+///     body.error = text;
+///     let _ = len;
+///     body
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — the same code minus the assignment, which compiles:
+///
+/// ```
+/// use datacenter_agent::server::error::ErrorBody;
+/// fn rewrite(mut body: ErrorBody, text: String) -> ErrorBody {
+///     let len = text.len();
+///     let _ = len;
+///     body
+/// }
+/// # fn main() {}
+/// ```
 #[derive(Debug, Clone, Serialize)]
 pub struct ErrorBody {
     error: String,

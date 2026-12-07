@@ -8,10 +8,9 @@
 回傳一句**預生成、具資料感知**的歡迎詞。開機時數個背景任務各跑一次**兩階段 greeting
 pipeline**（`fetcher → analyst`），把結果存進 `AppState::greetings`；本端點隨機挑一句。
 
-> **接線已改變。** greeting 過去走 `llm_connector::generate` 的 tool-calling 迴圈，
-> 現在改用 [sub-agent 層](../modules/agent.md)的 `build_greeting_pipeline`，
-> 用 `greeting_fetcher_system` / `greeting_analyst_system` 兩份 prompt
-> （原本的單一 `greeting_system` 已移除）。
+greeting 用 [sub-agent 層](../modules/agent.md)的 `build_greeting_pipeline`，
+兩份 prompt 是 `greeting_fetcher_system` / `greeting_analyst_system`。fetcher 的工具是
+`[insight.grants].fetcher`（`{server}__{tool}` 名稱），從當下的工具目錄快照解析。
 
 ## 契約
 | 項目 | 值 |
@@ -47,9 +46,14 @@ pipeline**（`fetcher → analyst`），把結果存進 `AppState::greetings`；
 
 ## 行為註記
 - 從 `state.greetings`（`Mutex<Vec<String>>`）隨機 `choose`。
-- 若 vector 還空（背景任務未完成）→ `AppError::ServiceUnavailable`。
+- 若 vector 還空（背景任務未完成）→ `AppError::ServiceUnavailable`（`503 server.unavailable`）。
+- 生成時機：開機時 `main` spawn 三個背景任務，各產生一句。開機是降級模式（有 MCP server 還沒 ready 也照樣開），
+  所以 greeting fetcher 需要的工具在當下的目錄快照裡可能還不在：這時任務**等下一份目錄快照**再試，
+  不會因為開機那一刻 server 還沒好就永遠失敗。其他失敗（LLM、MCP 呼叫）記一筆 `greeting.failed` 後丟掉那一句（`error` 欄位是經 `log_detail` 遮蔽 URL、跳脫、限長的錯誤鏈）。
+- 一句 greeting 從 pipeline 到本端點的文字由 `server::route::tests::the_greeting_the_pipeline_writes_is_the_one_served` 釘住
+  （analyst 寫的那句就是本端點回的那句）。
 - 生成邏輯與 prompt 來源見 [server 模組 · greeting](../modules/server.md#greeting) 與
-  [agent 模組](../modules/agent.md)。本端點**不經過** `llm_connector`。
+  [agent 模組](../modules/agent.md)。
 
 ## 範例（curl）
 ```bash

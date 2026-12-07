@@ -199,11 +199,30 @@ mod tests {
                 ("DATACENTER_MCP_URL", datacenter.url.clone()),
                 ("ENG_MCP_URL", eng.url.clone()),
             ]);
-            let config = app_config(
+            let mut config = app_config(
                 2_000,
                 &[("datacenter", "DATACENTER_MCP_URL"), ("eng", "ENG_MCP_URL")],
             );
+            // T09: an `eng__*` grant goes through boot's static check and is present in the
+            // first snapshot (the route tests set `AppState`'s grants directly).
+            config
+                .insight_grants
+                .fetcher
+                .push("eng__bill_revenue".into());
             let booted = start_mcp(&config, &env).await.expect("boots");
+            let names: Vec<&str> = booted.server_names().iter().map(|n| n.as_str()).collect();
+            assert_eq!(names, ["datacenter", "eng"]);
+            let granted = granted_tools(&config);
+            assert!(granted.contains("eng__bill_revenue"));
+            assert!(
+                booted
+                    .catalog
+                    .missing(&granted)
+                    .iter()
+                    .all(|m| m.server != "eng"),
+                "{:?}",
+                booted.catalog.missing(&granted)
+            );
             let names = booted.catalog.tool_names();
             for name in ["datacenter__bill_revenue", "eng__bill_revenue", "eng__x__y"] {
                 assert!(names.iter().any(|n| n == name), "{name} in {names:?}");

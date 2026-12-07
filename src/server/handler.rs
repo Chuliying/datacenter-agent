@@ -206,7 +206,10 @@ async fn resolve_greeting_scope(
     let permissions = match state.permissions_provider.permissions(token).await {
         Ok(permissions) => permissions,
         Err(err) => {
-            warn!(error = ?err, "greeting: identity unavailable, serving neutral greeting");
+            warn!(
+                error = %crate::mcp_client::log_detail(&format!("{err:?}")),
+                "greeting: identity unavailable, serving neutral greeting"
+            );
             return (GreetingScope::Neutral, Vec::new());
         }
     };
@@ -974,7 +977,9 @@ async fn run_chat_stream(
         // pipeline itself can leave without a terminal frame — a dropped `Error` event (the fault
         // is the same one, same ref), a task panic, and a run that ended without a `Final`
         // payload. Each adds the one terminal `error` frame (and so the one `ResponseFailed`
-        // audit below), and only when no `done` / `error` frame went out already.
+        // audit below), and only when no `done` / `error` frame went out already. A task that
+        // panics or is cancelled AFTER its terminal frame went out adds nothing for the client:
+        // the `Err(join)` arm without the guard only logs it.
         let terminal_sent = failure.is_some() || completed;
         match run.await {
             Ok(Err(fault)) if !terminal_sent => {

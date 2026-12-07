@@ -400,6 +400,77 @@ pub const ERR_RATE_LIMIT: &str = "rate_limit_error";
 /// use datacenter_agent::server::openai::{OpenAiErrorBody, ERR_SERVER};
 /// let _ = OpenAiErrorBody::new(ERR_SERVER, "a fixed sentence");
 /// ```
+///
+/// Code outside the crate cannot build the inner [`OpenAiError`] from its fields:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::openai::OpenAiError;
+/// fn forge(text: String) -> usize {
+///     let len = text.len();
+///     let _forged = OpenAiError { message: text, error_type: "server_error", code: "server.internal" };
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — the same code minus the forging line, which compiles:
+///
+/// ```
+/// use datacenter_agent::server::openai::OpenAiError;
+/// fn forge(text: String) -> usize {
+///     let len = text.len();
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Nor wrap one it was given in a new envelope:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::openai::{OpenAiError, OpenAiErrorBody};
+/// fn wrap(error: OpenAiError) -> usize {
+///     let len = 0;
+///     let _forged = OpenAiErrorBody { error };
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — the same code minus the wrapping line, which compiles:
+///
+/// ```
+/// use datacenter_agent::server::openai::{OpenAiError, OpenAiErrorBody};
+/// fn wrap(error: OpenAiError) -> usize {
+///     let len = 0;
+///     len
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Nor rewrite the message of one it was given:
+///
+/// ```compile_fail
+/// use datacenter_agent::server::openai::OpenAiErrorBody;
+/// fn rewrite(mut body: OpenAiErrorBody, text: String) -> OpenAiErrorBody {
+///     let len = text.len();
+///     body.error.message = text;
+///     let _ = len;
+///     body
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Control — the same code minus the assignment, which compiles:
+///
+/// ```
+/// use datacenter_agent::server::openai::OpenAiErrorBody;
+/// fn rewrite(mut body: OpenAiErrorBody, text: String) -> OpenAiErrorBody {
+///     let len = text.len();
+///     let _ = len;
+///     body
+/// }
+/// # fn main() {}
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenAiErrorBody {
     error: OpenAiError,

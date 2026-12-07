@@ -1113,4 +1113,53 @@ mod tests {
             "Endpoint([redacted-url])"
         );
     }
+
+    /// T09: the text of a bad variable name is exact for both roles — the config key
+    /// (`VarRole::key`), the suffix it must end in, and nothing that was written.
+    #[test]
+    fn an_invalid_variable_names_text_is_exact_for_both_roles() {
+        for (url_env, token_env, key, suffix) in [
+            ("ENG_URL", None, "url_env", "_MCP_URL"),
+            ("ENG_MCP_URL", Some("ENG_TOKEN"), "token_env", "_MCP_TOKEN"),
+        ] {
+            let err = resolve(&config(&[("eng", url_env, token_env)]), &full_env())
+                .expect_err("invalid variable name");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "config_error: [mcp.servers.eng].{key} is not a valid variable name — it must \
+                     be upper-case letters, digits and `_`, start with a letter and end in \
+                     `{suffix}` (give the variable's name, not its value)"
+                )
+            );
+        }
+    }
+
+    /// T09: `EnvView::from_process` is the process environment — every variable name, and a
+    /// value read through it (a `Default` view has none). Reads only; sets nothing.
+    #[test]
+    fn the_process_view_holds_every_process_variable() {
+        let view = EnvView::from_process();
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        assert!(
+            !names.is_empty(),
+            "precondition: the test process has an environment"
+        );
+        assert_eq!(
+            format!("{view:?}"),
+            format!("EnvView {{ names: {names:?} }}")
+        );
+        let (key, value) = std::env::vars()
+            .find(|(_, value)| !value.trim().is_empty())
+            .expect("precondition: some variable has a non-blank UTF-8 value");
+        let server = ServerName::parse("probe").expect("valid name");
+        assert_eq!(
+            view.require(&server, VarRole::Url, &key).expect("set"),
+            value.trim()
+        );
+    }
 }

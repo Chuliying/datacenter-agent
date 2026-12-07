@@ -494,3 +494,41 @@ async fn every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset() {
     })
     .await;
 }
+
+/// The tool definition a stage sends the LLM carries the upstream's own description and
+/// parameter schema, unchanged, under the prefixed name (T09: nothing pinned this before).
+#[tokio::test]
+async fn the_tool_array_carries_each_upstream_description_and_schema() {
+    guarded(async {
+        let session = stub_mcp().await;
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"month": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$"}},
+            "required": ["month"]
+        });
+        let catalog = ToolCatalog::build(vec![ServerListing {
+            name: ServerName::parse("eng").expect("valid server name"),
+            handle: session.handle.clone(),
+            tools: vec![ListedTool {
+                name: "bill_revenue".to_string(),
+                description: "Monthly billed revenue per site.".to_string(),
+                parameters: schema.clone(),
+            }],
+            conventions: None,
+        }]);
+        let toolset =
+            StageToolset::resolve(&catalog, &names(&["eng__bill_revenue"])).expect("resolves");
+        for stage in ["fetcher", "charter", "composer"] {
+            let tools = toolset.tool_array(stage);
+            assert_eq!(tools.len(), 1, "{stage}");
+            let sent = tools[0].schema();
+            assert_eq!(sent.name, "eng__bill_revenue", "{stage}");
+            assert_eq!(
+                sent.description, "Monthly billed revenue per site.",
+                "{stage}"
+            );
+            assert_eq!(sent.parameters, schema, "{stage}");
+        }
+    })
+    .await;
+}

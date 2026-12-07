@@ -23,18 +23,18 @@ bearer gate、burst limiter 行為不可能與 `/agent/stream` 漂移。
 Pipeline id 為 `ss-chat`（`ss_chat_pipeline_id()`），與 insight pipeline 的 `agent` 區分，
 stage trace 因此指得出實際跑的是哪一條。
 
-### 工具 grant 是顯式清單，不是 `"*"`
+### 工具 grant 是顯式清單
 
-**同一台 MCP server 同時提供 EV 充電工具與 `ss_*` 工具**（boot 時共 discover 12 支）。
-`[insight.grants].fetcher` 用不用 `"*"` 都無妨，但 `[ss_chat.grants].fetcher` **必須是顯式的
-六支 `ss_*`**：一旦寫成 `"*"`，SS fetcher 就拿得到 `bill_revenue` 這類充電工具，而 SS analyst
-會在星星電力的品牌下對充電資料下結論。
+**同一台 MCP server（`datacenter`）同時提供 EV 充電工具與 `ss_*` 工具**。`[ss_chat.grants].fetcher`
+列的是六支 `datacenter__ss_*`：SS fetcher 拿不到 `datacenter__bill_revenue` 這類充電工具，SS analyst
+也就不會在星星電力的品牌下對充電資料下結論。
 
-這條不變量由 `config::tests::ss_chat_fetcher_grant_never_uses_the_wildcard`（同時檢查 shipped
-config 與 in-code default）與 live test 的 tool 斷言共同釘住。
-
-grant 於 boot 以 `validate_ss_chat_grants` 對 discovered set 驗證，typo 或 server 未提供的
-`ss_*` 工具會**中止啟動**，而非在第一個請求才失敗。
+grant 不支援萬用字元：任何 grant 清單裡出現 `*`（單獨或在名字裡）都讓開機以 `config_error` 中止
+（`tool_catalog::check_grants`，由 `tool_catalog::tests::a_wildcard_of_any_kind_fails_the_static_check` 釘住）；
+SS 的兩個 fetcher 清單也不得為空（`EmptyFetcher`）。開機時只做**靜態**檢查（名字的形狀、前綴是宣告過的 server），
+不對 server 實際列出的工具做比對：server 沒列出某支被授權的工具時，開機照樣完成，log 記一筆
+`granted MCP tool unavailable`，需要它的請求回 `503 upstream.source_unavailable`，`/ready?strict=true` 也會失敗
+（見 [ready](./ready.md)）。
 
 ## 與 `/agent/stream` 的兩點差異
 

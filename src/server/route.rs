@@ -864,4 +864,101 @@ mod tests {
         );
         assert_eq!(legacy["scope"], "full");
     }
+
+    /// The text the greeting pipeline's terminal analyst writes is what `/greeting` serves:
+    /// `build_one_greeting` runs fetcher → analyst (buffered) against a local `chat/completions`
+    /// stub that answers every request with one message, and returns the analyst's message
+    /// unchanged (T09: nothing pinned the text before — `Ok(String::new())` survived).
+    #[tokio::test]
+    async fn the_greeting_the_pipeline_writes_is_the_one_served() {
+        use std::io::{Read, Write};
+        const GREETING: &str = "Good morning: every site reported in.";
+
+        // One buffered completion per request, whatever was asked.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = serde_json::json!({
+                    "id": "chatcmpl-greeting",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "test/model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": GREETING},
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let provider = crate::test_support::ScriptedPermissionsProvider::documented(7, &[]);
+        let (state, _mcp) = crate::test_support::runtime_app_state_with_fixtures(
+            provider,
+            base_url,
+            &[
+                "bill_revenue",
+                "bill_charge",
+                "member_analysis",
+                "business_metrics",
+                "station_revenue_ranking",
+                "bill_member_analysis",
+            ],
+        )
+        .await;
+        let text = crate::server::greeting::build_one_greeting(&state)
+            .await
+            .expect("the greeting pipeline completes");
+        assert_eq!(text, GREETING);
+        state.greetings.lock().await.push(text);
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/greeting")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", crate::test_support::TEST_TOKEN),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["greeting"], GREETING);
+        assert_eq!(body["scope"], "full");
+    }
 }

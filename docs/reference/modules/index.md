@@ -11,15 +11,20 @@ src/
 ├── main.rs            # 進入點（見 專案主體）
 ├── lib.rs             # crate 根
 ├── appstate.rs        # 程序級共享狀態（見 專案主體）
-├── config.rs          # 頂層 config.toml 載入（含 InsightGrants）
+├── config.rs          # 頂層 config.toml 載入（含 [mcp]、[mcp.servers.*] 與四段 grants）
+├── boot.rs            # 開機：靜態 grant 檢查 → topology → MCP fleet
+├── logging.rs         # tracing filter（預設 directives、RUST_LOG 覆寫）
+├── fault.rs           # 對外錯誤邊界：ClientFault、穩定 code、seal()
 ├── model.rs           # 根層資料模型
 ├── bin/
 │   └── eval.rs        # 第二個 binary target：eval CLI（見 eval）
 ├── server/            # → server 模組（含 openai.rs）
-├── agent/             # → agent 模組（sub-agent 層：pipeline 編排）
+├── agent/             # → agent 模組（sub-agent 層：pipeline 編排、StageToolset）
 ├── runtime/           # → runtime 各子模組（領域無關核心）
-├── llm_connector/     # → llm_connector 模組
-└── mcp_client.rs      # → mcp_client 模組
+├── mcp_topology.rs    # → mcp_client 頁：[mcp.servers.<name>] 與環境變數解析
+├── mcp_fleet.rs       # → mcp_client 頁：每台 server 一個 supervisor
+├── tool_catalog.rs    # → mcp_client 頁：`{server}__{tool}` 目錄與快照
+└── mcp_client.rs      # → mcp_client 頁：單一 MCP session 的 rmcp client
 ```
 
 ## 模組索引（每模組一頁）
@@ -37,7 +42,7 @@ src/
 ### Runtime 核心（[`src/runtime/`](../../../src/runtime/mod.rs)，與 HTTP 解耦）
 | 模組 | 職責 | 子頁 |
 |---|---|---|
-| `turn` | `plan_stream_turn`（同步 prelude，**production 唯一入口**）。完整的 `run_agent_turn` 連同 `AgentPort` / `TurnEvent` 目前 **dormant**，只有測試呼叫 | [turn](./runtime-turn.md) |
+| `turn` | `plan_stream_turn`（同步 prelude）：四個 prompt 路由與 eval live 模式的共同前段 | [turn](./runtime-turn.md) |
 | `input` | 決定性輸入 pipeline（normalize/intent/slots） | [input](./runtime-input.md) |
 | `llm_normalizer` | 可選 LLM-backed 輸入正規化 seam | [llm_normalizer](./runtime-llm-normalizer.md) |
 | `guardrails` | input guard + injection detector + config-driven answer policy | [guardrails](./runtime-guardrails.md) |
@@ -49,42 +54,47 @@ src/
 | `error` | runtime 錯誤模型 | [error](./runtime-error.md) |
 | `eval` | partial：pipeline/replay/live runner；process gate 已接線，evaluator semantics 仍有缺口 | [eval](./runtime-eval.md) |
 
-### 外部連接
+### 開機與外部連接
 | 模組 | 職責 | 子頁 |
 |---|---|---|
-| `llm_connector` | OpenRouter LLM + MCP tool-calling 迴圈。**現況只剩 eval CLI 使用**，不在任何 HTTP request path 上；`AgentPort` 接線（`LlmAgentPort`）dormant | [llm_connector](./llm-connector.md) |
-| `mcp_client` | datacenter MCP server 的 rmcp client | [mcp_client](./mcp-client.md) |
+| `boot` | 開機順序：`check_grants`（靜態 grant 檢查）→ `Topology::resolve` → `McpFleet::start`；只有設定錯誤會中止開機 | [mcp_client](./mcp-client.md#開機順序boot) |
+| `mcp_topology` | `[mcp.servers.<name>]` 與 `*_MCP_URL`／`*_MCP_TOKEN` 環境變數的解析與驗證 | [mcp_client](./mcp-client.md#設定與環境變數契約) |
+| `mcp_fleet` | 每台 server 一個 supervisor task：連線、`tools/list`、重試、探測、關閉 | [mcp_client](./mcp-client.md#fleet每台-server-一個-supervisor) |
+| `tool_catalog` | 把各台 server 的工具合成 `{server}__{tool}` 目錄，以快照發給 request | [mcp_client](./mcp-client.md#工具目錄tool_catalog) |
+| `mcp_client` | 單一 MCP session 的 rmcp client 與錯誤分類（`ToolCallError`） | [mcp_client](./mcp-client.md) |
+| `fault` | 對外錯誤邊界：`ClientFault`、穩定 code、`seal()` | [server](./server.md#對外錯誤邊界fault) |
+| `logging` | tracing filter 與 `RUST_LOG` | [mcp_client](./mcp-client.md#log) |
 
 ## 依賴流向（高層）
 
-**單一 request 路徑**：兩個 prompt 入口都先過 prelude，再進 sub-agent 層。
+**單一 request 路徑**：四個 prompt 路由都先過 prelude，再進 sub-agent 層。
 
 ```
-/agent/stream ─┐
-               ├──▶ runtime::turn::plan_stream_turn ──┬─▶ input ─▶ llm_normalizer(可選)
-/v1/chat/…  ───┘        （guardrails/intent/policy）   ├─▶ guardrails
-                                    │                  ├─▶ memory
-                                    │                  └─▶ audit
+/agent/stream ────────┐
+/ss-chat/stream ──────┤
+/ss-report ───────────┼─▶ runtime::turn::plan_stream_turn ──┬─▶ input ─▶ llm_normalizer(可選)
+/v1/chat/completions ─┘     （guardrails/intent/policy）     ├─▶ guardrails
+                                    │                        ├─▶ memory
+                                    │                        └─▶ audit
+                                    │
+                  server::authz::decide（權限 → 工具可用性）
                                     │
                      依 resolved intent 選 pipeline
                                     │
                                     ▼
                               agent::wiring
                                     ├─▶ agent::engine (Orchestrator)
-                                    ├─▶ agent::pipeline (4 stages)
-                                    ├─▶ agent::tools ─▶ mcp_client
+                                    ├─▶ agent::pipeline (stages)
+                                    ├─▶ agent::toolset (StageToolset) ─▶ tool_catalog 快照 ─▶ mcp_client
                                     └─▶ agent::llm ─▶ OpenRouter
 
 server::greeting（啟動背景 task）──▶ agent::wiring::build_greeting_pipeline（2 stages）
 
-runtime::eval::runner ──▶ llm_connector::generate ──▶ agent_stream ──▶ mcp_client
-                          （eval CLI，本模組唯一真實使用者；generate 是 agent_stream 的 wrapper）
+runtime::eval::runner（live 模式）──▶ boot::start_mcp_all_ready ──▶ 與 /agent/stream 同一段 turn
 
-[dormant] run_agent_turn ──▶ LlmAgentPort ──▶ llm_connector::agent_stream
-          ↑ 只有測試呼叫      ↑ 從未被建構
-
-AppState 於啟動時組裝：MCP handle、tools、LLM defaults、PromptBank、
-InsightGrants、report_template、optional AppRuntime
+開機（main）：config ─▶ boot::check_grants ─▶ mcp_topology ─▶ mcp_fleet（supervisor）
+             ─▶ AppState（catalog 快照接收端、LLM defaults、PromptBank、grants、
+                report templates、optional AppRuntime）
 ```
 
 重點：
@@ -92,17 +102,10 @@ InsightGrants、report_template、optional AppRuntime
 1. **不再有繞過 runtime 的 prompt 入口。** `/insight`、`/report` 系列（直接驅動 pipeline、
    無 guardrails / audit）已於 work item
    [`retire-superseded-agent-endpoints`](../../work/retire-superseded-agent-endpoints/prd.md) 移除。
-2. `/agent/stream` 與 `/v1/chat/completions` 用 prelude 做前處理，**再**進 sub-agent 層；
-   它們不使用 `run_agent_turn` 的完整 AgentPort 路徑。
-3. `llm_connector` 已退出所有 HTTP request path，只剩 eval runner 一個使用者。
-   `agent_stream` 的**直接**呼叫點 `LlmAgentPort` 從未被建構，但 `generate` 是它的 wrapper，
-   所以迴圈本身在 eval 時仍會執行——不要當成純死碼。
-   sub-agent 層有自己的 `agent::llm` adapter。
-4. `run_agent_turn`（連同 `AgentPort` / `TurnEvent` / `AgentTurnOutcome`）**dormant**——
-   production 只走它的同步前段 `plan_stream_turn`。
+2. 四個 prompt 路由用 prelude 做前處理，經授權判斷後**再**進 sub-agent 層。
+3. MCP 只有一條路：`mcp_fleet` 維持 session，`tool_catalog` 發快照，每個 request 取一份快照，
+   `agent::toolset` 從它解析出每個 stage 的工具。舊的 `llm_connector` 迴圈與
+   `run_agent_turn` 已刪除。
 
 > runtime 核心**不依賴** axum / server DTO。trait seams 已存在，但「有 trait」不代表所有
 > config module 已可拔插；成熟度以各 module page 的 production wiring 為準。
->
-> 同理，sub-agent 層目前也**不在** runtime 的 trait seam 之後——把它收到 `AgentPort` 後面
-> 是 plan §9 的未完成工作。

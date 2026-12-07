@@ -29,8 +29,6 @@ report pipeline，同時它的 topic intent（`revenue`）繼續驅動 answer po
 `RUNTIME_ENABLED=false` 下**沒有替代路徑**——只剩 `/health`、`/ready`、`/greeting` 可用。
 該 flag 因此已不具備 rollback 意義，存廢見 work item 的 FU-003。
 
-> 舊的 legacy 路徑（`llm_connector::agent_stream` 直呼）**已不存在於本端點**。
-> `llm_connector` 現在只剩 eval CLI 使用，見 [llm_connector](../modules/llm-connector.md)。
 
 ## Request / response
 
@@ -67,6 +65,11 @@ runtime 只送 Bearer，這代表 runtime 端請求建構出錯，且該結果**
 > **這是與舊文件不同之處。** pre-stream validation 錯誤現在回**正確的 HTTP status**，
 > 不再是「先回 200 再送 error frame」。空／超長 prompt 的行為因此與 REST 路徑一致。
 
+`Proceed` 之後、建立串流之前還有一次授權判斷（`server::authz::decide`）：先看權限，不足時回
+`200` SSE（`token` 拒答 → `refusal` → `done`）；權限允許但需要的工具有任何一支不可用時，回
+**JSON** 的 `503 upstream.source_unavailable`（不是 SSE），並寫一筆 `ResponseFailed` audit。
+見 [端點總覽 · client 契約](./index.md#client-契約)。
+
 ## 全域與 per-actor burst limiter（429）
 
 `config.toml` 的 `[server.rate_limit]` 是本服務身份層的必要啟動設定；本端點與
@@ -92,7 +95,7 @@ identity 後的 per-actor bucket。bucket 耗盡時，
 | `intent.resolved` | `{"event":"intent.resolved","data":{"intent":"revenue","candidateIntents":["revenue"]}}` | **僅 `Proceed` 路徑**：任何 token 之前，送一次 |
 | `stage` | `{"event":"stage","data":{"agent":"fetcher","phase":"started"}}` | 某個 sub-agent 開始；完成時再送一筆 `success` / `failure` |
 | `token` | `{"event":"token","data":"<片段>"}` | 目前 stage 輸出的片段 |
-| `tool_call` | `{"event":"tool_call","data":{...}}` | 模型組完一次 tool call（帶 call id 與 tool 名） |
+| `tool_call` | `{"event":"tool_call","data":{"id":"call_1","name":"datacenter__bill_revenue"}}` | 模型組完一次 tool call（帶 call id 與 tool 名；MCP 工具名一律是 `{server}__{tool}`，內建的 `emit_*` 沒有前綴） |
 | `tool_args` | `{"event":"tool_args","data":{...}}` | tool call 的 JSON 參數片段（組裝中的即時進度） |
 | `usage` | `{"event":"usage","data":{"prompt":N,"completion":N,"reasoning":N,"total":N}}` | 一次 LLM turn 的 token 用量；一個 stage 可能報多次 |
 | `clear` | `{"event":"clear"}` | 清掉先前串流的預覽 |
@@ -159,7 +162,8 @@ curl -N http://localhost:8080/agent/stream \
 
 - DTO serialization：`tests/runtime_contract.rs`。
 - event mapping、`wants_report_pipeline`、授權拒答與 report 降級：handler module tests。
-- prelude ordering：fake `AgentPort` component test。
+- prelude ordering：`runtime::turn` 模組測試。
+- 可用性（503 `upstream.source_unavailable`、權限先於可用性、一個請求一份快照）：`source_availability` 測試。
 - route scope、identity 三種失敗、Falcon cache、per-actor LRU 與 OpenAI refusal code：
   crate 內 `#[cfg(test)]` tests。
 - live LLM/MCP provider、slow consumer 丟事件、disconnect、JoinError 與 pipeline 實網端到端

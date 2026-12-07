@@ -98,7 +98,7 @@ Evidence Pack 不得包含 bearer/API key、DB/MCP credentials、可執行 instr
 
 | 原則 | 完成樣貌 | 現況 |
 |---|---|---|
-| 單一推理權威 | input/policy/memory/audit/orchestration 都在 Rust runtime | 部分完成 0.4.0 起唯一 prompt serving 都經 runtime prelude；orchestration 仍由 handler 直呼 sub-agent wiring（`AgentPort` dormant） |
+| 單一推理權威 | input/policy/memory/audit/orchestration 都在 Rust runtime | 部分完成 0.4.0 起唯一 prompt serving 都經 runtime prelude；orchestration 仍由 handler 直呼 sub-agent wiring（runtime 沒有包住 pipeline 的 trait；舊的 dormant `AgentPort` 已刪除） |
 | Config 負責內容與組合 | stage/guardrail/extractor/evaluator 依 config dispatch | 部分完成 ID 有驗證，但多數沒有 dispatch |
 | 機制可插拔 | registry builder 回傳真正會被 AppState/request path 使用的 component | 部分完成 部分 backend 已接線 |
 | Secure by default | 最小 CORS、標準 bearer、secret-safe log、tenant-safe memory | 部分完成／待建置 |
@@ -214,7 +214,7 @@ Evidence Pack 不得包含 bearer/API key、DB/MCP credentials、可執行 instr
 - MCP `is_error=true` 保留為 semantic failure，模型仍可自我修正，但 `ToolResult.ok=false` 且 audit 真實。
 - 對 client 只回 stable code；完整 upstream chain 去敏後留 server log。
 
-現況：transport error、natural EOF、length/content-filter 與不相容 finish reason 都不會 emit Done；`generate` 的無 terminal fallback 與 MCP semantic `ok=true` 仍待修。
+現況：transport error、natural EOF、length/content-filter 與不相容 finish reason 都不會 emit Done；`generate`（連同 `llm_connector`）已在 MCP 多台重構時刪除，它的無 terminal fallback 隨之消失。對 client 只回 stable code、固定句子與 error ref，完整鏈去敏後只進 server log（見 [server · 對外錯誤邊界](./modules/server.md#對外錯誤邊界fault)）。MCP semantic `is_error=true` 仍當成成功的工具結果（待修）。
 
 ### FR-010：可信 Eval / CI gate — 部分完成
 

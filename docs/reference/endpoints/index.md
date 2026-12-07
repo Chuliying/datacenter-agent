@@ -50,7 +50,7 @@ token 有效性；它不服務任何真實端點。）
 
 | Group | Middleware | 失敗 status | 失敗 body |
 |---|---|---|---|
-| Standard（5 條） | `require_bearer` | `418 I'm a teapot` | 專案 JSON error body |
+| Standard（6 條） | `require_bearer` | `418 I'm a teapot` | 專案 JSON error body |
 | `/v1/chat/completions` | `require_bearer_openai` | `401 Unauthorized` | OpenAI error envelope `{"error":{"message","type"}}` |
 
 `/v1` 走 401 是為了讓 agentgateway 這類 OpenAI-compatible client 能正確辨識認證失敗；
@@ -89,7 +89,7 @@ timeout 砍掉。
 兩個 group 各自帶 timeout 而非共用，是因為 `merge` 會保留各 sub-router 自己的 layer；
 `route.rs` 有 `per_group_timeout_layers_survive_a_merge` test 固定這個行為。
 
-## 三條 agent 執行路徑
+## 四條 agent 執行路徑
 
 四者都經過 runtime prelude（`plan_stream_turn`：guardrails → intent → answer policy → memory
 → audit），差別在對外形狀、pipeline 選擇方式，以及 answer policy：
@@ -109,9 +109,53 @@ timeout 砍掉。
 > 過去存在第三類「直接驅動 pipeline、繞過 runtime」的端點（`/insight`、`/report` 系列），
 > 已於本次退役。**現在所有接受 user prompt 的端點都經過 prelude**，不存在無防護入口。
 
-三者都需要 runtime 啟用（`RUNTIME_ENABLED`，預設 on）；rollback 時回 `503`。
+四者都需要 runtime 啟用（`RUNTIME_ENABLED`，預設 on）；rollback 時回 `503`。
 `RUNTIME_ENABLED=false` 下只有 `/health`、`/ready`、`/greeting` 可用——該 flag 已不具備
 「切換到無 runtime 的替代路徑」的意義，存廢見 work item 的 FU-003。
+
+## Client 契約
+
+消費端（falcon、agentgateway）可以依賴的錯誤形狀。`code` 是穩定字串，消費端依它分流，不要解析句子。
+
+### 錯誤 code 與 HTTP status
+
+| code | status | 何時 |
+|---|---|---|
+| `request.invalid` | `400` | 請求本身有問題（JSON、欄位、空／超長 prompt、`/ready?strict=` 不是 `true`／`false`） |
+| `auth.service_token_invalid` | `418`（standard）／`401`（`/v1`） | service bearer 錯誤 |
+| `identity.*` | `401`／`503`／`500` | Falcon 身份層，見 [agent-stream](./agent-stream.md#request--response) |
+| `rate_limit.global`／`rate_limit.actor` | `429` | burst limiter |
+| `authz.insufficient` | `200`（SSE `refusal` frame；`/v1` 是 OpenAI 回應裡的拒答） | 權限不足：這是一個成功的、政策形狀的回答，不是錯誤 |
+| `upstream.source_unavailable` | `503` | 權限允許，但這次需要的工具所在的 MCP server 現在不可用、或那支工具不在目前的目錄裡。**在建立串流之前**回，所以串流路由拿到的是 JSON 錯誤，不是 SSE |
+| `upstream.error` | `502`（非串流）／SSE `error` frame | LLM 或 MCP 在處理途中失敗 |
+| `server.unavailable` | `503` | 服務還沒準備好（runtime 關閉、greeting 還沒產生、prelude 失敗） |
+| `server.internal` | `500`／SSE `error` frame | 本服務自己的錯誤 |
+
+句子：`upstream.source_unavailable` 是 "A data source this request needs is temporarily unavailable."，
+`upstream.error` 是 "An upstream service failed while handling this request."，`server.unavailable` 是
+"The service is temporarily unavailable."，`server.internal` 是 "The server failed while handling this request."；
+這四個 code 的句子後面都接 ` (error ref <ref>)`，ref 可在 server log 找到對應的那一行（見
+[server · 對外錯誤邊界](../modules/server.md#對外錯誤邊界fault)）。回應裡**不會**有內部錯誤文字、URL 或上游的 message。
+
+形狀：
+
+- standard group 的 JSON 錯誤：`{"error":"<句子>","code":"<code>"}`。
+- `/v1/chat/completions`：OpenAI error 物件 `{"error":{"message":"<句子>","type":"…","code":"<code>"}}`；
+  `upstream.source_unavailable` 的 `type` 是 `server_error`（見 [chat-completions](./chat-completions.md)）。
+- SSE（`/agent/stream`、`/ss-chat/stream`、`/ss-report`）：串流開始後的失敗是一個終止的
+  `{"event":"error","data":"<句子> (error ref <ref>)","code":"<code>"}`，一次回應最多一個，不會跟在 `done` 之後。
+  權限不足是 `{"event":"refusal","code":"authz.insufficient"}`，接著 `done`。
+
+### 判斷順序
+
+每個 prompt 路由在 prelude 之後、任何 LLM／MCP 呼叫之前做一次授權判斷（`server::authz::decide`）：
+先看**權限**（不足 → `authz.insufficient`，不看 MCP 狀態），再看**可用性**（權限允許的工具有任何一支不可用 →
+`503 upstream.source_unavailable`），都過了才跑 pipeline。一個請求從頭到尾只用它開始時拿到的那一份工具目錄快照。
+
+### Tool 名稱
+
+`tool_call` frame 的 `data.name` 與 `/v1` 回應裡的工具名，MCP 工具一律是 `{server}__{tool}`（例如
+`datacenter__bill_revenue`）；內建的 `emit_chart`、`emit_report`、`emit_ss_report` 沒有前綴。
 
 ## Prompt cap 現況
 
@@ -134,7 +178,7 @@ Target policy 與決策狀態見 [PRD FR-011](../prd.md)。
 2026-08-19 起 `src/test_support.rs` 提供 Router 層 fixture（記憶體內 stub MCP server，`AppState`
 不再需要 live 連線），已用它固定「未命中路徑一律 404 且不因 Authorization 而異」。仍未固定：
 
-- 5 條 standard route 的 auth scope、418 body/header，以及 `/v1` 的 401 envelope。
+- 6 條 standard route 的 auth scope、418 body/header，以及 `/v1` 的 401 envelope。
 - malformed/missing JSON 與 >64 KiB status。
 - timeout 與 SSE body lifetime（120 s / 600 s 兩組）。
 - CORS allowlist/credential behavior。
