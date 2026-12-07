@@ -176,7 +176,7 @@
 
 ### T03 | client-fault-boundary
 
-- Status: in_progress
+- Status: done
 - Depends On: [T01]
 
 #### Intent
@@ -196,7 +196,7 @@
 - 對外產物裡的 ref 與 log 行裡的 ref 是同一個（MCP 來源沿用 T01 的 ref，不另外產生）；`seal` 的 log 行與 T01 共用同一套跳脫、`scheme://` 遮蔽與限長。
 - audit 測試：`error_code` 的值屬於 `codes.rs` 的常數集合。
 - 每一條都有對應的變異會失敗。
-- `refactor-plan.md` 第 12 節 B1、B2、B6、B7 標記並附測試名稱。
+- `refactor-plan.md` 第 12 節 B1、B2、B6、B7 的標記與測試名稱：依 2026-12-07 的節奏改在 T09 對著最終程式碼一次寫（見 `journal.md`）。
 
 #### Verification
 
@@ -208,11 +208,23 @@
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 全新 reviewer 的對抗式審查（兩輪）沒有未解的 Critical 或 Important；固定 mutation 清單 53 個沒有未解釋的存活
+
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo test --doc
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo test --lib mcp_error_taint
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T03-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T03-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T03-EVIDENCE | 全新 reviewer 的對抗式審查（兩輪）沒有未解的 Critical 或 Important；固定 mutation 清單 53 個沒有未解釋的存活
 
 ### T04 | delete-legacy-loop
 
-- Status: in_progress
+- Status: done
 - Depends On: [T01]
 - Blocker Reason: Q5 未回答：eval live 的遷移由這個 work item 做，還是 `eval-evaluator-registry-fix` 做。
 - Blocker Ref: local:../refactor-plan.md#Q5
@@ -244,9 +256,19 @@
 - bash scripts/check-doc-links.sh
 - 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T04-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T04-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T04-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T04-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T04-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T04-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T04-EVIDENCE | 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
+
 ### T05 | declarative-topology-and-fleet
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T02]
 
 #### Intent
@@ -272,7 +294,7 @@
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
 ### T06 | tool-catalog-prefix-naming-fixtures
 
@@ -301,7 +323,7 @@
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
 ### T07 | stage-toolset-single-render
 
@@ -329,7 +351,7 @@
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
 ### T08 | catalog-refresh-availability-ready
 
@@ -357,7 +379,7 @@ supervisor 的重試、nudge、更新；降級開機；授權第三種結果 `up
 - cargo run --bin eval -- --pipeline-only
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-doc-links.sh
-- 全新 reviewer 的對抗式審查沒有未解的 Critical 或 Important
+- 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
 ### T09 | docs-and-ratchet
 
