@@ -16,7 +16,7 @@ fn main() {
     };
 
     if matches!(mode, EvalMode::ResponseLive { .. }) {
-        init_live_logging();
+        datacenter_agent::logging::init(false);
     }
 
     match run(mode) {
@@ -49,20 +49,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-}
-
-/// Live mode runs the production pipeline, whose failures are logged once, sanitised, under the
-/// error ref its output shows: send that log to stderr with the server binary's default filter
-/// (`RUST_LOG` overrides it, as it does for the server).
-fn init_live_logging() {
-    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(datacenter_agent::logging::default_log_directives(false))
-    });
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr))
-        .init();
 }
 
 #[derive(Debug, Parser)]

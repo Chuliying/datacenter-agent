@@ -223,14 +223,14 @@ mod tests {
         let call = StreamFrame::ToolCall {
             data: ToolCallData {
                 id: "call_1".into(),
-                name: "bill_revenue".into(),
+                name: "datacenter__bill_revenue".into(),
             },
         };
         assert_eq!(
             serde_json::to_value(&call).unwrap(),
             serde_json::json!({
                 "event": "tool_call",
-                "data": { "id": "call_1", "name": "bill_revenue" }
+                "data": { "id": "call_1", "name": "datacenter__bill_revenue" }
             })
         );
 

@@ -120,21 +120,17 @@ async fn main() -> Result<()> {
 
     // ──── connect every declared MCP server and discover its tools ───
     let mcp = start_mcp(&app_config, &EnvView::from_process()).await?;
-    info!(count = mcp.tools.len(), "discovered MCP tools");
+    info!(count = mcp.catalog.tool_names().len(), "tool catalog built");
 
     // Output the visual application startup banner to stdout.
     print_banner(&cli, &llm, &mcp.server_names());
 
+    // Publish the catalog; every request reads one snapshot of it. The sender is
+    // held for the life of the process.
+    let (_catalog_tx, catalog_rx) = mcp.catalog.publish();
+
     // Construct the global shared application state with all dependencies.
-    let state = AppState::new(
-        &app_config,
-        mcp.mcp.clone(),
-        mcp.tools.clone(),
-        mcp.instructions.clone(),
-        llm,
-        prompts,
-        token,
-    )?;
+    let state = AppState::new(&app_config, catalog_rx, llm, prompts, token)?;
 
     // Spawn async background tasks to periodically run greeting sequences/checks.
     greeting::spawn_greeting_tasks(state.clone(), 3);

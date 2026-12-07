@@ -59,9 +59,9 @@ use datacenter_agent::agent::pipeline::ss_report_pipeline_id;
 use datacenter_agent::agent::ss_report::SsReportData;
 use datacenter_agent::agent::wiring::build_ss_report_pipeline;
 use datacenter_agent::appstate::{LlmDefaults, PromptBank};
+use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::mcp_topology::EnvView;
 
 /// The report keywords the `/ss-report` handler sweeps on.
 ///
@@ -181,16 +181,10 @@ async fn main() -> Result<()> {
         .context("resolve the LLM from the environment")?
         .resolved();
 
-    // ── connect to the datacenter and discover its tools ──
-    let mcp_url = std::env::var("DATACENTER_MCP_URL").context("env_error: DATACENTER_MCP_URL")?;
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; its catalog holds the tools ──
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .with_context(|| format!("connect MCP at {mcp_url}"))?;
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .context("list MCP tools")?;
+        .context("start MCP")?;
 
     std::fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("create {}", args.out_dir.display()))?;
@@ -218,9 +212,7 @@ async fn main() -> Result<()> {
 
         // `sink: None` — fully buffered. Streaming frames add nothing when the artifact is a file.
         let orchestrator = build_ss_report_pipeline(
-            handle.clone(),
-            &discovered,
-            None,
+            &booted.catalog,
             &prompts.ss_fetcher_system,
             &prompts.ss_report_analyst_system,
             &prompts.ss_report_composer_system,
@@ -313,6 +305,7 @@ async fn main() -> Result<()> {
         println!("  wrote {}", json_path.display());
     }
 
+    booted.fleet.shutdown().await;
     Ok(())
 }
 

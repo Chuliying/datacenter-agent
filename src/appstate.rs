@@ -21,14 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use async_openai::types::chat::ChatCompletionTool;
 use reqwest::Client;
 use tokio::sync::Mutex;
 
 use crate::config::{
     AppConfig, AuthzConfig, IdentityConfig, ReportGrants, ResolvedIdentityConfig, SsReportGrants,
 };
-use crate::mcp_client::McpHandle;
 use crate::runtime::audit::{AuditFailurePolicy, AuditSink};
 use crate::runtime::config::RuntimeConfig;
 use crate::runtime::guardrails::answer_policy::AnswerPolicy;
@@ -37,6 +35,7 @@ use crate::runtime::llm_normalizer::LlmInputNormalizer;
 use crate::runtime::memory::store::SessionMemoryStore;
 use crate::runtime::registry::BuiltinRegistry;
 use crate::server::falcon::{FalconPermissionsClient, PermissionsProvider};
+use crate::tool_catalog::{CatalogReceiver, ToolCatalog};
 
 /// Helper to parse optional env vars with a fallback.
 fn get_env_with_default<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -250,18 +249,10 @@ impl PromptBank {
 
 #[derive(Clone)]
 pub struct AppState {
-    /// Handle of the datacenter MCP server (rmcp peer) for tool calls.
-    pub mcp: McpHandle,
-    /// Tool definitions discovered from the MCP server at startup, ready to
-    /// pass to OpenRouter.
-    ///
-    /// Shared read-only behind an `Arc`.
-    pub tools: Arc<Vec<ChatCompletionTool>>,
-    /// The MCP server's handshake `instructions` (cross-cutting tool
-    /// conventions), appended to every system prompt.
-    ///
-    /// It's optional, `None` if the server sent none.
-    pub instructions: Arc<Option<String>>,
+    /// The published [`ToolCatalog`]: every connected MCP server's admitted tools, conventions
+    /// and call handle. A request takes ONE snapshot ([`AppState::tool_catalog`]) at its start
+    /// and hands it down, so its prompt, tool array, authorization and routing agree.
+    pub catalog: CatalogReceiver,
     /// LLM defaults loaded from the environment.
     pub llm: LlmDefaults,
     /// Prompt bodies loaded from `config/prompt_guide/*.md` at startup.
@@ -288,12 +279,11 @@ pub struct AppState {
     /// `/health`, `/ready` and `/greeting` serviceable — both prompt endpoints require the
     /// runtime and return `503` — so the flag no longer selects an alternative path.
     pub runtime: Option<Arc<AppRuntime>>,
-    /// Resolved insight-pipeline tool grants (from `[insight.grants]`), validated against the
-    /// discovered MCP tool set at boot.
+    /// Resolved insight-pipeline tool grants (from `[insight.grants]`), checked against the
+    /// catalog at boot ([`crate::tool_catalog::check_grants_advertised`]).
     pub insight_grants: crate::config::InsightGrants,
-    /// Resolved `/ss-chat` pipeline tool grants (from `[ss_chat.grants]`), validated against the
-    /// discovered MCP tool set at boot. Explicit `ss_*` names, not the `["*"]` wildcard — the same
-    /// server also advertises the EV-charging tools.
+    /// Resolved `/ss-chat` pipeline tool grants (from `[ss_chat.grants]`), checked against the
+    /// catalog at boot like every other grant.
     pub ss_chat_grants: crate::config::SsChatGrants,
     /// The `/report` HTML template body (from `[report].template`), shared read-only. Its
     /// `__REPORT_DATA_JSON__` placeholder is validated present at boot; the `renderer` fills it.
@@ -344,11 +334,14 @@ impl PermissionsProvider for NoIdentityProvider {
 }
 
 impl AppState {
+    /// The current tool-catalog snapshot. Take it ONCE per request and hand it down.
+    pub fn tool_catalog(&self) -> Arc<ToolCatalog> {
+        self.catalog.borrow().clone()
+    }
+
     pub fn new(
         app_config: &AppConfig,
-        mcp: McpHandle,
-        tools: Arc<Vec<ChatCompletionTool>>,
-        instructions: Arc<Option<String>>,
+        catalog: CatalogReceiver,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
         auth_token: String,
@@ -366,9 +359,7 @@ impl AppState {
         require_rate_limit_for_identity(&app_config.rate_limit)?;
         Self::assemble(
             app_config,
-            mcp,
-            tools,
-            instructions,
+            catalog,
             llm,
             prompts,
             auth_token,
@@ -392,18 +383,14 @@ impl AppState {
     /// The boot validations of [`AppState::new`] (grants, mappings, templates, runtime config).
     pub(crate) fn without_identity(
         app_config: &AppConfig,
-        mcp: McpHandle,
-        tools: Arc<Vec<ChatCompletionTool>>,
-        instructions: Arc<Option<String>>,
+        catalog: CatalogReceiver,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
     ) -> Result<Self> {
         let random = || uuid::Uuid::new_v4().simple().to_string();
         Self::assemble(
             app_config,
-            mcp,
-            tools,
-            instructions,
+            catalog,
             llm,
             prompts,
             random(),
@@ -415,9 +402,7 @@ impl AppState {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         app_config: &AppConfig,
-        mcp: McpHandle,
-        tools: Arc<Vec<ChatCompletionTool>>,
-        instructions: Arc<Option<String>>,
+        catalog: CatalogReceiver,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
         auth_token: String,
@@ -435,51 +420,25 @@ impl AppState {
             .authz
             .clone()
             .context("config_error: [authz] section is required")?;
-        let report_grants = app_config
-            .report_grants
-            .clone()
-            .context("config_error: [report.grants] section is required")?;
-        let advertised: Vec<String> = tools
-            .iter()
-            .map(|tool| tool.function.name.clone())
-            .collect();
-        report_grants
-            .validate(&advertised)
-            .context("validate /report tool grants")?;
+        let report_grants = app_config.report_grants.clone();
+        // Every grant was checked against the config (`check_grants`) and against what the servers
+        // advertised (`check_grants_advertised`) in `boot::start_mcp`; what is left here is the
+        // config's own consistency.
         authz
             .validate(
                 runtime
                     .as_ref()
                     .map(|runtime| runtime.config.intent_allowlist.as_slice())
                     .unwrap_or(&[]),
-                &advertised,
             )
             .context("validate authorization mappings")?;
-
-        // Fail fast at boot if a configured /insight tool grant names a tool the datacenter server
-        // did not advertise (or an unknown built-in) — never a deferred first-request failure.
-        crate::agent::wiring::validate_insight_grants(
-            &tools,
-            &app_config.insight_grants.fetcher,
-            &app_config.insight_grants.charter,
-        )
-        .context("validate /insight tool grants")?;
 
         // The insight ceiling and the intent table are two independent lists that must agree:
         // a strict intent requiring a tool the ceiling omits is a permanent, user-visible
         // "權限不足" for everyone, not a narrowing. Catch that drift at boot.
         authz
-            .validate_intent_reachability(&app_config.insight_grants.fetcher, &advertised)
+            .validate_intent_reachability(&app_config.insight_grants.fetcher)
             .context("validate intent reachability under the insight grant")?;
-
-        // The same fail-fast for the /ss-chat grants: a typo, or an `ss_*` tool this MCP server
-        // build does not advertise, aborts startup rather than failing the first SS request.
-        crate::agent::wiring::validate_ss_chat_grants(
-            &tools,
-            &app_config.ss_chat_grants.fetcher,
-            &app_config.ss_chat_grants.charter,
-        )
-        .context("validate /ss-chat tool grants")?;
 
         // Fail fast at boot if either report template can never be filled — a template without the
         // data placeholder would render an empty report on every request.
@@ -495,17 +454,8 @@ impl AppState {
             }
         }
 
-        // The /ss-report ceiling, validated against the advertised set exactly as the other grants
-        // are: a typo here would otherwise become a permanently, invisibly missing report section.
-        app_config
-            .ss_report_grants
-            .validate(&advertised)
-            .context("validate /ss-report tool grants")?;
-
         Ok(Self {
-            mcp,
-            tools,
-            instructions,
+            catalog,
             llm,
             prompts,
             http,

@@ -60,9 +60,9 @@ use crate::mcp_client::McpHandle;
 /// The set grows as tools are added.
 ///
 /// It is seeded from the tool contract's running examples.
-/// The real datacenter set is authored in a later step by reading `main.rs`'s
-/// `discovered MCP tools` boot log; `BillRevenue` is already a real datacenter endpoint, which
-/// is why the fetcher can touch it today.
+/// The real datacenter set is authored in a later step from the tool catalog's names
+/// (`<server>__<tool>`); `BillRevenue` (`datacenter__bill_revenue`) is already a real datacenter
+/// endpoint, which is why the fetcher can touch it today.
 ///
 /// # References
 ///
@@ -70,7 +70,8 @@ use crate::mcp_client::McpHandle;
 /// - Sub-agent plan §4 — authoring the real datacenter set from the boot log
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ToolId {
-    /// MCP-backed data fetch: bill revenue (a real datacenter endpoint).
+    /// MCP-backed data fetch: bill revenue (a real datacenter endpoint), model-facing as
+    /// `datacenter__bill_revenue` (`{server}__{tool}`, see [`crate::tool_catalog`]).
     BillRevenue,
     /// Output sink: validate + emit a chart spec (code-backed, for the report `charter`).
     EmitChart,
@@ -82,7 +83,7 @@ pub enum ToolId {
 impl fmt::Display for ToolId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            ToolId::BillRevenue => "bill_revenue",
+            ToolId::BillRevenue => "datacenter__bill_revenue",
             ToolId::EmitChart => "emit_chart",
             ToolId::Calculate => "calculate",
         })
@@ -93,7 +94,7 @@ impl std::str::FromStr for ToolId {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "bill_revenue" => Ok(ToolId::BillRevenue),
+            "datacenter__bill_revenue" => Ok(ToolId::BillRevenue),
             "emit_chart" => Ok(ToolId::EmitChart),
             "calculate" => Ok(ToolId::Calculate),
             other => Err(format!("unknown ToolId: {other}")),
@@ -664,12 +665,12 @@ impl McpTool {
     /// # Arguments
     ///
     /// - `handle`: the connected MCP client the call is sent through.
-    /// - `name`: the logical, LLM-facing tool name (a datacenter wire name, from config).
-    /// - `mcp_name`: the raw name the server is actually asked for (may differ from `name`; equals
-    ///   it for the single-server datacenter case).
+    /// - `name`: the model-facing tool name, `{server}__{tool}` — what grants, prompts, artifact
+    ///   keys, logs, audit and the SSE `tool_call` frame use.
+    /// - `mcp_name`: the server's own (wire) name, the only thing sent in the request.
     /// - `description`: the server's advertised description.
-    /// - `parameters`: the tool's JSON-Schema argument spec (typically the `input_schema`
-    ///   discovered via [`McpHandle::list_openrouter_tools`]).
+    /// - `parameters`: the tool's JSON-Schema argument spec (the server's advertised input
+    ///   schema, from the [`ToolCatalog`](crate::tool_catalog::ToolCatalog)).
     /// - `target`: the artifact slot the tool's result fills.
     pub fn from_name(
         handle: McpHandle,
@@ -1019,13 +1020,17 @@ mod tests {
     #[tokio::test]
     async fn an_mcp_transport_failure_is_retryable_once_then_fatal() {
         let session = crate::test_support::stub_mcp_with_tools(["bill_revenue"]).await;
+        let (handle, wire) = session
+            .catalog
+            .route("datacenter__bill_revenue")
+            .expect("routed");
         let tool = McpTool::from_name(
-            session.handle.clone(),
-            "bill_revenue",
-            "bill_revenue",
+            handle,
+            "datacenter__bill_revenue",
+            wire,
             "revenue",
             serde_json::json!({ "type": "object", "properties": {} }),
-            ArtifactKey::new("fetcher", "bill_revenue"),
+            ArtifactKey::new("fetcher", "datacenter__bill_revenue"),
         );
         // Tear the session down: every call now fails at the transport, exactly as an unreachable
         // datacenter does.

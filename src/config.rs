@@ -129,10 +129,10 @@ struct Manifest {
     /// Optional runtime capability-pack references and assembly.
     #[serde(default)]
     runtime: Option<RuntimeManifest>,
-    /// Optional `/insight` pipeline tool grants (defaults applied when absent).
+    /// `[insight.grants]`: the `/insight` pipeline's tool grants. Required: there is no default.
     #[serde(default)]
     insight: Option<InsightManifest>,
-    /// Optional `/ss-chat` pipeline tool grants (defaults applied when absent).
+    /// `[ss_chat.grants]`: the `/ss-chat` pipeline's tool grants. Required: there is no default.
     #[serde(default)]
     ss_chat: Option<SsChatManifest>,
     /// Optional `/report` pipeline assets (the HTML template; default path applied when absent).
@@ -164,9 +164,8 @@ pub struct McpConfig {
     ///
     /// The same value is the one overall boot deadline of `McpFleet::start` (every declared server's
     /// handshake and whole `tools/list`, all pages, run concurrently within it), bounds each
-    /// server's close in `McpFleet::shutdown` (rmcp also bounds its session `DELETE` at 5 s), bounds
-    /// `McpClient::connect_http` and `McpHandle::list_openrouter_tools` when called on their own,
-    /// and the MCP HTTP client's read timeout is it plus 5 s. One value on purpose: no separate key.
+    /// server's close in `McpFleet::shutdown` (rmcp also bounds its session `DELETE` at 5 s), and
+    /// the MCP HTTP client's read timeout is it plus 5 s. One value on purpose: no separate key.
     /// It cuts total time, healthy or not: a slow but healthy handshake, or a healthy paginated
     /// listing that takes longer, fails too.
     ///
@@ -226,8 +225,8 @@ impl McpConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzConfig {
-    /// Falcon permission code to the MCP data tools it unlocks. A code mapped to an empty
-    /// list grants nothing (e.g. `engproj`, which has no MCP endpoint yet).
+    /// Falcon permission code to the MCP data tools it unlocks, by `<server>__<tool>` name. A code
+    /// mapped to an empty list grants nothing (e.g. `engproj`, which has no MCP endpoint yet).
     pub permission_tools: BTreeMap<String, Vec<String>>,
     /// Runtime intent to the tools that intent *requires*. Must cover the runtime's whole
     /// intent allowlist, `unknown` included.
@@ -247,9 +246,9 @@ impl AuthzConfig {
     ///
     /// # Errors
     ///
-    /// Returns `Err` when the intent allowlist is not fully covered, or when either table
-    /// names a tool the MCP server does not advertise.
-    pub fn validate(&self, intent_allowlist: &[String], advertised: &[String]) -> Result<()> {
+    /// Returns `Err` when the intent allowlist is not fully covered. (That both tables name only
+    /// advertised tools is [`crate::tool_catalog::check_grants_advertised`]'s job.)
+    pub fn validate(&self, intent_allowlist: &[String]) -> Result<()> {
         for intent in intent_allowlist {
             if !self.intent_tools.contains_key(intent) {
                 anyhow::bail!(
@@ -258,16 +257,6 @@ impl AuthzConfig {
                      instead of becoming a silent default-deny at request time"
                 );
             }
-        }
-        for (intent, tools) in &self.intent_tools {
-            reject_unadvertised(tools, advertised, &format!("[authz.intent_tools].{intent}"))?;
-        }
-        for (code, tools) in &self.permission_tools {
-            reject_unadvertised(
-                tools,
-                advertised,
-                &format!("[authz.permission_tools].{code}"),
-            )?;
         }
         Ok(())
     }
@@ -285,18 +274,13 @@ impl AuthzConfig {
     /// # Errors
     ///
     /// Returns `Err` naming the first intent and tool the ceiling fails to cover.
-    pub fn validate_intent_reachability(
-        &self,
-        insight_fetcher_grant: &[String],
-        advertised: &[String],
-    ) -> Result<()> {
-        let ceiling = crate::agent::wiring::expand_grant(insight_fetcher_grant, advertised);
+    pub fn validate_intent_reachability(&self, insight_fetcher_grant: &[String]) -> Result<()> {
         for (intent, tools) in &self.intent_tools {
             if intent == "report" {
                 continue;
             }
-            for tool in crate::agent::wiring::expand_grant(tools, advertised) {
-                if !ceiling.contains(&tool) {
+            for tool in tools {
+                if !insight_fetcher_grant.contains(tool) {
                     anyhow::bail!(
                         "config_error: intent `{intent}` requires tool `{tool}`, but \
                          [insight.grants].fetcher does not grant it; the strict intent gate \
@@ -427,9 +411,8 @@ struct ReportManifest {
     /// directory, or absolute). Must contain the `__REPORT_DATA_JSON__` placeholder.
     #[serde(default = "default_report_template")]
     template: PathBuf,
-    /// Optional `[report.grants]`: the report pipeline's own tool ceiling
-    /// (S-RUNTIME-SEC-02 D-010). Absent means the legacy behavior of sharing
-    /// `[insight.grants].fetcher`.
+    /// `[report.grants]`: the report pipeline's own tool ceiling (S-RUNTIME-SEC-02 D-010).
+    /// Required: there is no default grant.
     #[serde(default)]
     grants: Option<ReportGrants>,
 }
@@ -444,19 +427,8 @@ struct ReportManifest {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReportGrants {
-    /// The report fetcher's granted data tools, by MCP wire name.
+    /// The report fetcher's granted data tools, by `<server>__<tool>` name.
     pub fetcher: Vec<String>,
-}
-
-impl ReportGrants {
-    /// Boot-time validation that every granted name is actually advertised.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` naming the first tool the MCP server does not advertise.
-    pub fn validate(&self, advertised: &[String]) -> Result<()> {
-        reject_unadvertised(&self.fetcher, advertised, "[report.grants].fetcher")
-    }
 }
 
 /// Optional `[ss_report]` section: assets for the `/ss-report` HTML pipeline.
@@ -471,8 +443,8 @@ struct SsReportManifest {
     /// absolute). Must contain the `__REPORT_DATA_JSON__` placeholder.
     #[serde(default = "default_ss_report_template")]
     template: PathBuf,
-    /// Optional `[ss_report.grants]`: the SS report pipeline's own tool ceiling. Absent defaults to
-    /// the six `ss_*` tools.
+    /// `[ss_report.grants]`: the SS report pipeline's own tool ceiling. Required: there is no
+    /// default grant.
     #[serde(default)]
     grants: Option<SsReportGrants>,
 }
@@ -487,42 +459,8 @@ struct SsReportManifest {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SsReportGrants {
-    /// The SS report fetcher's granted data tools, by MCP wire name.
+    /// The SS report fetcher's granted data tools, by `<server>__<tool>` name.
     pub fetcher: Vec<String>,
-}
-
-impl SsReportGrants {
-    /// Boot-time validation that every granted name is actually advertised.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` naming the first tool the MCP server does not advertise.
-    pub fn validate(&self, advertised: &[String]) -> Result<()> {
-        reject_unadvertised(&self.fetcher, advertised, "[ss_report.grants].fetcher")
-    }
-}
-
-impl Default for SsReportGrants {
-    /// The six `ss_*` investor-platform tools — the whole SS surface.
-    ///
-    /// An explicit list rather than the `"*"` wildcard: the MCP server advertises the starcharger
-    /// tools alongside the SS ones, so a wildcard default would hand the SS report fetcher six
-    /// EV-charging tools its prompt and its template say nothing about.
-    fn default() -> Self {
-        Self {
-            fetcher: [
-                "ss_sunshine_hours",
-                "ss_energy_storage",
-                "ss_power_wheeling",
-                "ss_power_pipeline",
-                "ss_btm_projects",
-                "ss_ftm_projects",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        }
-    }
 }
 
 /// The default SS report template path, relative to the config root.
@@ -549,21 +487,12 @@ fn load_ss_report_template(root: &Path, manifest: Option<&SsReportManifest>) -> 
     })
 }
 
-/// Fail on the first granted name the MCP server does not advertise.
-///
-/// A typo here would otherwise become a permanent, invisible default-deny for that topic:
-/// the tool simply never resolves, and the user is told they lack permission.
-fn reject_unadvertised(tools: &[String], advertised: &[String], where_: &str) -> Result<()> {
-    for tool in tools {
-        if !advertised.iter().any(|name| name == tool) {
-            anyhow::bail!(
-                "config_error: {where_} names `{tool}`, which the MCP server does not \
-                 advertise; advertised tools are: {}",
-                advertised.join(", ")
-            );
-        }
-    }
-    Ok(())
+/// The error for a required grant section that is absent: there is no default grant.
+fn missing_grants(section: &str) -> anyhow::Error {
+    anyhow!(
+        "config_error: [{section}] is required — there is no default grant; list every tool by \
+         its `<server>__<tool>` name"
+    )
 }
 
 /// The default report template path, used when `[report]` (or its `template`) is omitted.
@@ -571,84 +500,27 @@ fn default_report_template() -> PathBuf {
     PathBuf::from("report_template/report.html")
 }
 
-/// Optional `[insight]` section: per-sub-agent tool grants for the `/insight` pipeline.
+/// `[insight]`: per-sub-agent tool grants for the `/insight` pipeline.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InsightManifest {
-    #[serde(default = "default_insight_grants")]
-    grants: InsightGrantsManifest,
+    grants: GrantsManifest,
 }
 
-/// `[insight.grants]`: the tools each `/insight` sub-agent exposes to its LLM, by wire name.
+/// `[insight.grants]` / `[ss_chat.grants]`: the tools each sub-agent exposes to its LLM. Both
+/// lists are required.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InsightGrantsManifest {
-    #[serde(default = "default_fetcher_grant")]
+struct GrantsManifest {
     fetcher: Vec<String>,
-    #[serde(default = "default_charter_grant")]
     charter: Vec<String>,
 }
 
-/// The fetcher's default grant: `["*"]` — every tool the MCP server advertises, so new datacenter
-/// tools are wired without a code change.
-fn default_fetcher_grant() -> Vec<String> {
-    vec!["*".to_string()]
-}
-
-/// The charter's default grant: the built-in `emit_chart` sink only.
-fn default_charter_grant() -> Vec<String> {
-    vec!["emit_chart".to_string()]
-}
-
-fn default_insight_grants() -> InsightGrantsManifest {
-    InsightGrantsManifest {
-        fetcher: default_fetcher_grant(),
-        charter: default_charter_grant(),
-    }
-}
-
-/// Optional `[ss_chat]` section: per-sub-agent tool grants for the `/ss-chat` pipeline.
+/// `[ss_chat]`: per-sub-agent tool grants for the `/ss-chat` pipeline.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SsChatManifest {
-    #[serde(default = "default_ss_chat_grants")]
-    grants: SsChatGrantsManifest,
-}
-
-/// `[ss_chat.grants]`: the tools each `/ss-chat` sub-agent exposes to its LLM, by wire name.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SsChatGrantsManifest {
-    #[serde(default = "default_ss_fetcher_grant")]
-    fetcher: Vec<String>,
-    #[serde(default = "default_charter_grant")]
-    charter: Vec<String>,
-}
-
-/// The six `ss_*` investor-platform tools, the SS fetcher's default grant.
-///
-/// Unlike the `/insight` fetcher this is an **explicit list, never `["*"]`**: the same MCP server
-/// advertises the EV-charging tools too, and a wildcard would hand the SS fetcher tools its prompt
-/// never describes. A new `ss_*` tool is therefore a one-line config edit, by design.
-const SS_FETCHER_TOOLS: [&str; 6] = [
-    "ss_sunshine_hours",
-    "ss_energy_storage",
-    "ss_power_wheeling",
-    "ss_power_pipeline",
-    "ss_btm_projects",
-    "ss_ftm_projects",
-];
-
-/// The SS fetcher's default grant: the six `ss_*` tools ([`SS_FETCHER_TOOLS`]).
-fn default_ss_fetcher_grant() -> Vec<String> {
-    SS_FETCHER_TOOLS.iter().map(|t| (*t).to_string()).collect()
-}
-
-fn default_ss_chat_grants() -> SsChatGrantsManifest {
-    SsChatGrantsManifest {
-        fetcher: default_ss_fetcher_grant(),
-        charter: default_charter_grant(),
-    }
+    grants: GrantsManifest,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -771,9 +643,9 @@ pub struct AppConfig {
     pub prompts: BTreeMap<String, String>,
     /// Optional runtime config references and assembly.
     pub runtime: Option<RuntimeRefs>,
-    /// Resolved `/insight` pipeline tool grants (defaults when `[insight]` is absent).
+    /// Resolved `[insight.grants]`.
     pub insight_grants: InsightGrants,
-    /// Resolved `/ss-chat` pipeline tool grants (defaults when `[ss_chat]` is absent).
+    /// Resolved `[ss_chat.grants]`.
     pub ss_chat_grants: SsChatGrants,
     /// The `/report` HTML template body, read at load from `[report].template` (or its default
     /// path). Holds the `__REPORT_DATA_JSON__` placeholder the `renderer` fills.
@@ -784,12 +656,12 @@ pub struct AppConfig {
     pub identity: Option<IdentityConfig>,
     /// Resolved `[authz]` mapping tables. `None` when the section is absent.
     pub authz: Option<AuthzConfig>,
-    /// Resolved `[report.grants]` ceiling. `None` when absent (legacy shared-grant behavior).
-    pub report_grants: Option<ReportGrants>,
+    /// Resolved `[report.grants]` ceiling.
+    pub report_grants: ReportGrants,
     /// The `/ss-report` HTML template body, read at load from `[ss_report].template` (or its
     /// default path). Holds the `__REPORT_DATA_JSON__` placeholder the `renderer` fills.
     pub ss_report_template: String,
-    /// Resolved `[ss_report.grants]` ceiling — the six `ss_*` tools when the section is absent.
+    /// Resolved `[ss_report.grants]` ceiling.
     pub ss_report_grants: SsReportGrants,
     /// Resolved `[mcp]` client policy (defaults when the section is absent).
     pub mcp: McpConfig,
@@ -797,47 +669,25 @@ pub struct AppConfig {
 
 /// Resolved `/insight` pipeline tool grants — which tools each sub-agent exposes to its LLM.
 ///
-/// Names are matched at boot against the MCP server's advertised set (fail-fast on a typo) or the
-/// built-in code-backed tools (e.g. `emit_chart`). A grant of `["*"]` means "every tool the MCP
-/// server advertises", so new datacenter tools are wired without a code change.
+/// Every name is a built-in (e.g. `emit_chart`) or `<server>__<tool>`; there is no wildcard.
+/// Boot checks them against the config ([`crate::tool_catalog::check_grants`]) and against
+/// what the servers advertised ([`crate::tool_catalog::check_grants_advertised`]).
 #[derive(Debug, Clone)]
 pub struct InsightGrants {
-    /// The fetcher's granted data tools (MCP wire names, or `["*"]` for all discovered).
+    /// The fetcher's granted data tools.
     pub fetcher: Vec<String>,
     /// The charter's granted tools (normally the built-in `emit_chart` sink).
     pub charter: Vec<String>,
 }
 
-impl Default for InsightGrants {
-    fn default() -> Self {
-        Self {
-            fetcher: default_fetcher_grant(),
-            charter: default_charter_grant(),
-        }
-    }
-}
-
 /// Resolved `/ss-chat` pipeline tool grants — which tools each 星星電力 sub-agent exposes to its
-/// LLM.
-///
-/// Resolved and boot-validated exactly like [`InsightGrants`]; only the defaults differ. The
-/// fetcher's default is the six `ss_*` investor-platform tools ([`SS_FETCHER_TOOLS`]) rather than
-/// the `["*"]` wildcard, because the same MCP server also advertises the EV-charging tools.
+/// LLM. Named and checked exactly like [`InsightGrants`].
 #[derive(Debug, Clone)]
 pub struct SsChatGrants {
-    /// The SS fetcher's granted data tools (MCP wire names; normally the six `ss_*` tools).
+    /// The SS fetcher's granted data tools (normally the six `datacenter__ss_*` tools).
     pub fetcher: Vec<String>,
     /// The SS charter's granted tools (normally the built-in `emit_chart` sink).
     pub charter: Vec<String>,
-}
-
-impl Default for SsChatGrants {
-    fn default() -> Self {
-        Self {
-            fetcher: default_ss_fetcher_grant(),
-            charter: default_charter_grant(),
-        }
-    }
 }
 
 /// Resolved runtime references and assembly from the host config.
@@ -961,7 +811,7 @@ impl AppConfig {
                 fetcher: insight.grants.fetcher,
                 charter: insight.grants.charter,
             })
-            .unwrap_or_default();
+            .ok_or_else(|| missing_grants("insight.grants"))?;
 
         let ss_chat_grants = manifest
             .ss_chat
@@ -969,18 +819,22 @@ impl AppConfig {
                 fetcher: ss_chat.grants.fetcher,
                 charter: ss_chat.grants.charter,
             })
-            .unwrap_or_default();
+            .ok_or_else(|| missing_grants("ss_chat.grants"))?;
 
         let report_template = load_report_template(&root, manifest.report.as_ref())?;
 
-        let report_grants = manifest.report.as_ref().and_then(|r| r.grants.clone());
+        let report_grants = manifest
+            .report
+            .as_ref()
+            .and_then(|r| r.grants.clone())
+            .ok_or_else(|| missing_grants("report.grants"))?;
 
         let ss_report_template = load_ss_report_template(&root, manifest.ss_report.as_ref())?;
         let ss_report_grants = manifest
             .ss_report
             .as_ref()
             .and_then(|r| r.grants.clone())
-            .unwrap_or_default();
+            .ok_or_else(|| missing_grants("ss_report.grants"))?;
 
         let rate_limit = manifest
             .server
@@ -1083,12 +937,12 @@ mod tests {
         assert_eq!(
             cfg.insight_grants.fetcher,
             [
-                "bill_revenue",
-                "bill_charge",
-                "member_analysis",
-                "business_metrics",
-                "station_revenue_ranking",
-                "bill_member_analysis",
+                "datacenter__bill_revenue",
+                "datacenter__bill_charge",
+                "datacenter__member_analysis",
+                "datacenter__business_metrics",
+                "datacenter__station_revenue_ranking",
+                "datacenter__bill_member_analysis",
             ]
         );
         assert_eq!(cfg.insight_grants.charter, ["emit_chart"]);
@@ -1201,8 +1055,11 @@ request_timeout_ms = 5000
         std::fs::write(
             &path,
             format!(
-                "version = 1\n\n[report]\ntemplate = {report:?}\n\n[ss_report]\ntemplate = \
-                 {ss_report:?}\n\n[mcp]\ntool_call_timeout_ms = 1234\n",
+                "version = 1\n\n[insight.grants]\nfetcher = []\ncharter = []\n\n\
+                 [ss_chat.grants]\nfetcher = []\ncharter = []\n\n[report]\ntemplate = \
+                 {report:?}\n\n[report.grants]\nfetcher = []\n\n[ss_report]\ntemplate = \
+                 {ss_report:?}\n\n[ss_report.grants]\nfetcher = []\n\n\
+                 [mcp]\ntool_call_timeout_ms = 1234\n",
                 report = config_dir.join("report_template/report.html"),
                 ss_report = config_dir.join("report_template/ss_report.html"),
             ),
@@ -1307,7 +1164,7 @@ request_timeout_ms = 5000
             .permission_tools
             .get("hdrenewables:elecsvc:starcharger:finance")
             .expect("finance permission must be mapped");
-        assert!(finance.contains(&"bill_revenue".to_string()));
+        assert!(finance.contains(&"datacenter__bill_revenue".to_string()));
         assert_eq!(
             authz
                 .permission_tools
@@ -1336,7 +1193,7 @@ request_timeout_ms = 5000
         assert_eq!(authz.intent_tools["unknown"].len(), 0);
         assert_eq!(
             authz.intent_tools["site-build"],
-            vec!["business_metrics".to_string()]
+            vec!["datacenter__business_metrics".to_string()]
         );
         assert_eq!(
             authz.intent_tools["report"].len(),
@@ -1354,14 +1211,12 @@ request_timeout_ms = 5000
     fn shipped_config_gives_report_its_own_six_tool_grant() {
         let cfg = AppConfig::load("config/config.toml").expect("config should load");
 
-        let report_grant = cfg
-            .report_grants
-            .expect("config/config.toml must declare [report.grants]");
+        let report_grant = cfg.report_grants;
         assert_eq!(report_grant.fetcher.len(), 6);
         assert!(
             report_grant
                 .fetcher
-                .contains(&"bill_member_analysis".to_string()),
+                .contains(&"datacenter__bill_member_analysis".to_string()),
             "the report grant must cover every topic the report prompt asks for"
         );
 
@@ -1372,7 +1227,7 @@ request_timeout_ms = 5000
         assert!(cfg
             .insight_grants
             .fetcher
-            .contains(&"bill_member_analysis".to_string()));
+            .contains(&"datacenter__bill_member_analysis".to_string()));
     }
 
     /// The shipped ceiling must satisfy every strict intent; if it stops doing so, boot fails
@@ -1383,7 +1238,7 @@ request_timeout_ms = 5000
         let authz = cfg.authz.expect("shipped config declares authz");
 
         authz
-            .validate_intent_reachability(&cfg.insight_grants.fetcher, &advertised_fixture())
+            .validate_intent_reachability(&cfg.insight_grants.fetcher)
             .expect("shipped insight ceiling must cover every strict intent");
     }
 
@@ -1396,12 +1251,12 @@ request_timeout_ms = 5000
             .insight_grants
             .fetcher
             .iter()
-            .filter(|tool| *tool != "bill_member_analysis")
+            .filter(|tool| *tool != "datacenter__bill_member_analysis")
             .cloned()
             .collect();
 
         let err = authz
-            .validate_intent_reachability(&narrowed, &advertised_fixture())
+            .validate_intent_reachability(&narrowed)
             .expect_err("an unreachable strict intent must fail boot");
         let message = format!("{err}");
 
@@ -1421,29 +1276,15 @@ request_timeout_ms = 5000
     fn report_intent_is_exempt_from_the_reachability_check() {
         let cfg = AppConfig::load("config/config.toml").expect("config should load");
         let authz = cfg.authz.expect("shipped config declares authz");
-        let revenue_only = vec!["bill_revenue".to_string()];
+        let revenue_only = vec!["datacenter__bill_revenue".to_string()];
 
         let err = authz
-            .validate_intent_reachability(&revenue_only, &advertised_fixture())
+            .validate_intent_reachability(&revenue_only)
             .expect_err("a strict intent is still unreachable under this ceiling");
         assert!(
             !format!("{err}").contains("intent `report`"),
             "report must not be the intent that fails boot: {err}"
         );
-    }
-
-    fn advertised_fixture() -> Vec<String> {
-        [
-            "bill_revenue",
-            "station_revenue_ranking",
-            "bill_charge",
-            "business_metrics",
-            "member_analysis",
-            "bill_member_analysis",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
     }
 
     fn authz_fixture() -> AuthzConfig {
@@ -1459,7 +1300,6 @@ request_timeout_ms = 5000
     #[test]
     fn authz_validation_rejects_an_uncovered_intent_at_boot() {
         let authz = authz_fixture();
-        let advertised: Vec<String> = ADVERTISED.iter().map(|t| t.to_string()).collect();
 
         // The runtime's real allowlist is covered.
         let allowlist: Vec<String> = [
@@ -1474,14 +1314,14 @@ request_timeout_ms = 5000
         .map(|s| s.to_string())
         .collect();
         authz
-            .validate(&allowlist, &advertised)
+            .validate(&allowlist)
             .expect("the shipped tables must cover the shipped allowlist");
 
         // A new intent with no row fails startup, naming the intent.
         let mut extended = allowlist.clone();
         extended.push("forecast".to_string());
         let err = authz
-            .validate(&extended, &advertised)
+            .validate(&extended)
             .expect_err("an uncovered intent must fail startup");
         assert!(
             err.to_string().contains("forecast"),
@@ -1489,142 +1329,86 @@ request_timeout_ms = 5000
         );
     }
 
-    /// A mapped tool the MCP server never advertises is a typo that would otherwise become
-    /// a permanent, invisible default-deny for that topic.
+    /// Every grant section is required: there is no default grant (decision Q1). Each missing
+    /// section fails the load, naming the section.
     #[test]
-    fn authz_validation_rejects_a_tool_the_server_never_advertises() {
-        let mut authz = authz_fixture();
-        authz
-            .intent_tools
-            .insert("revenue".to_string(), vec!["bil_revenue".to_string()]);
-
-        let advertised: Vec<String> = ADVERTISED.iter().map(|t| t.to_string()).collect();
-        let allowlist: Vec<String> = [
-            "unknown",
-            "revenue",
-            "charging",
-            "member",
-            "site-build",
-            "report",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-        let err = authz
-            .validate(&allowlist, &advertised)
-            .expect_err("an unadvertised tool must fail startup");
-        assert!(
-            err.to_string().contains("bil_revenue"),
-            "the error must name the offending tool, got: {err}"
-        );
-    }
-
-    /// The report ceiling gets the same treatment.
-    #[test]
-    fn report_grant_validation_rejects_an_unadvertised_tool() {
-        let advertised: Vec<String> = ADVERTISED.iter().map(|t| t.to_string()).collect();
-
-        let good = AppConfig::load("config/config.toml")
-            .expect("config should load")
-            .report_grants
-            .expect("shipped config declares [report.grants]");
-        good.validate(&advertised)
-            .expect("the shipped report grant must only name advertised tools");
-
-        let bad = ReportGrants {
-            fetcher: vec!["nope".to_string()],
-        };
-        let err = bad
-            .validate(&advertised)
-            .expect_err("an unadvertised tool must fail startup");
-        assert!(err.to_string().contains("nope"), "got: {err}");
-    }
-
-    /// The six datacenter tools `config/mcp-config.toml` maps.
-    const ADVERTISED: [&str; 6] = [
-        "bill_revenue",
-        "station_revenue_ranking",
-        "bill_charge",
-        "business_metrics",
-        "member_analysis",
-        "bill_member_analysis",
-    ];
-
-    #[test]
-    fn insight_grants_default_to_wildcard_when_section_absent() {
-        // The in-code default (no `[insight]` section) still grants the fetcher every discovered
-        // MCP tool, so a minimal config keeps working.
-        assert_eq!(InsightGrants::default().fetcher, ["*"]);
-        assert_eq!(InsightGrants::default().charter, ["emit_chart"]);
+    fn every_grant_section_is_required() {
+        let config_dir = std::env::current_dir().expect("cwd").join("config");
+        let sections = [
+            (
+                "insight.grants",
+                "[insight.grants]\nfetcher = []\ncharter = []\n",
+            ),
+            (
+                "ss_chat.grants",
+                "[ss_chat.grants]\nfetcher = []\ncharter = []\n",
+            ),
+            ("report.grants", "[report.grants]\nfetcher = []\n"),
+            ("ss_report.grants", "[ss_report.grants]\nfetcher = []\n"),
+        ];
+        for (missing, _) in sections {
+            let body: String = sections
+                .iter()
+                .filter(|(name, _)| *name != missing)
+                .map(|(_, text)| *text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "version = 1\n\n[report]\ntemplate = {report:?}\n\n[ss_report]\ntemplate = \
+                     {ss_report:?}\n\n{body}",
+                    report = config_dir.join("report_template/report.html"),
+                    ss_report = config_dir.join("report_template/ss_report.html"),
+                ),
+            )
+            .expect("write temp config");
+            let err = AppConfig::load(&path).expect_err("a missing grant section must fail");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(&format!("[{missing}] is required")),
+                "{missing}: {message}"
+            );
+        }
     }
 
     #[test]
     fn config_loads_ss_chat_grants() {
         let cfg = AppConfig::load("config/config.toml").expect("config should load");
-        assert_eq!(cfg.ss_chat_grants.fetcher, SS_FETCHER_TOOLS);
+        assert_eq!(
+            cfg.ss_chat_grants.fetcher,
+            [
+                "datacenter__ss_sunshine_hours",
+                "datacenter__ss_energy_storage",
+                "datacenter__ss_power_wheeling",
+                "datacenter__ss_power_pipeline",
+                "datacenter__ss_btm_projects",
+                "datacenter__ss_ftm_projects",
+            ]
+        );
         assert_eq!(cfg.ss_chat_grants.charter, ["emit_chart"]);
     }
 
     #[test]
-    fn ss_chat_fetcher_grant_never_uses_the_wildcard() {
-        // The invariant that keeps the two chat pipelines apart: one MCP server advertises BOTH
-        // the EV-charging tools and the `ss_*` ones, so a `"*"` here would hand the SS fetcher
-        // datacenter tools its prompt never describes — and the SS analyst would then be asked to
-        // reason over EV-charging rows under 星星電力 branding. Checked on the shipped config and
-        // on the in-code default, since either could reintroduce it.
+    fn the_shipped_ss_fetcher_grants_name_only_ss_tools() {
+        // The invariant that keeps the pipelines apart: one MCP server advertises BOTH the
+        // EV-charging tools and the `ss_*` ones, so an EV tool in an SS grant would hand the SS
+        // fetcher datacenter tools its prompt never describes (and, for the report, a section
+        // with nowhere to render). A wildcard cannot be written at all (`tool_catalog`'s static
+        // check rejects it); this pins the names themselves.
         let cfg = AppConfig::load("config/config.toml").expect("config should load");
-        for (source, grant) in [
-            ("config/config.toml", &cfg.ss_chat_grants.fetcher),
-            ("SsChatGrants::default()", &SsChatGrants::default().fetcher),
+        for (list, grant) in [
+            ("[ss_chat.grants].fetcher", &cfg.ss_chat_grants.fetcher),
+            ("[ss_report.grants].fetcher", &cfg.ss_report_grants.fetcher),
         ] {
+            assert!(!grant.is_empty(), "{list} is empty");
             assert!(
-                !grant.iter().any(|name| name == "*"),
-                "{source} grants the SS fetcher the `*` wildcard, which would expose the \
-                 EV-charging tools to the 星星電力 pipeline"
-            );
-            assert!(
-                grant.iter().all(|name| name.starts_with("ss_")),
-                "{source} grants the SS fetcher a non-`ss_` tool: {grant:?}"
+                grant.iter().all(|name| name.starts_with("datacenter__ss_")),
+                "{list} grants a non-`ss_` tool: {grant:?}"
             );
         }
-    }
-
-    #[test]
-    fn ss_report_fetcher_grant_never_uses_the_wildcard() {
-        // Same invariant as the SS chat grant above, and it matters more here: the SS report
-        // template has one section per `ss_*` tool, so an EV-charging tool leaking into this grant
-        // would be fetched, paid for, and then have nowhere to render — while the section it was
-        // mistaken for stays empty.
-        let cfg = AppConfig::load("config/config.toml").expect("config should load");
-        for (source, grant) in [
-            ("config/config.toml", &cfg.ss_report_grants.fetcher),
-            (
-                "SsReportGrants::default()",
-                &SsReportGrants::default().fetcher,
-            ),
-        ] {
-            assert!(
-                !grant.iter().any(|name| name == "*"),
-                "{source} grants the SS report fetcher the `*` wildcard, which would expose the \
-                 EV-charging tools to the 星星電力 report pipeline"
-            );
-            assert!(
-                grant.iter().all(|name| name.starts_with("ss_")),
-                "{source} grants the SS report fetcher a non-`ss_` tool: {grant:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn ss_report_grants_default_to_the_six_ss_tools_when_section_absent() {
-        // The report ceiling and the chat ceiling happen to list the same six tools today, but they
-        // are separate settings on purpose — a report may widen without widening chat.
-        let mut report = SsReportGrants::default().fetcher;
-        let mut chat = SS_FETCHER_TOOLS.to_vec();
-        report.sort();
-        chat.sort();
-        assert_eq!(report, chat);
     }
 
     #[test]
@@ -1643,12 +1427,6 @@ request_timeout_ms = 5000
             cfg.ss_report_template, cfg.report_template,
             "the SS report must not be pointed at the starcharger template"
         );
-    }
-
-    #[test]
-    fn ss_chat_grants_default_to_the_six_ss_tools_when_section_absent() {
-        assert_eq!(SsChatGrants::default().fetcher, SS_FETCHER_TOOLS);
-        assert_eq!(SsChatGrants::default().charter, ["emit_chart"]);
     }
 
     #[test]

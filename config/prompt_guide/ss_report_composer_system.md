@@ -10,12 +10,12 @@ The payload has **one section per data tool**. Each section is independent, and 
 
 | Section | Fetched by | Rows |
 |---|---|---|
-| `solar` | `ss_sunshine_hours` | `stations[]` — one per weather station |
-| `storage` | `ss_energy_storage` | `bids[]` (market buckets) and `cases[]` (per case revenue) |
-| `wheeling` | `ss_power_wheeling` | `sites[]` — one per period × site |
-| `pipeline` | `ss_power_pipeline` | `sell[]` and `purchase[]` funnel stages |
-| `btm` | `ss_btm_projects` | `potential[]` (MW) and `starSpark[]` (headcount) |
-| `ftm` | `ss_ftm_projects` | `projects[]`, `stages[]`, `receivables[]` |
+| `solar` | `datacenter__ss_sunshine_hours` | `stations[]` — one per weather station |
+| `storage` | `datacenter__ss_energy_storage` | `bids[]` (market buckets) and `cases[]` (per case revenue) |
+| `wheeling` | `datacenter__ss_power_wheeling` | `sites[]` — one per period × site |
+| `pipeline` | `datacenter__ss_power_pipeline` | `sell[]` and `purchase[]` funnel stages |
+| `btm` | `datacenter__ss_btm_projects` | `potential[]` (MW) and `starSpark[]` (headcount) |
+| `ftm` | `datacenter__ss_ftm_projects` | `projects[]`, `stages[]`, `receivables[]` |
 
 **A section whose tool returned nothing gets EMPTY arrays.** This is the single most important rule here, and it is the opposite of a defect:
 
@@ -35,7 +35,7 @@ The payload has **one section per data tool**. Each section is independent, and 
 - **Each section's `label`** — that section's own period framing, copied from the query that fetched it (`2026 年 1–4 月累計`, `即時快照`). It is what the reader uses to tell a cumulative figure from a snapshot.
 - **`solar.stations[]`** — `name`, `stationId`, `currentHours`, `prevYearHours`, `prevPeriodHours`, `yoyPct`, `periodChangePct`. A `null` baseline from the tool becomes `0`. Order by `currentHours`, highest first.
 - **`storage.cases[]`** — set `verified` from the tool's truth flag; it marks the row as an estimate rather than hiding it. Order by `serviceIncome`, highest first.
-- **`wheeling.totalRows`** — the number of rows `ss_power_wheeling` returned, before your cap. See the row-count section below; it is what makes a capped table honest instead of misleading.
+- **`wheeling.totalRows`** — the number of rows `datacenter__ss_power_wheeling` returned, before your cap. See the row-count section below; it is what makes a capped table honest instead of misleading.
 - **`pipeline`** — set `sellUnit` to `kWh` and `purchaseUnit` to `kW`. They are different physical quantities; never move a figure between the two funnels.
 - **`ftm`** — `projects[]`, `stages[]` and `receivables[]` are **flat and joined by project name**. Every `stages[].project` and `receivables[].project` must exactly match a `projects[].name`, or the row is orphaned in the rendered report. Take `projects[].completionPct` from the upstream's own project-level field; do **not** recompute it from the stages, which legitimately disagree.
 
@@ -59,7 +59,7 @@ So, per section:
   silently shortens the funnel.
 - **`solar.stations`** — emit **every** station (there are nine).
 - **`ftm.projects` / `ftm.stages` / `ftm.receivables`** — emit **every** row.
-- **`wheeling.sites`** — this is the **only** capped section. `ss_power_wheeling` multiplies sites
+- **`wheeling.sites`** — this is the **only** capped section. `datacenter__ss_power_wheeling` multiplies sites
   by periods and returns well over a hundred rows. Emit the top **15** by `generationKwh`, highest
   first, and set **`wheeling.totalRows` to the full number of rows the tool returned** (not to the
   number you emitted) — the report then shows "顯示前 15 筆，共 111 筆" and scales its figures to

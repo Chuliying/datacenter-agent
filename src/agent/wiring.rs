@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Production assembly of the `/insight` pipeline — the seam that turns the boot-discovered MCP
-//! tools + the environment's LLM defaults + the **config-driven tool grants** into a runnable
+//! Production assembly of the pipelines — the seam that turns one [`ToolCatalog`] snapshot + the
+//! environment's LLM defaults + the **config-driven tool grants** into a runnable
 //! [`Orchestrator`].
 //!
 //! This is the wiring the server handlers use after the runtime prelude has completed: it builds
@@ -24,17 +24,18 @@
 //! already-authorized per-turn data grant.
 //!
 //! **Tool grants come from config, not code** (`[insight.grants]` in `config.toml`, see
-//! [`InsightGrants`](crate::config::InsightGrants)). Each stage's grant is a list of wire names,
-//! resolved here per name:
+//! [`InsightGrants`](crate::config::InsightGrants)). Each stage's grant is a list of model-facing
+//! names, each looked up in the request's [`ToolCatalog`] snapshot:
 //!
-//! - the sentinel `"*"` expands to **every tool the MCP server advertised** — the fetcher's usual
-//!   grant, so a new datacenter tool is wired by the server offering it, no code change;
-//! - a **built-in code-backed** name (`emit_chart`) resolves to its Rust [`SchemaTool`] sink;
-//! - anything else is an **MCP tool** whose schema is read from the discovered set (fail-fast if
-//!   the server never advertised it — see [`validate_insight_grants`], run at boot).
+//! - a **built-in code-backed** name (`emit_chart`, `emit_report`, `emit_ss_report`) resolves to
+//!   its Rust sink — whatever any server advertises;
+//! - a `{server}__{tool}` name resolves to an **MCP tool** with that server's handle, its wire
+//!   name and its advertised schema (boot already checked every grant is in the catalog:
+//!   [`crate::tool_catalog::check_grants_advertised`]). There is no wildcard.
 //!
-//! Each MCP tool fills a distinct artifact slot `{stage}.{name}` (e.g. `fetcher.bill_revenue`), so
-//! granting several tools never has one clobber another's result.
+//! Each MCP tool fills a distinct artifact slot `{stage}.{name}` (e.g.
+//! `fetcher.datacenter__bill_revenue`), so granting several tools never has one clobber another's
+//! result.
 //!
 //! Two shapes from one builder, selected by the `sink` argument:
 //!
@@ -56,8 +57,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context, Result};
-use async_openai::types::chat::ChatCompletionTool;
+use anyhow::{anyhow, Context, Result};
 
 use crate::agent::config::{
     OutputShape, PipelineConfig, PipelineId, ReasoningEffort, ResolvedLlm, SubAgentConfig,
@@ -73,15 +73,7 @@ use crate::agent::pipeline::{
     ss_report_composer_config, ss_report_pipeline_id, Finalizer, Renderer,
 };
 use crate::agent::tools::{emit_chart_tool, emit_report_tool, emit_ss_report_tool, McpTool};
-use crate::mcp_client::McpHandle;
-
-/// The wildcard grant: "every tool the MCP server advertises".
-const ALL_MCP_TOOLS: &str = "*";
-
-/// The report `composer`'s fixed grant: the built-in `emit_report` sink (code-backed, not MCP).
-const EMIT_REPORT: &str = "emit_report";
-/// The 星星電力 report composer's built-in sink (see [`emit_ss_report_tool`]).
-const EMIT_SS_REPORT: &str = "emit_ss_report";
+use crate::tool_catalog::{BuiltinTool, CatalogTool, ToolCatalog};
 
 /// The reasoning budget for **mechanical** stages — a data `fetcher` (fetch args, no analysis) and
 /// the report `composer` (transcribe fetched numbers into a fixed shape). These tasks need no
@@ -115,11 +107,10 @@ fn build_stage_llm(
 ///
 /// # Arguments
 ///
-/// - `mcp`: the connected datacenter MCP handle the tool calls go through.
-/// - `discovered`: the tools the MCP server advertised at boot; each MCP grant's schema is read
-///   from here so the model sees the server's real argument shape.
-/// - `mcp_instructions`: the MCP server's handshake conventions, appended to the `fetcher`'s
-///   instruction (the data-tool-bearing stage) when present — parity with the legacy assembly.
+/// - `catalog`: the request's ONE tool-catalog snapshot — every MCP grant's handle, wire name and
+///   schema come from it, and its servers' conventions
+///   ([`ToolCatalog::conventions_text`]) are appended to the `fetcher`'s instruction (the
+///   data-tool-bearing stage) when present.
 /// - `fetcher_instruction` / `analyst_instruction` / `charter_instruction`: the three LLM stages'
 ///   system prompts, resolved at boot from `config.toml`'s `[prompts.*]` section.
 /// - `fetcher_grant` / `charter_grant`: the config-driven tool grants for those stages.
@@ -132,15 +123,12 @@ fn build_stage_llm(
 ///
 /// # Errors
 ///
-/// - a granted MCP tool was not advertised by the server (typically already caught at boot by
-///   [`validate_insight_grants`]);
+/// - a granted name is not in `catalog` (boot already checks every grant against the catalog);
 /// - the vendor HTTP client could not be built from `resolved`;
 /// - a pipeline stage reference failed to resolve (an internal wiring bug).
 #[allow(clippy::too_many_arguments)]
 pub fn build_insight_pipeline(
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_instruction: &str,
     analyst_instruction: &str,
     charter_instruction: &str,
@@ -151,9 +139,7 @@ pub fn build_insight_pipeline(
 ) -> Result<Orchestrator> {
     build_chat_pipeline(
         agent_pipeline_id(),
-        mcp,
-        discovered,
-        mcp_instructions,
+        catalog,
         fetcher_instruction,
         analyst_instruction,
         charter_instruction,
@@ -179,14 +165,11 @@ pub fn build_insight_pipeline(
 ///
 /// # Errors
 ///
-/// As for [`build_insight_pipeline`]: a granted MCP tool absent from the server (normally already
-/// caught at boot by [`validate_ss_chat_grants`]), an LLM client that fails to build, or an
-/// unresolvable stage reference.
+/// As for [`build_insight_pipeline`]: a granted name absent from the catalog, an LLM client that
+/// fails to build, or an unresolvable stage reference.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ss_chat_pipeline(
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_instruction: &str,
     analyst_instruction: &str,
     charter_instruction: &str,
@@ -197,9 +180,7 @@ pub fn build_ss_chat_pipeline(
 ) -> Result<Orchestrator> {
     build_chat_pipeline(
         ss_chat_pipeline_id(),
-        mcp,
-        discovered,
-        mcp_instructions,
+        catalog,
         fetcher_instruction,
         analyst_instruction,
         charter_instruction,
@@ -220,9 +201,7 @@ pub fn build_ss_chat_pipeline(
 #[allow(clippy::too_many_arguments)]
 fn build_chat_pipeline(
     id: PipelineId,
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_instruction: &str,
     analyst_instruction: &str,
     charter_instruction: &str,
@@ -232,8 +211,8 @@ fn build_chat_pipeline(
     sink: Option<Arc<dyn EventSink>>,
 ) -> Result<Orchestrator> {
     // ── resolve each stage's config grant into concrete tools ──
-    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, &mcp, discovered)?;
-    let charter_tools = build_stage_tools("charter", charter_grant, &mcp, discovered)?;
+    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, catalog)?;
+    let charter_tools = build_stage_tools("charter", charter_grant, catalog)?;
 
     // ── two LLM clients (streaming or buffered per `sink`): the default for the reasoning stages,
     //    and a minimal-reasoning one for the mechanical `fetcher` (plan: cut the hidden reasoning
@@ -247,8 +226,7 @@ fn build_chat_pipeline(
     fetcher_cfg.instruction = compose_fetcher_instruction(
         &fetcher_cfg.instruction,
         fetcher_grant,
-        discovered,
-        mcp_instructions,
+        catalog,
         FetchTask::Chat,
     );
 
@@ -315,7 +293,7 @@ fn build_chat_pipeline(
 ///
 /// # Arguments
 ///
-/// - `mcp` / `discovered` / `mcp_instructions`: as for [`build_insight_pipeline`].
+/// - `catalog`: as for [`build_insight_pipeline`].
 /// - `fetcher_instruction` / `analyst_instruction` / `composer_instruction`: the three LLM stages'
 ///   system prompts, resolved at boot from `config.toml`'s `[prompts.*]` section.
 /// - `fetcher_grant`: the datacenter tools the report fetcher may call after the report-specific
@@ -327,13 +305,11 @@ fn build_chat_pipeline(
 ///
 /// # Errors
 ///
-/// As for [`build_insight_pipeline`]: a granted MCP tool absent from the server, an LLM client that
+/// As for [`build_insight_pipeline`]: a granted name absent from the catalog, an LLM client that
 /// fails to build, or an unresolvable stage reference.
 #[allow(clippy::too_many_arguments)]
 pub fn build_report_pipeline(
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_instruction: &str,
     analyst_instruction: &str,
     composer_instruction: &str,
@@ -343,10 +319,9 @@ pub fn build_report_pipeline(
     sink: Option<Arc<dyn EventSink>>,
 ) -> Result<Orchestrator> {
     // ── resolve each tool-bearing stage's grant into concrete tools ──
-    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, &mcp, discovered)?;
+    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, catalog)?;
     // The composer's only tool is the built-in `emit_report` sink (code-backed, no MCP).
-    let composer_tools =
-        build_stage_tools("composer", &[EMIT_REPORT.to_string()], &mcp, discovered)?;
+    let composer_tools = vec![code_tool(BuiltinTool::EmitReport)];
 
     // ── two LLM clients (streaming or buffered per `sink`): the default for the reasoning `analyst`,
     //    and a minimal-reasoning one for the mechanical `fetcher` + `composer`. The composer only
@@ -361,8 +336,7 @@ pub fn build_report_pipeline(
     fetcher_cfg.instruction = compose_fetcher_instruction(
         &fetcher_cfg.instruction,
         fetcher_grant,
-        discovered,
-        mcp_instructions,
+        catalog,
         FetchTask::Report,
     );
 
@@ -439,7 +413,7 @@ pub fn build_report_pipeline(
 ///
 /// # Arguments
 ///
-/// - `mcp` / `discovered` / `mcp_instructions`: as for [`build_insight_pipeline`].
+/// - `catalog`: as for [`build_insight_pipeline`].
 /// - `fetcher_instruction` / `analyst_instruction` / `composer_instruction`: the three LLM stages'
 ///   system prompts, resolved at boot from `config.toml`'s `[prompts.*]` section.
 /// - `fetcher_grant`: the `ss_*` tools the report fetcher may call, after the SS report ceiling and
@@ -455,13 +429,11 @@ pub fn build_report_pipeline(
 ///
 /// # Errors
 ///
-/// As for [`build_report_pipeline`]: a granted MCP tool absent from the server, an LLM client that
+/// As for [`build_report_pipeline`]: a granted name absent from the catalog, an LLM client that
 /// fails to build, or an unresolvable stage reference.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ss_report_pipeline(
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_instruction: &str,
     analyst_instruction: &str,
     composer_instruction: &str,
@@ -472,10 +444,9 @@ pub fn build_ss_report_pipeline(
     sink: Option<Arc<dyn EventSink>>,
 ) -> Result<Orchestrator> {
     // ── resolve each tool-bearing stage's grant into concrete tools ──
-    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, &mcp, discovered)?;
+    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, catalog)?;
     // The composer's only tool is the built-in `emit_ss_report` sink (code-backed, no MCP).
-    let composer_tools =
-        build_stage_tools("composer", &[EMIT_SS_REPORT.to_string()], &mcp, discovered)?;
+    let composer_tools = vec![code_tool(BuiltinTool::EmitSsReport)];
 
     // ── the reasoning analyst on the default budget; the mechanical fetcher + composer lowered.
     //    Same split, and same reasoning, as `build_report_pipeline`: the composer transcribes
@@ -490,8 +461,7 @@ pub fn build_ss_report_pipeline(
     fetcher_cfg.instruction = compose_fetcher_instruction(
         &fetcher_cfg.instruction,
         fetcher_grant,
-        discovered,
-        mcp_instructions,
+        catalog,
         if sweep_all_tools {
             FetchTask::Report
         } else {
@@ -568,7 +538,7 @@ pub fn greeting_pipeline_id() -> PipelineId {
 ///
 /// # Arguments
 ///
-/// - `mcp` / `discovered` / `mcp_instructions`: as for [`build_insight_pipeline`].
+/// - `catalog`: as for [`build_insight_pipeline`].
 /// - `fetcher_grant`: the datacenter tools the boot-time greeting fetcher may call. Greeting is a
 ///   separate boot-time path and is intentionally not identity-scoped by this slice.
 /// - `fetcher_instruction` / `analyst_instruction`: the two greeting stage prompts.
@@ -576,18 +546,16 @@ pub fn greeting_pipeline_id() -> PipelineId {
 ///
 /// # Errors
 ///
-/// As for [`build_insight_pipeline`]: a granted MCP tool absent from the server, an LLM client that
+/// As for [`build_insight_pipeline`]: a granted name absent from the catalog, an LLM client that
 /// fails to build, or an unresolvable stage reference.
 pub fn build_greeting_pipeline(
-    mcp: McpHandle,
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     fetcher_grant: &[String],
     fetcher_instruction: &str,
     analyst_instruction: &str,
     resolved: &ResolvedLlm,
 ) -> Result<Orchestrator> {
-    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, &mcp, discovered)?;
+    let fetcher_tools = build_stage_tools("fetcher", fetcher_grant, catalog)?;
     // Buffered (greetings are boot-time, not streamed): the default client for the reasoning
     // analyst, a minimal-reasoning one for the mechanical fetcher.
     let llm: Arc<dyn LlmCapability> =
@@ -602,8 +570,7 @@ pub fn build_greeting_pipeline(
         instruction: compose_fetcher_instruction(
             fetcher_instruction,
             fetcher_grant,
-            discovered,
-            mcp_instructions,
+            catalog,
             FetchTask::Chat,
         ),
         llm: None,
@@ -654,10 +621,12 @@ pub fn build_greeting_pipeline(
     Ok(orchestrator)
 }
 
-/// Appends the MCP server's handshake conventions to a tool-bearing stage's instruction (parity
-/// with the legacy prompt assembly). Returns the instruction unchanged when there are none.
-fn compose_with_mcp(instruction: &str, mcp_instructions: Option<&str>) -> String {
-    match mcp_instructions.filter(|s| !s.trim().is_empty()) {
+/// Appends the catalog's server conventions ([`ToolCatalog::conventions_text`]) to a tool-bearing
+/// stage's instruction. Returns the instruction unchanged when there are none. With the one
+/// shipped server this is that server's instructions, exactly as before the catalog (T07 renders
+/// conventions per stage instead).
+fn compose_with_mcp(instruction: &str, conventions: Option<&str>) -> String {
+    match conventions.filter(|s| !s.trim().is_empty()) {
         Some(instr) => {
             format!("{instruction}\n\n# MCP server conventions (apply to all tools)\n{instr}")
         }
@@ -682,23 +651,18 @@ enum FetchTask {
 /// Append the concrete per-pipeline data-tool grant to the fetcher's instruction.
 ///
 /// The checked-in prompt deliberately contains no closed list of tool names: `/report` may be
-/// narrowed per request and the same builder is also used by the greeting pipeline. Resolving the
-/// wildcard against the boot-advertised set here keeps the model's instructions aligned with the
-/// tools actually exposed by `build_stage_tools`.
+/// narrowed per request and the same builder is also used by the greeting pipeline. Listing the
+/// effective grant here keeps the model's instructions aligned with the tools actually exposed by
+/// `build_stage_tools`.
 ///
 /// `task` decides how the grant binds — see [`FetchTask`] and [`report_sweep_directive`].
 fn compose_fetcher_instruction(
     instruction: &str,
     grant: &[String],
-    discovered: &[ChatCompletionTool],
-    mcp_instructions: Option<&str>,
+    catalog: &ToolCatalog,
     task: FetchTask,
 ) -> String {
-    let advertised = discovered
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
-    let granted = expand_grant(grant, &advertised);
+    let granted = dedup_grant(grant);
     let grant_text = if granted.is_empty() {
         "No data tools are granted for this turn. Do not make a tool call.".to_string()
     } else {
@@ -720,7 +684,7 @@ fn compose_fetcher_instruction(
     };
     compose_with_mcp(
         &format!("{instruction}\n\n## Per-turn tool grant\n{grant_text}"),
-        mcp_instructions,
+        catalog.conventions_text().as_deref(),
     )
 }
 
@@ -757,343 +721,209 @@ fn report_sweep_directive(granted: usize) -> String {
     )
 }
 
-/// Validates the `/insight` tool grants against the discovered set — the **fail-fast at boot**
-/// check (plan §4/§2.2) so a typo or an unavailable tool aborts startup, not a live request.
+/// Resolves one stage's config grant into concrete [`Tool`]s from `catalog` (§ module docs).
 ///
 /// # Errors
 ///
-/// Returns `Err` naming the offending `(stage, tool)` when a granted name is neither the `"*"`
-/// wildcard, a built-in code-backed tool, nor a tool the server advertised.
-pub fn validate_insight_grants(
-    discovered: &[ChatCompletionTool],
-    fetcher_grant: &[String],
-    charter_grant: &[String],
-) -> Result<()> {
-    validate_pipeline_grants("insight", discovered, fetcher_grant, charter_grant)
-}
-
-/// Validates the `/ss-chat` tool grants against the discovered set — the same **fail-fast at boot**
-/// check as [`validate_insight_grants`], for the 星星電力 pipeline's `[ss_chat.grants]`.
-///
-/// # Errors
-///
-/// Returns `Err` naming the offending `(stage, tool)` when a granted name is neither the `"*"`
-/// wildcard, a built-in code-backed tool, nor a tool the server advertised — e.g. an `ss_*` tool
-/// this MCP server build does not offer.
-pub fn validate_ss_chat_grants(
-    discovered: &[ChatCompletionTool],
-    fetcher_grant: &[String],
-    charter_grant: &[String],
-) -> Result<()> {
-    // The SS fetcher grant must be an explicit list, never the wildcard. Config is
-    // runtime-editable, so a deployed `fetcher = ["*"]` would boot cleanly through the generic
-    // validation — and then, post-authorization, intersect to an **empty** effective grant
-    // (`"*"` matches no advertised name literally), yielding an SS endpoint that answers
-    // ungrounded instead of failing at boot. Reject it here, where every other grant mistake
-    // already fails fast.
-    if fetcher_grant.is_empty() {
-        anyhow::bail!(
-            "config_error: [ss_chat.grants].fetcher must not be empty; an empty grant boots a \
-             fetcher with no tools that answers ungrounded — reject it at boot, like the wildcard"
-        );
-    }
-    if fetcher_grant.iter().any(|name| name == ALL_MCP_TOOLS) {
-        anyhow::bail!(
-            "config_error: [ss_chat.grants].fetcher must list tools explicitly; \
-             the `*` wildcard is not valid for the ss-chat pipeline"
-        );
-    }
-    validate_pipeline_grants("ss-chat", discovered, fetcher_grant, charter_grant)
-}
-
-/// Validates one chat pipeline's two stage grants, naming `pipeline` in any error.
-fn validate_pipeline_grants(
-    pipeline: &str,
-    discovered: &[ChatCompletionTool],
-    fetcher_grant: &[String],
-    charter_grant: &[String],
-) -> Result<()> {
-    validate_grant(pipeline, "fetcher", fetcher_grant, discovered)?;
-    validate_grant(pipeline, "charter", charter_grant, discovered)?;
-    Ok(())
-}
-
-/// Checks every name in one stage's grant resolves to a real tool.
-fn validate_grant(
-    pipeline: &str,
-    stage: &str,
-    grant: &[String],
-    discovered: &[ChatCompletionTool],
-) -> Result<()> {
-    for name in grant {
-        let known = name == ALL_MCP_TOOLS
-            || code_tool(name).is_some()
-            || discovered.iter().any(|t| t.function.name == *name);
-        if !known {
-            bail!(
-                "{pipeline} `{stage}` grant names tool `{name}`, which the MCP server did not \
-                 advertise and is not a built-in tool"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Resolves one stage's config grant into concrete [`Tool`]s.
-///
-/// `"*"` first expands to every advertised MCP tool name; each resulting name then resolves to a
-/// code-backed tool or an MCP tool (§ module docs).
+/// A granted name the catalog does not have — boot checks every grant against the catalog, so
+/// this is a request racing a newer catalog (T08) or a wiring bug.
 fn build_stage_tools(
     stage: &str,
     grant: &[String],
-    mcp: &McpHandle,
-    discovered: &[ChatCompletionTool],
+    catalog: &ToolCatalog,
 ) -> Result<Vec<Box<dyn Tool>>> {
-    let advertised: Vec<String> = discovered.iter().map(|t| t.function.name.clone()).collect();
-    expand_grant(grant, &advertised)
+    dedup_grant(grant)
         .iter()
-        .map(|name| build_tool(stage, name, mcp, discovered))
+        .map(|name| build_tool(stage, name, catalog))
         .collect()
 }
 
-/// Expands the `"*"` wildcard into every advertised MCP tool name, passing other names through,
-/// de-duplicated in first-seen order.
-pub(crate) fn expand_grant(grant: &[String], advertised: &[String]) -> Vec<String> {
+/// `grant` de-duplicated in first-seen order.
+pub(crate) fn dedup_grant(grant: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     grant
         .iter()
-        .flat_map(|name| {
-            if name == ALL_MCP_TOOLS {
-                advertised.to_vec()
-            } else {
-                vec![name.clone()]
-            }
-        })
-        .filter(|name| seen.insert(name.clone()))
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
         .collect()
 }
 
-/// Builds one granted tool: a built-in code-backed tool if the name names one, else an MCP tool
-/// filling the `{stage}.{name}` slot.
-fn build_tool(
-    stage: &str,
-    name: &str,
-    mcp: &McpHandle,
-    discovered: &[ChatCompletionTool],
-) -> Result<Box<dyn Tool>> {
-    if let Some(tool) = code_tool(name) {
-        return Ok(tool);
-    }
-    let (description, parameters) = tool_schema(discovered, name)?;
-    Ok(Box::new(McpTool::from_name(
-        mcp.clone(),
-        name, // advertised, LLM-facing name
-        name, // raw MCP wire name (coincide for the datacenter)
-        description,
-        parameters,
-        ArtifactKey::new(stage, name), // a distinct slot per tool: `{stage}.{name}`
-    )))
-}
-
-/// Resolves a built-in, code-backed (non-MCP) tool by its advertised name, or `None` for an MCP
-/// name. This closed set is the only place a config grant reaches Rust-defined tools.
-fn code_tool(name: &str) -> Option<Box<dyn Tool>> {
-    match name {
-        "emit_chart" => Some(Box::new(emit_chart_tool())),
-        EMIT_REPORT => Some(Box::new(emit_report_tool())),
-        EMIT_SS_REPORT => Some(Box::new(emit_ss_report_tool())),
-        _ => None,
+/// Builds one granted tool from the catalog: the built-in sink a built-in name names, else the
+/// MCP tool — its server's handle, its wire name, its schema — filling the `{stage}.{name}` slot.
+fn build_tool(stage: &str, name: &str, catalog: &ToolCatalog) -> Result<Box<dyn Tool>> {
+    match catalog.lookup(name) {
+        Some(CatalogTool::Builtin(builtin)) => Ok(code_tool(builtin)),
+        Some(CatalogTool::Mcp(entry)) => {
+            let (handle, wire) = catalog
+                .route(name)
+                .ok_or_else(|| anyhow!("tool `{name}` has no server in the catalog"))?;
+            Ok(Box::new(McpTool::from_name(
+                handle,
+                name, // model-facing, prefixed
+                wire, // the server's own name, sent on the wire only
+                entry.description(),
+                entry.parameters().clone(),
+                ArtifactKey::new(stage, name), // a distinct slot per tool: `{stage}.{name}`
+            )))
+        }
+        None => Err(anyhow!(
+            "a grant names tool `{name}`, which is not in the tool catalog"
+        )),
     }
 }
 
-/// Reads a tool's `(description, parameters)` from the boot-discovered set, matching by wire name.
-///
-/// A missing tool is a **fail-fast** error, not a silent degrade. Absent parameters default to the
-/// empty-object schema (a no-argument tool).
-///
-/// # Errors
-///
-/// Returns `Err` when the server advertised no tool whose name equals `name`.
-fn tool_schema(
-    discovered: &[ChatCompletionTool],
-    name: &str,
-) -> Result<(String, serde_json::Value)> {
-    let found = discovered
-        .iter()
-        .find(|t| t.function.name == name)
-        .ok_or_else(|| {
-            anyhow!("a grant names MCP tool `{name}`, which the server did not advertise")
-        })?;
-    let description = found.function.description.clone().unwrap_or_default();
-    let parameters = found
-        .function
-        .parameters
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
-    Ok((description, parameters))
+/// The Rust sink behind a built-in tool. This closed set is the only place a config grant reaches
+/// Rust-defined tools.
+fn code_tool(builtin: BuiltinTool) -> Box<dyn Tool> {
+    match builtin {
+        BuiltinTool::EmitChart => Box::new(emit_chart_tool()),
+        BuiltinTool::EmitReport => Box::new(emit_report_tool()),
+        BuiltinTool::EmitSsReport => Box::new(emit_ss_report_tool()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_openai::types::chat::FunctionObjectArgs;
+    use crate::mcp_error_taint::guarded;
+    use crate::test_support::stub_mcp_with_tools;
 
-    fn discovered_tool(name: &str) -> ChatCompletionTool {
-        let function = FunctionObjectArgs::default()
-            .name(name)
-            .description(format!("{name} description"))
-            .parameters(serde_json::json!({"type": "object", "properties": {}}))
-            .build()
-            .expect("test tool schema should build");
-        ChatCompletionTool { function }
+    fn names(grant: &[&str]) -> Vec<String> {
+        grant.iter().map(|name| (*name).to_string()).collect()
     }
 
     #[test]
-    fn tool_schema_fails_fast_when_the_tool_is_absent() {
-        // A grant naming a tool the server never advertised must error, not silently degrade.
-        let err = tool_schema(&[], "bill_revenue").expect_err("missing tool must error");
-        assert!(err.to_string().contains("bill_revenue"));
-    }
-
-    #[test]
-    fn code_tool_resolves_only_the_built_in_sinks() {
-        assert!(code_tool("emit_chart").is_some());
-        assert!(code_tool("emit_report").is_some());
-        assert!(code_tool("bill_revenue").is_none()); // an MCP name, not code-backed
-        assert!(code_tool("nope").is_none());
-    }
-
-    #[test]
-    fn expand_grant_expands_the_wildcard_and_dedups() {
-        let advertised = vec!["bill_revenue".to_string(), "member_analysis".to_string()];
-        // "*" becomes every advertised tool.
+    fn dedup_grant_keeps_first_seen_order() {
         assert_eq!(
-            expand_grant(&["*".to_string()], &advertised),
-            vec!["bill_revenue".to_string(), "member_analysis".to_string()]
+            dedup_grant(&names(&["b", "a", "b", "c", "a"])),
+            names(&["b", "a", "c"])
         );
-        // Explicit names pass through unchanged.
+    }
+
+    /// D10: with `datacenter` and `eng` both advertising `emit_chart`, `emit_report` and
+    /// `emit_ss_report`, every stage's built-in name still resolves to the Rust sink, and the
+    /// upstream ones exist only under their prefixes.
+    #[tokio::test]
+    async fn a_builtin_name_is_always_the_builtin_even_when_a_server_advertises_it() {
+        guarded(async {
+            let session =
+                stub_mcp_with_tools(["emit_chart", "emit_report", "emit_ss_report"]).await;
+            let catalog = &session.catalog;
+            for builtin in BuiltinTool::ALL {
+                for stage in ["fetcher", "charter", "composer"] {
+                    let tool = build_tool(stage, builtin.name(), catalog).expect("resolves");
+                    let sink = code_tool(builtin);
+                    assert_eq!(tool.schema().name, builtin.name());
+                    assert_eq!(tool.schema().description, sink.schema().description);
+                    assert_eq!(tool.target(), sink.target(), "{stage}: {}", builtin.name());
+                }
+                let prefixed = format!("datacenter__{}", builtin.name());
+                let upstream = build_tool("fetcher", &prefixed, catalog).expect("resolves");
+                assert_eq!(upstream.schema().name, prefixed);
+                assert_eq!(upstream.target(), ArtifactKey::new("fetcher", &prefixed));
+            }
+        })
+        .await;
+    }
+
+    /// An MCP grant becomes an `McpTool` under the prefixed name, filling `{stage}.{prefixed}`,
+    /// and its call reaches its own server under the wire name.
+    #[tokio::test]
+    async fn an_mcp_grant_is_named_and_keyed_by_its_prefixed_name_and_routes_to_its_server() {
+        guarded(async {
+            let session = stub_mcp_with_tools(["bill_revenue"]).await;
+            let tools = build_stage_tools(
+                "fetcher",
+                &names(&["eng__bill_revenue", "datacenter__bill_revenue"]),
+                &session.catalog,
+            )
+            .expect("both resolve");
+            assert_eq!(tools[0].schema().name, "eng__bill_revenue");
+            assert_eq!(
+                tools[0].target(),
+                ArtifactKey::new("fetcher", "eng__bill_revenue")
+            );
+            tools[0]
+                .call(serde_json::json!({}))
+                .await
+                .expect("the eng stub answers");
+            assert_eq!(session.eng_calls(), vec!["bill_revenue"]);
+            assert!(session.datacenter_calls().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_grant_missing_from_the_catalog_fails_to_build() {
+        guarded(async {
+            let session = stub_mcp_with_tools(["bill_revenue"]).await;
+            let err = build_stage_tools("fetcher", &names(&["datacenter__nope"]), &session.catalog)
+                .err()
+                .expect("not in the catalog");
+            assert!(err.to_string().contains("datacenter__nope"), "{err}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fetcher_instruction_lists_only_the_effective_grant() {
+        guarded(async {
+            let session = stub_mcp_with_tools(["bill_revenue", "member_analysis"]).await;
+            let narrowed = compose_fetcher_instruction(
+                "base instruction",
+                &names(&["datacenter__bill_revenue"]),
+                &session.catalog,
+                FetchTask::Chat,
+            );
+            assert!(narrowed.contains("`datacenter__bill_revenue`"));
+            assert!(!narrowed.contains("member_analysis"));
+            assert!(
+                !narrowed.contains("MCP server conventions"),
+                "the stubs send none"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_report_turn_orders_the_fetcher_to_sweep_every_granted_tool() {
+        guarded(async {
+            let session = stub_mcp_with_tools(["bill_revenue", "member_analysis"]).await;
+            let grant = names(&["datacenter__bill_revenue", "datacenter__member_analysis"]);
+            let report = compose_fetcher_instruction(
+                "base instruction",
+                &grant,
+                &session.catalog,
+                FetchTask::Report,
+            );
+            // The count is spelled out, so "every one of them" is checkable by the model itself.
+            assert!(report.contains("every one of the 2 granted tools"));
+            assert!(report.contains("REPORT request"));
+            // …and the coverage the fixed template needs is named, not left to inference.
+            assert!(report.contains("live stations and chargers"));
+
+            // A chat turn keeps the narrow-fetch instruction and never sees the sweep.
+            let chat = compose_fetcher_instruction(
+                "base instruction",
+                &grant,
+                &session.catalog,
+                FetchTask::Chat,
+            );
+            assert!(chat.contains("Fetch only what the question needs"));
+            assert!(!chat.contains("REPORT request"));
+        })
+        .await;
+    }
+
+    /// The single-server conventions reach the fetcher exactly as before the catalog: the
+    /// server's instructions, under the same heading, after the grant.
+    #[test]
+    fn conventions_are_appended_under_the_same_heading() {
         assert_eq!(
-            expand_grant(&["emit_chart".to_string()], &advertised),
-            vec!["emit_chart".to_string()]
+            compose_with_mcp("base", Some("use UTC")),
+            "base\n\n# MCP server conventions (apply to all tools)\nuse UTC"
         );
-        // "*" plus an overlapping explicit name de-duplicates in first-seen order.
-        assert_eq!(
-            expand_grant(&["*".to_string(), "bill_revenue".to_string()], &advertised),
-            vec!["bill_revenue".to_string(), "member_analysis".to_string()]
-        );
-    }
-
-    #[test]
-    fn validate_ss_chat_grants_names_the_pipeline_and_the_missing_ss_tool() {
-        // An `ss_*` tool this MCP server build does not advertise must abort boot with a message
-        // that names the pipeline, the stage and the tool — not fail on the first SS request.
-        let err = validate_ss_chat_grants(&[], &["ss_sunshine_hours".to_string()], &[])
-            .expect_err("an unadvertised ss_* tool must fail validation");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("ss-chat"),
-            "message should name the pipeline: {msg}"
-        );
-        assert!(
-            msg.contains("fetcher"),
-            "message should name the stage: {msg}"
-        );
-        assert!(
-            msg.contains("ss_sunshine_hours"),
-            "message should name the tool: {msg}"
-        );
-        // A fetcher grant naming an advertised tool, with the built-in charter sink, validates.
-        let discovered = vec![discovered_tool("ss_sunshine_hours")];
-        assert!(validate_ss_chat_grants(
-            &discovered,
-            &["ss_sunshine_hours".to_string()],
-            &["emit_chart".to_string()],
-        )
-        .is_ok());
-
-        // The wildcard is rejected outright: a deployed `fetcher = ["*"]` would otherwise boot,
-        // then intersect to an empty effective grant and answer ungrounded.
-        let err = validate_ss_chat_grants(&[], &["*".to_string()], &[])
-            .expect_err("the wildcard must fail SS grant validation");
-        assert!(err.to_string().contains('*'), "got: {err}");
-
-        // An empty fetcher grant is rejected for the same reason as the wildcard: it boots a
-        // fetcher with no tools that answers ungrounded (finding #6).
-        let err = validate_ss_chat_grants(&[], &[], &["emit_chart".to_string()])
-            .expect_err("an empty SS fetcher grant must fail validation");
-        assert!(err.to_string().contains("empty"), "got: {err}");
-    }
-
-    #[test]
-    fn fetcher_instruction_lists_only_the_effective_grant() {
-        let discovered = vec![
-            discovered_tool("bill_revenue"),
-            discovered_tool("member_analysis"),
-        ];
-
-        let narrowed = compose_fetcher_instruction(
-            "base instruction",
-            &["bill_revenue".to_string()],
-            &discovered,
-            None,
-            FetchTask::Chat,
-        );
-        assert!(narrowed.contains("`bill_revenue`"));
-        assert!(!narrowed.contains("`member_analysis`"));
-
-        let expanded = compose_fetcher_instruction(
-            "base instruction",
-            &["*".to_string()],
-            &discovered,
-            None,
-            FetchTask::Chat,
-        );
-        assert!(expanded.contains("`bill_revenue`"));
-        assert!(expanded.contains("`member_analysis`"));
-    }
-
-    #[test]
-    fn a_report_turn_orders_the_fetcher_to_sweep_every_granted_tool() {
-        let discovered = vec![
-            discovered_tool("bill_revenue"),
-            discovered_tool("member_analysis"),
-        ];
-
-        let report = compose_fetcher_instruction(
-            "base instruction",
-            &["*".to_string()],
-            &discovered,
-            None,
-            FetchTask::Report,
-        );
-        // The count is spelled out, so "every one of them" is checkable by the model itself.
-        assert!(report.contains("every one of the 2 granted tools"));
-        assert!(report.contains("REPORT request"));
-        // …and the coverage the fixed template needs is named, not left to inference.
-        assert!(report.contains("live stations and chargers"));
-
-        // A chat turn keeps the narrow-fetch instruction and never sees the sweep.
-        let chat = compose_fetcher_instruction(
-            "base instruction",
-            &["*".to_string()],
-            &discovered,
-            None,
-            FetchTask::Chat,
-        );
-        assert!(chat.contains("Fetch only what the question needs"));
-        assert!(!chat.contains("REPORT request"));
-    }
-
-    #[test]
-    fn validate_grant_accepts_wildcard_and_code_tools_but_rejects_unknown_mcp_names() {
-        // No discovered tools, yet these resolve without touching the server.
-        assert!(validate_grant("insight", "fetcher", &["*".to_string()], &[]).is_ok());
-        assert!(validate_grant("insight", "charter", &["emit_chart".to_string()], &[]).is_ok());
-        // A concrete MCP name the server never advertised fails, naming the stage and tool.
-        let err = validate_grant("insight", "fetcher", &["ghost_tool".to_string()], &[])
-            .expect_err("unknown MCP tool must fail validation");
-        let msg = err.to_string();
-        assert!(msg.contains("fetcher"));
-        assert!(msg.contains("ghost_tool"));
+        assert_eq!(compose_with_mcp("base", Some("  ")), "base");
+        assert_eq!(compose_with_mcp("base", None), "base");
     }
 }

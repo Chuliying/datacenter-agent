@@ -1181,3 +1181,106 @@ test result: ok. 423 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 - 逐行讀過的 production 差異：`mcp_topology.rs`、`mcp_fleet.rs`、`boot.rs`、`mcp_client.rs`（`open`／token header／`list_tools_unbounded`）、`main.rs`、`logging.rs`、`runner.rs` 的 live 路徑與 `read_sse_turn`。設計照 brief：一個啟動期限、失敗時關掉已開的 session、錯誤只帶 server 名稱與 error ref、token 先替換再進 `log_detail`。
 - 找到一項要在修正輪處理：`src/bin/eval.rs` 的 `init_live_logging` 仍是自己的一份 filter，沒有改用 `logging::init`，`logging.rs` 上「兩個 binary 都呼叫這個」的註解因此不成立（T04 的 cargo-mutants 也顯示把這個函式換成 `()` 沒有測試會失敗）。
 - T04 diff 的 cargo-mutants（52 個）在寫這段時還沒跑完（已跑 33 個）：目前存活的都在 eval 報表（`init_live_logging`、`provenance` 欄位、延遲與 token 加總、舊的 `refused || infer_refusal`）。其中 `||` 那一行已被 T04 收尾改寫；其餘併入 T05 修正輪的測試補強。最終數字記在 journal。
+
+## T06-EVIDENCE
+
+### 刪除名稱的 grep（`src tests examples config scripts Cargo.toml`）
+
+| 名稱 | 命中 |
+|---|---|
+| `list_openrouter_tools` | 0 |
+| `from_peer_for_tests` | 0 |
+| `MultipleServers` | 0 |
+| `ALL_MCP_TOOLS` | 0 |
+| `TEMPORARY(T06)` | 0 |
+| `validate_insight_grants`、`validate_ss_chat_grants` | 0 |
+| `reject_unadvertised`、`default_fetcher_grant`、`SS_FETCHER_TOOLS` | 0 |
+| `expand_grant` | 0 |
+| `list_failure` | 0 |
+| `BootedMcp` 的 `mcp`／`tools`／`instructions` 欄位 | 0 |
+
+`docs/`（非本任務可改的敘述文件）仍有：`list_openrouter_tools` 10、`expand_grant` 10、`from_peer_for_tests` 3、`validate_ss_chat_grants` 2、`default_fetcher_grant` 2、`validate_insight_grants` 1。
+
+### 每檔改名數（`\bTOOL\b` → `datacenter__TOOL`，內建 `emit_*` 不動）
+
+| 檔案 | 改名 |
+|---|---|
+| `config/config.toml`（非註解行） | 43 |
+| `config/prompt_guide/ss_fetcher_system.md` | 24（另把「prefixed `ss_`」改成「named `datacenter__ss_*`」） |
+| `config/prompt_guide/ss_report_composer_system.md` | 8 |
+| `config/prompt_guide/greeting_fetcher_system.md` | 5 |
+| `config/prompt_guide/ss_analyst_system.md` | 2 |
+| `config/prompt_guide/analyst_system.md` | 1 |
+| `config/prompt_guide/greeting_analyst_system.md` | 1 |
+| `config/prompt_guide/report_composer_system.md` | 1 |
+| 其餘 7 個 prompt（`agent_system`、`charter_system`、`fetcher_system`、`greeting_user`、`report_analyst_system`、`ss_charter_system`、`ss_report_analyst_system`） | 0 |
+| `config/report_template/ss_report.html` | 0：19 處都是註解與畫面上的 section 標籤，不給模型看，也不是 artifact key |
+| `config/mcp-config.toml` | 0：上游 datacenter-mcp 的 endpoint 對照，是 wire name |
+| `config/runtime/*`、`config/runtime/evals/*` | 0（沒有工具名） |
+
+### 規則 → 測試
+
+| 規則 | 測試 |
+|---|---|
+| 內建名稱不含 `__` | `tool_catalog::tests::builtin_names_never_contain_the_prefix_separator` |
+| 第一個 `__` 切開；wire name 可含 `__` | `a_prefixed_name_splits_at_its_first_separator`、`a_wire_name_containing_the_separator_routes_by_the_first_one`、`boot::tests::two_servers_boot_into_one_catalog_and_each_name_reaches_its_own_server` |
+| 前綴名 > 64 字元不收、記 log | `a_prefixed_name_longer_than_64_characters_is_not_admitted` |
+| 字元集外不收、log 經 sanitiser 轉義 | `a_name_outside_the_function_name_charset_is_rejected_and_logged_escaped` |
+| 同一台列兩次只收一次 | `a_name_listed_twice_by_one_server_is_admitted_once` |
+| D10：上游的 `emit_chart` 是 `x__emit_chart`，內建永遠是內建 | `an_upstream_emit_chart_is_prefixed_and_never_the_builtin`、`agent::wiring::tests::a_builtin_name_is_always_the_builtin_even_when_a_server_advertises_it` |
+| 碰撞：兩台同名各自收到自己的呼叫 | `two_servers_with_the_same_tool_name_each_get_their_own_calls`、`an_mcp_grant_is_named_and_keyed_by_its_prefixed_name_and_routes_to_its_server` |
+| wire 上只有 server 自己的名字（stub 收到前綴名就讓測試失敗） | `a_stub_sent_a_prefixed_name_fails_the_test`、`the_sse_tool_call_frame_is_prefixed_and_the_wire_name_is_bare` |
+| SSE `tool_call` frame 帶前綴名 | `the_sse_tool_call_frame_is_prefixed_and_the_wire_name_is_bare` |
+| 一個請求一份 snapshot；換版不影響已取的 | `a_taken_snapshot_survives_a_newer_publication` |
+| conventions 依 server 名排序串接 | `conventions_are_each_servers_instructions_joined_in_name_order` |
+| 靜態檢查：server 名 | `an_invalid_server_name_fails_the_static_check` |
+| 靜態檢查：沒有萬用字元（`*`、`server__*`、`server__x*`） | `a_wildcard_of_any_kind_fails_the_static_check` |
+| 靜態檢查：非內建必須帶前綴 | `an_unprefixed_name_fails_the_static_check` |
+| 靜態檢查：前綴必須是宣告的 server | `a_prefix_that_is_no_declared_server_fails_the_static_check` |
+| 靜態檢查：`[ss_chat.grants].fetcher` 不可空 | `an_empty_ss_chat_fetcher_grant_fails_the_static_check` |
+| 靜態檢查：內建不需前綴；每張清單都檢查且以 config 名點名 | `a_builtin_needs_no_prefix`、`every_grant_list_is_checked_and_named` |
+| 出貨 grants 通過 | `the_shipped_grants_pass_the_static_check`、`config::tests::the_shipped_ss_fetcher_grants_name_only_ss_tools` |
+| 靜態檢查在 topology 與連線之前 | `boot::tests::the_static_grant_check_runs_before_the_topology_or_any_connect` |
+| 沒有預設 grant：四個 grants 段都必填 | `config::tests::every_grant_section_is_required` |
+| granted 但未 advertise → boot 中止，點名 server 與 tool，已開的 session 關閉 | `boot::tests::a_granted_tool_the_server_did_not_advertise_aborts_boot`、`a_granted_tool_the_server_did_not_advertise_is_reported_by_config_names` |
+| grant 不在 catalog → pipeline 建不起來 | `agent::wiring::tests::a_grant_missing_from_the_catalog_fails_to_build` |
+| eval live 與 main 同一條 boot 路徑、工具依權限收窄 | `runtime::eval::runner::tests::live_mode_runs_the_production_pipeline_with_the_operators_tools`、`live_mode_narrows_the_tools_to_the_permission_set` |
+| tools/list 錯誤有型別（不是 anyhow） | `ListToolsError`；`mcp_error_taint::tools_list_the_server_never_answers_ends_at_the_callers_bound` |
+
+### T05 收尾 → 測試
+
+| 項目 | 測試 |
+|---|---|
+| A(1) 啟動時 `tools/list` 回 `400 text/plain` 回聲 | `mcp_fleet::tests::a_failed_tools_list_echoing_secrets_logs_none_of_them` |
+| A(2) discover／initialize 回 `200 application/json` 非 JSON-RPC 回聲 | `a_failed_handshake_echoing_secrets_logs_none_of_them` |
+| B `InvalidVariableName` 不帶值 | `mcp_topology::tests::an_invalid_variable_name_does_not_echo_what_was_written` |
+| C URL 帶 userinfo → `InvalidUrl` | `a_url_with_userinfo_is_rejected` |
+| D listing 中的 session 在期限時被關 | `mcp_fleet::tests::a_session_listing_at_the_deadline_is_closed` |
+| D 握手掛住 → 一個期限 `NotReady` | `a_hung_handshake_is_not_ready_at_the_deadline` |
+| D token 替換（原文與 percent-encoded） | `failure_detail_replaces_the_token_raw_and_percent_encoded` |
+| D `SharedVariable`（token 對 token；URL 對 token 由字尾規則先擋）、`role`、`NotUnicode`（token） | `a_variable_shared_as_url_and_token_or_as_two_tokens_is_rejected`、`variable_names_must_carry_their_suffix`、`a_non_unicode_token_names_its_server_and_variable` |
+| D `read_sse_turn`：空 body、`intent.resolved` 前的 `error` 不算拒答 | `a_stream_without_a_terminal_frame_is_a_failure`、`an_error_before_the_intent_is_a_failure_not_a_refusal` |
+
+A、B、C 與 `an_error_before_the_intent_…` 沒有修正會失敗；D 其餘是護欄（修正前就成立）。A 的兩支在把 `connect_log_detail` 換回 `format!("{err:#}")`、`log_detail_of` 換回 `format!("{err}")` 時都失敗（`rmcp::` 出現在 log 行）。
+
+### Gate
+
+```
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### exit=0 :: bash .agent/skills/_shared/scripts/work-items.sh check
+### exit=0 :: python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan
+### stability :: 10/10 green
+### GATE PASS
+```
+
+### T06 編排者複驗（2026-12-07）
+
+- 共用 gate（`gate.sh <worktree> <target> 10`）在未 commit 的 T06 樹上：fmt、clippy、`cargo test --offline`（lib 496）、兩個 eval、doc link、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。
+- 逐段讀過的 production 差異：`tool_catalog.rs` 全檔、`boot.rs`、`main.rs`、`agent/tools.rs`、`agent/wiring.rs` 的 `build_chat_pipeline`／`compose_fetcher_instruction`／`build_stage_tools`／`build_tool`、`server/authz.rs`、`config/config.toml`、`mcp_fleet.rs` 與 `mcp_client.rs::connect_log_detail`（T05 修正輪）。
+- 觀察：授權不再需要上游廣告的清單（`expand_grant` 的 `advertised` 參數拿掉），符合 5.5「權限只看 Falcon 權限與 config」；出廠設定原本就是明列清單，這次只是加前綴；啟動失敗的 log 改走白名單，沒審過的錯誤種類一律「text withheld」。
+- 與 brief 不同而接受的三處：SS 的預設 grant 是刪掉而不是改名（Q1：沒有預設 grant，四個 grants 區段都變必填）；`ss_report.html` 與 `mcp-config.toml` 不改名（模型看不到／是上游自己的線上名稱）；audit 沒有任何欄位帶工具名（`ToolCalled`／`ToolResult` 從未被發出）。

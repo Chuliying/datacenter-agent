@@ -392,7 +392,7 @@ pub(crate) async fn state_with(
     let state = runtime_app_state_over_mcp(
         ScriptedPermissionsProvider::documented(123, permissions),
         llm_base_url.to_string(),
-        session.handle.clone(),
+        session.catalog.clone(),
         audit.clone(),
     )
     .await;
@@ -400,7 +400,11 @@ pub(crate) async fn state_with(
 }
 
 /// POST `body` to `uri` through the real router.
-async fn drive(state: AppState, uri: &str, body: serde_json::Value) -> (StatusCode, String) {
+pub(crate) async fn drive(
+    state: AppState,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, String) {
     let response = crate::server::route::build_router(state)
         .oneshot(
             axum::http::Request::builder()
@@ -777,7 +781,7 @@ async fn a_failing_audit_sink_fails_the_prelude_as_server_unavailable_and_leaks_
             let state = runtime_app_state_over_mcp(
                 ScriptedPermissionsProvider::documented(123, &[STARCHARGER_FINANCE]),
                 llm.base_url.clone(),
-                session.handle.clone(),
+                session.catalog.clone(),
                 Arc::new(FailingAuditSink(format!(
                     "postgres://audit:{secret}@10.0.0.9/audit: disk /var/{secret} full"
                 ))),
@@ -835,7 +839,7 @@ async fn a_failing_authorization_audit_is_server_unavailable_and_leaks_nothing()
             let state = runtime_app_state_over_mcp(
                 ScriptedPermissionsProvider::documented(123, &[STARCHARGER_FINANCE]),
                 llm.base_url.clone(),
-                session.handle.clone(),
+                session.catalog.clone(),
                 Arc::new(FailingDegradedAuditSink(format!(
                     "audit table /var/lib/{secret} is read-only"
                 ))),

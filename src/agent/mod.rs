@@ -56,8 +56,8 @@
 //!   sub-agents, with the pure-logic [`render_report`](pipeline::render_report) /
 //!   [`render_report_html`](pipeline::render_report_html) assemblies (plan §10).
 //! - [`wiring`] — the production assembly ([`build_insight_pipeline`](wiring::build_insight_pipeline),
-//!   [`build_report_pipeline`](wiring::build_report_pipeline)) that turns the boot-discovered MCP
-//!   tools + the LLM defaults into a runnable [`Orchestrator`](engine::Orchestrator) behind the
+//!   [`build_report_pipeline`](wiring::build_report_pipeline)) that turns the boot-built tool
+//!   catalog + the LLM defaults into a runnable [`Orchestrator`](engine::Orchestrator) behind the
 //!   `/agent/stream` + `/v1/chat/completions` handlers.
 //!
 //! Both handlers run the runtime prelude (guardrails / intent / answer policy / memory / audit)

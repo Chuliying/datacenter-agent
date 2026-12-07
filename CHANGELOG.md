@@ -118,17 +118,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DATACENTER_MCP_URL`, so existing environments keep working. Boot now fails, naming only the
   variable or server at fault, when a declared variable is unset or blank, or when a non-blank
   `*_MCP_URL` / `*_MCP_TOKEN` variable is set that no declaration uses. Every declared server is
-  connected and listed concurrently under one deadline (`[mcp].tool_call_timeout_ms`); boot
-  accepts exactly one declared server until multi-server routing lands. The startup banner and
-  boot errors name servers, never URLs.
+  connected and listed concurrently under one deadline (`[mcp].tool_call_timeout_ms`). The startup
+  banner and boot errors name servers, never URLs. A URL with a `user:password@` part is rejected.
+- **Tool names are `<server>__<tool>` everywhere inside the agent** (breaking for config and
+  clients). Grants, prompts, artifact keys, logs, the audit record and the SSE `tool_call` frame
+  use the prefixed name (`datacenter__bill_revenue`); only the request to the MCP server carries
+  the server's own name. Every grant must be written with the prefix: there is **no wildcard**
+  (`"*"` or `"<server>__*"` fails boot) and **no default grant** — `[insight.grants]`,
+  `[report.grants]`, `[ss_chat.grants]` and `[ss_report.grants]` are all required. Boot fails when
+  a grant names an undeclared server or a tool its server did not advertise. A listed tool whose
+  prefixed name is over 64 characters or has a character outside `[A-Za-z0-9_-]` is left out
+  (logged).
 - Live eval (`eval --response` without `--replay`) scores refusals and fallbacks from the SSE
   frame structure instead of the answer text, fails a case on any refusal it does not expect, and
   fails a turn that ends without a `done` or `error` frame.
 
-- **`McpClient::connect_http(url, &McpConfig)`** — the `[mcp]` policy is now a required argument
-  (it was `connect_http(url)`), so no caller gets the default timeout by forgetting to pass the
-  configured one. Code calling `connect_http` must pass a config (`&McpConfig::default()` for the
-  default).
+- **`McpClient::connect_http` and `McpHandle::list_openrouter_tools` are gone from the public
+  API**: every caller boots through `boot::start_mcp` and reads tools from the `ToolCatalog`.
+  `McpHandle::list_tools_unbounded` returns a typed `ListToolsError` (no `anyhow`).
 - **rmcp 0.17 → 3.12 (client only).** The datacenter-mcp server stays on rmcp 0.17; the client
   connects with `ClientLifecycleMode::Auto` — it probes `server/discover` and falls back to the
   `initialize` handshake (protocol `2025-11-25`) when the server is older. The `Cargo.toml`

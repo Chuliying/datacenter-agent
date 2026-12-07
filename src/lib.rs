@@ -26,6 +26,7 @@ pub mod mcp_topology;
 pub mod model;
 pub mod runtime;
 pub mod server;
+pub mod tool_catalog;
 
 /// Fixtures for tests that need a served router. Test-only; see the module docs.
 #[cfg(test)]

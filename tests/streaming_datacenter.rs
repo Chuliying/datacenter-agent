@@ -39,7 +39,8 @@
 //! Optional:
 //!
 //! - `OPENROUTER_BASE_URL` — defaults to `https://openrouter.ai/api/v1`
-//! - `STREAM_TOOL` — the MCP tool the agent is granted (default `bill_revenue`)
+//! - `STREAM_TOOL` — the `datacenter` server's own name of the tool the agent is granted
+//!   (default `bill_revenue`; the catalog name is `datacenter__<it>`)
 //! - `STREAM_PROMPT` — the user request (default asks for a short revenue summary)
 
 use std::collections::HashMap;
@@ -56,8 +57,9 @@ use datacenter_agent::agent::payload::{
     AgentPayload, ArtifactKey, InitialPrompt, LlmCapability, PayloadKind, Tool,
 };
 use datacenter_agent::agent::tools::{McpTool, StreamingTool, ToolId};
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::boot::start_mcp;
+use datacenter_agent::config::AppConfig;
+use datacenter_agent::mcp_topology::EnvView;
 use tokio::sync::mpsc;
 
 /// Read a required env var, failing with a message that names what to set.
@@ -108,7 +110,7 @@ fn summarize(ev: &AgentEvent) -> String {
 async fn terminal_stage_streams_its_answer_from_the_datacenter() {
     let _ = dotenvy::dotenv();
 
-    let mcp_url = require_env("DATACENTER_MCP_URL");
+    require_env("DATACENTER_MCP_URL");
     let api_key = require_env("OPENROUTER_API_KEY");
     let model = require_env("OPENROUTER_MODEL");
     let base_url = std::env::var("OPENROUTER_BASE_URL")
@@ -118,33 +120,20 @@ async fn terminal_stage_streams_its_answer_from_the_datacenter() {
         "Fetch the most recent available revenue and give me a one-paragraph summary.".into()
     });
 
-    // ── connect to the datacenter MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; the tool comes from its catalog ──
+    let app_config = AppConfig::load("config/config.toml").expect("load config/config.toml");
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .expect("list MCP tools");
-    let names: Vec<&str> = discovered
-        .iter()
-        .map(|t| t.function.name.as_str())
-        .collect();
-    eprintln!("discovered {} MCP tools: {names:?}", discovered.len());
-
-    let tool_def = discovered
-        .iter()
-        .find(|t| t.function.name == stream_tool)
-        .unwrap_or_else(|| {
-            panic!("tool `{stream_tool}` not advertised by the server; available: {names:?} — set STREAM_TOOL")
-        });
-    let parameters = tool_def
-        .function
-        .parameters
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
-    let description = tool_def.function.description.clone().unwrap_or_default();
+        .unwrap_or_else(|e| panic!("start MCP: {e}"));
+    let names = booted.catalog.tool_names();
+    eprintln!("discovered {} MCP tools: {names:?}", names.len());
+    let catalog_name = format!("datacenter__{stream_tool}");
+    let tool_def = booted.catalog.mcp_tool(&catalog_name).unwrap_or_else(|| {
+        panic!("`{catalog_name}` is not in the tool catalog; available: {names:?}")
+    });
+    let parameters = tool_def.parameters().clone();
+    let description = tool_def.description().to_string();
+    let (handle, _) = booted.catalog.route(&catalog_name).expect("routed");
 
     // ── build the streaming stack (Path A): one shared ChannelSink drives the SSE ──
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(4096);
@@ -241,7 +230,7 @@ async fn terminal_stage_streams_its_answer_from_the_datacenter() {
     }
     eprintln!();
     let outcome = run.await.expect("join the pipeline task");
-    let _ = client.shutdown().await;
+    booted.fleet.shutdown().await;
 
     // ── assert the answer arrived as a stream, then finished cleanly ──
     assert!(outcome.is_ok(), "pipeline run failed: {:?}", outcome.err());

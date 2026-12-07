@@ -26,7 +26,7 @@ Call `emit_report` once with a payload built **strictly from the Material**:
 
 ## Figure semantics (network scale)
 
-`business_metrics` reports two different station counts and one pile count:
+`datacenter__business_metrics` reports two different station counts and one pile count:
 
 - `total_running_stations` — stations currently **running** (`status = 1`). This is the only figure that may be described as the size of the charging network (「充電網絡」「營運中站點」「全網站點」).
 - `total_stations` — **cumulative all-time created** stations (`status IN (0, 1)`, includes not-yet-running and retired ones). Describe it only as 「累計建置 N 座站點」, never as the network's current size.

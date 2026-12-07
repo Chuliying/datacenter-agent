@@ -14,14 +14,17 @@
 
 //! Test-only fixtures for tests that need a served [`Router`](axum::Router).
 //!
-//! [`build_router`](crate::server::route::build_router) takes an [`AppState`], and `AppState::mcp`
-//! is an [`McpHandle`] wrapping a private rmcp `Peer<RoleClient>` that only a completed MCP
-//! handshake produces. That is why the crate had no test reaching the assembled router: every
-//! router test had to hand-build a throwaway `Router` instead.
+//! [`build_router`](crate::server::route::build_router) takes an [`AppState`], whose tool catalog
+//! holds [`McpHandle`]s wrapping a private rmcp `Peer<RoleClient>` that only a completed MCP
+//! handshake produces.
 //!
-//! [`stub_mcp`] closes that gap by standing a stub MCP server up on a `tokio::io::duplex` pair, so
-//! the handshake completes in memory with no live server and no network. [`app_state`] wraps it
-//! into a full `AppState`.
+//! [`stub_mcp`] stands TWO stub MCP servers up on `tokio::io::duplex` pairs — [`FIXTURE_SERVERS`]:
+//! `datacenter` and `eng`, advertising the same tool names — so every handshake completes in
+//! memory with no live server and no network, and every tool call a router-level test makes
+//! crosses the multi-server catalog (a call routed by its bare wire name, or to the wrong server,
+//! shows up in the per-server counts). A stub fails the test (on drop) if it was sent a name it
+//! does not advertise — e.g. a prefixed name on the wire. [`app_state`] wraps it into a full
+//! `AppState`.
 //!
 //! Everything here is `#[cfg(test)]` and lives behind dev-dependencies, so none of it reaches the
 //! shipped binary.
@@ -40,15 +43,16 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
     PaginatedRequestParams, ServerConfig, Tool,
 };
-use rmcp::service::{RequestContext, RoleServer, RunningService};
-use rmcp::{RoleClient, ServerHandler, ServiceExt};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ServerHandler, ServiceExt};
 use tokio::sync::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Layer as _, SubscriberExt};
 
 use crate::appstate::{AppRuntime, AppState, LlmDefaults, PromptBank};
-use crate::config::{AppConfig, InsightGrants};
-use crate::mcp_client::McpHandle;
+use crate::config::AppConfig;
+use crate::mcp_client::{McpClient, McpHandle};
+use crate::mcp_topology::ServerName;
 use crate::runtime::audit::{AuditFailurePolicy, NoopAuditSink};
 use crate::runtime::config::RuntimeConfig;
 use crate::runtime::input::pipeline::InputPipeline;
@@ -56,13 +60,53 @@ use crate::runtime::registry::BuiltinRegistry;
 use crate::server::falcon::{
     Permissions, PermissionsFailure, PermissionsProvider, PermissionsResult,
 };
+use crate::tool_catalog::{ServerListing, ToolCatalog};
 
-/// The stub MCP server. It can advertise a caller-supplied tool set and return deterministic text
+/// The two servers of the default stub setup ([`stub_mcp_with_tools`]).
+pub(crate) const FIXTURE_SERVERS: [&str; 2] = ["datacenter", "eng"];
+
+/// Every wire name the shipped `config/config.toml` grants (all on server `datacenter`): the six
+/// starcharger tools, then the six 星星電力 ones.
+pub(crate) const SHIPPED_TOOLS: [&str; 12] = [
+    "bill_revenue",
+    "bill_charge",
+    "member_analysis",
+    "business_metrics",
+    "station_revenue_ranking",
+    "bill_member_analysis",
+    "ss_sunshine_hours",
+    "ss_energy_storage",
+    "ss_power_wheeling",
+    "ss_power_pipeline",
+    "ss_btm_projects",
+    "ss_ftm_projects",
+];
+
+/// What one stub server saw: every `tools/call` name, and the ones it does not advertise.
+#[derive(Clone, Default)]
+struct StubRecord {
+    received: Arc<StdMutex<Vec<String>>>,
+    violations: Arc<StdMutex<Vec<String>>>,
+}
+
+impl StubRecord {
+    fn received(&self) -> Vec<String> {
+        self.received.lock().expect("stub record lock").clone()
+    }
+
+    fn violations(&self) -> Vec<String> {
+        self.violations.lock().expect("stub record lock").clone()
+    }
+}
+
+/// The stub MCP server. It advertises a caller-supplied tool set and returns deterministic text
 /// for each call, while still using the production rmcp client path over an in-memory transport.
+/// A call naming a tool it does not advertise (a prefixed name sent on the wire, say) is answered
+/// with a JSON-RPC error and recorded as a violation, which fails the test when the session drops.
 #[derive(Clone)]
 struct StubMcpServer {
     tools: Arc<Vec<Tool>>,
-    calls: Arc<AtomicUsize>,
+    record: StubRecord,
 }
 
 impl ServerHandler for StubMcpServer {
@@ -87,75 +131,174 @@ impl ServerHandler for StubMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_
     {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let text = format!("stub data for {}", request.name);
+        let name = request.name.to_string();
+        self.record
+            .received
+            .lock()
+            .expect("stub record lock")
+            .push(name.clone());
+        if !self.tools.iter().any(|tool| tool.name.as_ref() == name) {
+            self.record
+                .violations
+                .lock()
+                .expect("stub record lock")
+                .push(name.clone());
+            return std::future::ready(Err(rmcp::ErrorData::invalid_params(
+                format!("stub does not advertise {name}"),
+                None,
+            )));
+        }
+        let text = format!("stub data for {name}");
         std::future::ready(Ok(
             CallToolResult::success(vec![ContentBlock::text(text)]).into()
         ))
     }
 }
 
-/// A live in-memory MCP session.
+/// The default stub setup: two live in-memory MCP servers ([`FIXTURE_SERVERS`]) and the
+/// [`ToolCatalog`] over them.
 ///
-/// Hold this for as long as the handle is used: dropping it tears the duplex pair down, which ends
-/// the session behind [`McpHandle`].
+/// Hold this for as long as the catalog is used: dropping it tears the duplex pairs down, which
+/// ends the sessions. Dropping it also fails the test if either stub was sent a name it does not
+/// advertise.
 pub(crate) struct StubMcpSession {
+    /// The `datacenter` server's call handle (tests that call it directly, by wire name).
     pub(crate) handle: McpHandle,
-    calls: Arc<AtomicUsize>,
-    _client: RunningService<RoleClient, ()>,
-    _server: tokio::task::JoinHandle<()>,
+    /// The catalog over both servers.
+    pub(crate) catalog: Arc<ToolCatalog>,
+    datacenter: Option<StubRecord>,
+    eng: StubRecord,
+    _clients: Vec<McpClient>,
 }
 
-/// Stand up a stub MCP server over an in-memory duplex pair and return a handle onto it.
-///
-/// `()` is rmcp's unit client handler — the same one `McpClient::connect_http` uses in production,
-/// so the client half of this is the shipped path, only over a different transport.
+/// Stand up the default stub setup with no tools.
 pub(crate) async fn stub_mcp() -> StubMcpSession {
     stub_mcp_with_tools(std::iter::empty::<String>()).await
 }
 
-/// Stand up a stub MCP server that advertises the named tools and counts calls.
+/// Stand up the default stub setup: `datacenter` and `eng` both advertise exactly `tool_names`
+/// (a collision on every name), so `datacenter__x` and `eng__x` are two catalog entries and a
+/// call routed to the wrong one is counted on the wrong server.
 pub(crate) async fn stub_mcp_with_tools<I, S>(tool_names: I) -> StubMcpSession
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let tools = Arc::new(
-        tool_names
-            .into_iter()
-            .map(|name| stub_tool(name.into()))
-            .collect::<Vec<_>>(),
-    );
-    let calls = Arc::new(AtomicUsize::new(0));
+    let names: Vec<String> = tool_names.into_iter().map(Into::into).collect();
+    let (datacenter_client, datacenter) = stub_server(&names).await;
+    let handle = datacenter_client.handle();
+    let mut session = stub_mcp_beside(handle, names, Some(datacenter_client)).await;
+    session.datacenter = Some(datacenter);
+    session
+}
+
+/// The default stub setup with `datacenter` being `datacenter` — e.g. a real HTTP handle onto a
+/// [`FakeMcpHttp`] — and an in-memory `eng` stub advertising the same names. `datacenter` must
+/// answer `tools/list` now.
+pub(crate) async fn stub_mcp_over(datacenter: McpHandle) -> StubMcpSession {
+    let names: Vec<String> = datacenter
+        .list_tools_unbounded()
+        .await
+        .expect("the datacenter upstream lists its tools")
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    let mut session = stub_mcp_beside(datacenter.clone(), names, None).await;
+    session.handle = datacenter;
+    session
+}
+
+async fn stub_mcp_beside(
+    datacenter: McpHandle,
+    names: Vec<String>,
+    datacenter_client: Option<McpClient>,
+) -> StubMcpSession {
+    let (eng_client, eng) = stub_server(&names).await;
+    let mut listings = Vec::new();
+    for (name, handle) in [
+        (FIXTURE_SERVERS[0], datacenter.clone()),
+        (FIXTURE_SERVERS[1], eng_client.handle()),
+    ] {
+        let tools = handle
+            .list_tools_unbounded()
+            .await
+            .expect("a stub lists its tools");
+        listings.push(ServerListing {
+            name: ServerName::parse(name).expect("fixture server name"),
+            handle,
+            tools,
+            conventions: None,
+        });
+    }
+    let mut clients = vec![eng_client];
+    clients.extend(datacenter_client);
+    StubMcpSession {
+        handle: datacenter,
+        catalog: Arc::new(ToolCatalog::build(listings)),
+        datacenter: None,
+        eng,
+        _clients: clients,
+    }
+}
+
+/// One in-memory stub server advertising `names`, and a client connected to it.
+async fn stub_server(names: &[String]) -> (McpClient, StubRecord) {
+    let record = StubRecord::default();
     let server_handler = StubMcpServer {
-        tools,
-        calls: calls.clone(),
+        tools: Arc::new(names.iter().cloned().map(stub_tool).collect()),
+        record: record.clone(),
     };
     let (server_io, client_io) = tokio::io::duplex(4096);
-
-    let server = tokio::spawn(async move {
+    tokio::spawn(async move {
         // A stub server that loses its transport is not a test failure: the client half may finish
         // and drop its end first. Swallow it rather than panicking inside the task.
         if let Ok(running) = server_handler.serve(server_io).await {
             let _ = running.waiting().await;
         }
     });
-
-    let client = ().serve(client_io).await.expect("in-memory MCP handshake should succeed");
-
-    let handle = McpHandle::from_peer_for_tests(client.peer().clone());
-
-    StubMcpSession {
-        handle,
-        calls,
-        _client: client,
-        _server: server,
-    }
+    // `()` is rmcp's unit client handler — the one production uses — so the client half is the
+    // shipped path, only over a different transport.
+    let service = ().serve(client_io).await.expect("in-memory MCP handshake should succeed");
+    (
+        McpClient::from_service_for_tests(service, &crate::config::McpConfig::default()),
+        record,
+    )
 }
 
 impl StubMcpSession {
+    /// `tools/call`s the in-memory `datacenter` stub received (0 when `datacenter` is not a stub).
     pub(crate) fn tool_calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+        self.datacenter_calls().len()
+    }
+
+    /// The names the in-memory `datacenter` stub received, in order.
+    pub(crate) fn datacenter_calls(&self) -> Vec<String> {
+        self.datacenter
+            .as_ref()
+            .map(StubRecord::received)
+            .unwrap_or_default()
+    }
+
+    /// The names the `eng` stub received, in order.
+    pub(crate) fn eng_calls(&self) -> Vec<String> {
+        self.eng.received()
+    }
+}
+
+impl Drop for StubMcpSession {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        let mut violations = self.eng.violations();
+        if let Some(datacenter) = &self.datacenter {
+            violations.extend(datacenter.violations());
+        }
+        assert!(
+            violations.is_empty(),
+            "a stub MCP server was sent names it does not advertise (a prefixed name on the \
+             wire?): {violations:?}"
+        );
     }
 }
 
@@ -393,6 +536,10 @@ pub(crate) enum FakeInitMode {
     /// priming event, then a keep-alive comment every interval and never an answer (counted in
     /// `hung_open`).
     PrimedKeepAlive(Duration),
+    /// `server/discover` and `initialize` both answered `200 application/json` with a body that is
+    /// not JSON-RPC and echoes the request line (path and `?token=` query) and the
+    /// `Authorization` header, raw and percent-encoded: server text carrying every secret.
+    EchoJson,
 }
 
 /// Everything the accept loop and the connection tasks share.
@@ -428,6 +575,11 @@ struct FakeMcpState {
     stall_tools_list: StdMutex<Option<Option<Duration>>>,
     /// When set, `server/discover` is read and never answered (no bytes) instead of `422`.
     silent_discover: std::sync::atomic::AtomicBool,
+    /// When set, `tools/list` is answered `400 text/plain` echoing the request line and the
+    /// `Authorization` header (raw and percent-encoded).
+    echo_tools_list: std::sync::atomic::AtomicBool,
+    /// The tool name of every `tools/call` that reached the server, in order.
+    called: StdMutex<Vec<String>>,
     /// Session `DELETE`s that reached the server.
     deletes: AtomicUsize,
     /// When set, a `DELETE` is read and never answered.
@@ -489,6 +641,8 @@ impl FakeMcpHttp {
             gets: AtomicUsize::new(0),
             stall_tools_list: StdMutex::new(None),
             silent_discover: Default::default(),
+            echo_tools_list: Default::default(),
+            called: StdMutex::new(Vec::new()),
             deletes: AtomicUsize::new(0),
             stall_deletes: Default::default(),
             authorizations: StdMutex::new(Vec::new()),
@@ -618,6 +772,16 @@ impl FakeMcpHttp {
         self.state.silent_discover.store(silent, Ordering::SeqCst);
     }
 
+    /// Answer `tools/list` with a `400` echoing the request line and `Authorization` header.
+    pub(crate) fn set_echo_tools_list(&self, echo: bool) {
+        self.state.echo_tools_list.store(echo, Ordering::SeqCst);
+    }
+
+    /// The tool name of every `tools/call` that reached the server so far, in order.
+    pub(crate) fn called_tools(&self) -> Vec<String> {
+        self.state.called.lock().expect("fake MCP lock").clone()
+    }
+
     /// How many session `DELETE`s reached the server.
     pub(crate) fn deletes(&self) -> usize {
         self.state.deletes.load(Ordering::SeqCst)
@@ -696,8 +860,29 @@ impl FakeMcpHttp {
 }
 
 impl Drop for FakeMcpHttp {
+    /// Also fails the test if a `tools/call` carried a name with `__` that this fake does not
+    /// advertise — a model-facing `{server}__{tool}` name sent on the wire. (Other unadvertised
+    /// names are allowed: some tests call made-up tools on purpose.)
     fn drop(&mut self) {
         self.abort_all();
+        if thread::panicking() {
+            return;
+        }
+        let advertised: Vec<&str> = self
+            .state
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        let prefixed: Vec<String> = self
+            .called_tools()
+            .into_iter()
+            .filter(|name| name.contains("__") && !advertised.contains(&name.as_str()))
+            .collect();
+        assert!(
+            prefixed.is_empty(),
+            "the fake MCP server was sent prefixed names on the wire: {prefixed:?}"
+        );
     }
 }
 
@@ -765,7 +950,8 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
             break end + 4;
         }
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let raw_head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let head = raw_head.to_ascii_lowercase();
     let length = head
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
@@ -939,6 +1125,25 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
     }
     let id = body["id"].clone();
     let method = body["method"].as_str().unwrap_or("");
+    // What an echoing server writes back: the request line and the `Authorization` header as
+    // sent, plus the header percent-encoded.
+    let echo = {
+        let request_line = raw_head.lines().next().unwrap_or("");
+        let authorization = raw_head
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+            .map(|line| line["authorization:".len()..].trim().to_string())
+            .unwrap_or_default();
+        let encoded = authorization.replace(' ', "%20");
+        format!("bad request: {request_line} | authorization: {authorization} | {encoded}")
+    };
+    if matches!(method, "server/discover" | "initialize")
+        && *state.init_mode.lock().expect("fake MCP mode lock") == FakeInitMode::EchoJson
+    {
+        let body = serde_json::json!({ "error": echo }).to_string();
+        respond(&mut socket, "200 OK", "", Some("application/json"), &body).await;
+        return;
+    }
     match method {
         // What the rmcp 0.17 server answers a session-less request that is not `initialize`.
         "server/discover" => {
@@ -996,7 +1201,7 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
                     .await;
                     return;
                 }
-                FakeInitMode::Healthy => {}
+                FakeInitMode::Healthy | FakeInitMode::EchoJson => {}
             }
             let session = format!(
                 "fake-session-{}",
@@ -1050,6 +1255,13 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
     }
     if method == "tools/call" {
         state.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(name) = body["params"]["name"].as_str() {
+            state
+                .called
+                .lock()
+                .expect("fake MCP lock")
+                .push(name.to_string());
+        }
     }
     if !known {
         respond(
@@ -1076,6 +1288,16 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
                 Some(Some(keep_alive)) => hang_primed(&mut socket, &state, keep_alive).await,
                 _ => hang(&mut socket, &state).await,
             }
+        }
+        "tools/list" if state.echo_tools_list.load(Ordering::SeqCst) => {
+            respond(
+                &mut socket,
+                "400 Bad Request",
+                "",
+                Some("text/plain"),
+                &echo,
+            )
+            .await;
         }
         "tools/list" => {
             let result = serde_json::json!({
@@ -1529,9 +1751,7 @@ pub(crate) async fn app_state_with_provider(
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
 
     let state = AppState {
-        mcp: session.handle.clone(),
-        tools: Arc::new(Vec::new()),
-        instructions: Arc::new(None),
+        catalog: publish(&session.catalog),
         llm: llm_defaults(),
         prompts: Arc::new(prompt_bank()),
         http: Client::new(),
@@ -1540,16 +1760,14 @@ pub(crate) async fn app_state_with_provider(
         permissions_provider: provider,
         greetings: Arc::new(Mutex::new(Vec::new())),
         runtime: None,
-        insight_grants: InsightGrants::default(),
-        ss_chat_grants: crate::config::SsChatGrants::default(),
+        insight_grants: config.insight_grants.clone(),
+        ss_chat_grants: config.ss_chat_grants.clone(),
         report_template: Arc::new(String::new()),
         ss_report_template: Arc::new(String::new()),
-        ss_report_grants: crate::config::SsReportGrants::default(),
+        ss_report_grants: config.ss_report_grants.clone(),
         rate_limit: crate::config::RateLimitConfig::default(),
         authz: config.authz.expect("shipped config declares authz"),
-        report_grants: config
-            .report_grants
-            .expect("shipped config declares report grants"),
+        report_grants: config.report_grants,
     };
 
     (state, session)
@@ -1605,30 +1823,24 @@ pub(crate) async fn runtime_app_state_with_fixtures(
     let state = runtime_app_state_over_mcp(
         provider,
         llm_base_url,
-        session.handle.clone(),
+        session.catalog.clone(),
         Arc::new(NoopAuditSink),
     )
     .await;
     (state, session)
 }
 
-/// The fixture behind [`runtime_app_state_with_fixtures`], over a caller-supplied MCP handle and
-/// audit sink — e.g. a real HTTP handle onto a [`FakeMcpHttp`] and a [`CapturingAuditSink`], so a
-/// test can drive the real handlers against a failing upstream and read what audit received.
-///
-/// Tool discovery runs through `mcp`, so the upstream must answer `tools/list` when this is called.
+/// The fixture behind [`runtime_app_state_with_fixtures`], over a caller-supplied catalog and
+/// audit sink — e.g. [`stub_mcp_over`] a real HTTP handle onto a [`FakeMcpHttp`] and a
+/// [`CapturingAuditSink`], so a test can drive the real handlers against a failing upstream and
+/// read what audit received.
 pub(crate) async fn runtime_app_state_over_mcp(
     provider: Arc<dyn PermissionsProvider>,
     llm_base_url: impl Into<String>,
-    mcp: McpHandle,
+    catalog: Arc<ToolCatalog>,
     audit_sink: Arc<dyn crate::runtime::audit::AuditSink>,
 ) -> AppState {
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
-    let tools = Arc::new(
-        mcp.list_openrouter_tools()
-            .await
-            .expect("MCP tools should convert to OpenAI tools"),
-    );
     let refs = config.runtime.as_ref().expect("runtime refs should exist");
     let registry = BuiltinRegistry::default();
     let runtime_config = RuntimeConfig::load(refs, &registry).expect("runtime config should load");
@@ -1643,16 +1855,14 @@ pub(crate) async fn runtime_app_state_over_mcp(
         .expect("memory should build");
     let prompts = PromptBank::from_app_config(&config).expect("shipped prompts should load");
     AppState {
-        mcp,
-        tools,
-        instructions: Arc::new(None),
+        catalog: publish(&catalog),
         llm: llm_defaults_with_base_url(llm_base_url),
         prompts: Arc::new(prompts),
         http: Client::new(),
         auth_token: Arc::new(TEST_TOKEN.to_string()),
         actor_key_pepper: Arc::new(b"test-actor-key-pepper-0123456789".to_vec()),
         permissions_provider: provider,
-        ss_chat_grants: crate::config::SsChatGrants::default(),
+        ss_chat_grants: config.ss_chat_grants.clone(),
         greetings: Arc::new(Mutex::new(Vec::new())),
         runtime: Some(Arc::new(AppRuntime {
             enabled: true,
@@ -1670,10 +1880,13 @@ pub(crate) async fn runtime_app_state_over_mcp(
         ss_report_grants: config.ss_report_grants.clone(),
         rate_limit: config.rate_limit.clone(),
         authz: config.authz.expect("shipped config declares authz"),
-        report_grants: config
-            .report_grants
-            .expect("shipped config declares report grants"),
+        report_grants: config.report_grants,
     }
+}
+
+/// `catalog` published as `AppState` holds it (the sender is dropped: a receiver keeps the value).
+pub(crate) fn publish(catalog: &Arc<ToolCatalog>) -> crate::tool_catalog::CatalogReceiver {
+    tokio::sync::watch::channel(catalog.clone()).1
 }
 
 /// A local streaming `chat/completions` endpoint for tests of the real async-openai adapter.

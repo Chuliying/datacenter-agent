@@ -36,14 +36,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use async_openai::types::chat::ChatCompletionTool;
 use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::config::McpConfig;
-use crate::mcp_client::{error_chain, log_detail, ErrorRef, McpClient, McpHandle};
+use crate::mcp_client::{
+    connect_log_detail, log_detail, ErrorRef, ListToolsError, ListedTool, McpClient, McpHandle,
+};
 use crate::mcp_topology::{BearerToken, ServerName, Topology};
 
 /// One server the fleet connected: its name, its session, the tools it listed and its handshake
@@ -51,8 +52,8 @@ use crate::mcp_topology::{BearerToken, ServerName, Topology};
 pub struct ConnectedServer {
     name: ServerName,
     client: McpClient,
-    tools: Arc<Vec<ChatCompletionTool>>,
-    instructions: Arc<Option<String>>,
+    tools: Vec<ListedTool>,
+    instructions: Option<String>,
 }
 
 impl ConnectedServer {
@@ -61,19 +62,20 @@ impl ConnectedServer {
         &self.name
     }
 
-    /// A call handle onto the server's session.
-    pub fn handle(&self) -> McpHandle {
+    /// A call handle onto the server's session (the catalog routes through it).
+    pub(crate) fn handle(&self) -> McpHandle {
         self.client.handle()
     }
 
-    /// The tools the server listed at start.
-    pub fn tools(&self) -> &Arc<Vec<ChatCompletionTool>> {
+    /// The tools the server listed at start, by its own names, unchecked (the
+    /// [`ToolCatalog`](crate::tool_catalog::ToolCatalog) admits them).
+    pub(crate) fn tools(&self) -> &[ListedTool] {
         &self.tools
     }
 
     /// The server's handshake `instructions`, if it sent any.
-    pub fn instructions(&self) -> &Arc<Option<String>> {
-        &self.instructions
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
     }
 }
 
@@ -102,7 +104,7 @@ impl FleetStage {
 }
 
 /// Why [`McpFleet::start`] failed. Names servers by config name only; the failure detail is in
-/// the log under the error ref, with URLs and the server's token redacted.
+/// the log under the error ref (see [`failure_detail`] for what it may contain).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FleetError {
     /// These servers had not finished their handshake and `tools/list` at the deadline.
@@ -150,8 +152,16 @@ impl fmt::Display for FleetError {
 
 impl std::error::Error for FleetError {}
 
-/// One server's start outcome: its listed tools and instructions, or the failed step and error.
-type Started = Result<(Vec<ChatCompletionTool>, Option<String>), (FleetStage, anyhow::Error)>;
+/// Why one server's start failed.
+enum StartFailure {
+    /// The HTTP client or the handshake; the error is not logged yet.
+    Connect(anyhow::Error),
+    /// `tools/list`; already logged by `mcp_client` under its ref.
+    ListTools(ListToolsError),
+}
+
+/// One server's start outcome: its listed tools and instructions, or why it failed.
+type Started = Result<(Vec<ListedTool>, Option<String>), StartFailure>;
 
 impl McpFleet {
     /// Connect every server of `topology` and list its tools, concurrently, under the one
@@ -190,7 +200,7 @@ impl McpFleet {
         // `tools/list` is still in flight when start gives up.
         let sessions: Vec<Mutex<Option<McpClient>>> =
             entries.iter().map(|_| Mutex::new(None)).collect();
-        let mut listed: Vec<Option<(Vec<ChatCompletionTool>, Option<String>)>> =
+        let mut listed: Vec<Option<(Vec<ListedTool>, Option<String>)>> =
             entries.iter().map(|_| None).collect();
         let mut pending: BTreeSet<usize> = (0..entries.len()).collect();
 
@@ -200,14 +210,14 @@ impl McpFleet {
                     let (connect, sessions) = (&connect, &sessions);
                     async move {
                         let started: Started = async {
-                            let client = connect(i).await.map_err(|e| (FleetStage::Connect, e))?;
+                            let client = connect(i).await.map_err(StartFailure::Connect)?;
                             let handle = client.handle();
                             let instructions = client.server_instructions();
                             *lock(&sessions[i]) = Some(client);
                             let tools = handle
                                 .list_tools_unbounded()
                                 .await
-                                .map_err(|e| (FleetStage::ListTools, e))?;
+                                .map_err(StartFailure::ListTools)?;
                             Ok((tools, instructions))
                         }
                         .await;
@@ -222,9 +232,24 @@ impl McpFleet {
                         pending.remove(&i);
                         listed[i] = Some(started);
                     }
-                    Ok(Some((i, Err((stage, err))))) => {
+                    Ok(Some((i, Err(StartFailure::Connect(err))))) => {
                         let (server, token) = &entries[i];
-                        break Some(log_failure(server, token.as_ref(), stage, &err));
+                        let detail = connect_log_detail(&err);
+                        break Some(log_failure(
+                            server,
+                            FleetStage::Connect,
+                            ErrorRef::generate(),
+                            &failure_detail(&detail, token.as_ref()),
+                        ));
+                    }
+                    Ok(Some((i, Err(StartFailure::ListTools(err))))) => {
+                        let (server, token) = &entries[i];
+                        break Some(log_failure(
+                            server,
+                            FleetStage::ListTools,
+                            err.ref_id().clone(),
+                            &failure_detail(err.detail(), token.as_ref()),
+                        ));
                     }
                     Err(_elapsed) => {
                         break Some(FleetError::NotReady {
@@ -256,8 +281,8 @@ impl McpFleet {
                 ConnectedServer {
                     name,
                     client,
-                    tools: Arc::new(tools),
-                    instructions: Arc::new(instructions),
+                    tools,
+                    instructions,
                 }
             })
             .collect();
@@ -304,24 +329,48 @@ async fn close_all(sessions: Vec<(ServerName, McpClient)>, bound: Duration) {
     .await;
 }
 
-/// Log a server's start failure once, under a fresh ref — URLs redacted by [`log_detail`], the
-/// server's own token replaced before that — and return the error naming it.
+/// What a start failure logs. Two layers: `detail` is already built through the allow-list a
+/// `tools/call` failure uses ([`connect_log_detail`], or the `tools/list` error's own detail), so
+/// no text the server wrote is in it — no echoed path, query or header, and none of rmcp's or
+/// reqwest's type names; then the server's own token, raw or percent-encoded, is replaced in
+/// case anything left carries it. [`log_detail`] (at the log line) redacts `scheme://…` URLs and
+/// escapes control characters. Not covered: a token that only part of is present (a cut
+/// preview) — which is why the allow-list, not this replace, is what keeps server text out.
+fn failure_detail(detail: &str, token: Option<&BearerToken>) -> String {
+    let Some(token) = token else {
+        return detail.to_string();
+    };
+    let raw = token.expose_secret();
+    let encoded = percent_encode(raw);
+    detail
+        .replace(raw, "[redacted-token]")
+        .replace(&encoded, "[redacted-token]")
+}
+
+/// `text` with every byte outside RFC 3986's unreserved set percent-encoded (uppercase hex).
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Log a server's start failure once, under `ref_id`, and return the error naming it.
 fn log_failure(
     server: &ServerName,
-    token: Option<&BearerToken>,
     stage: FleetStage,
-    err: &anyhow::Error,
+    ref_id: ErrorRef,
+    detail: &str,
 ) -> FleetError {
-    let ref_id = ErrorRef::generate();
-    let mut detail = error_chain(err.as_ref());
-    if let Some(token) = token {
-        detail = detail.replace(token.expose_secret(), "[redacted-token]");
-    }
     tracing::error!(
         server = %server,
         stage = stage.as_str(),
         error_ref = %ref_id,
-        detail = %log_detail(&detail),
+        detail = %log_detail(detail),
         "MCP server failed to start"
     );
     FleetError::Failed {

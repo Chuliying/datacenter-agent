@@ -94,17 +94,18 @@ file = "prompt_guide/ss_charter_system.md"
 
 
 # ──── Insight pipeline tool grants ───
-# Which tools each /insight sub-agent exposes to its LLM, by wire name.
+# Which tools each /insight sub-agent exposes to its LLM.
 # Edit these to change grants WITHOUT recompiling.
 #
-#   * MCP tool names are resolved against the datacenter server's advertised set
-#     at boot — a typo (or a tool the server does not offer) fails boot loudly.
+#   * An MCP tool is named `<server>__<tool>`: a server declared under [mcp.servers]
+#     below, two underscores, the tool's name on that server. The prefix must be a
+#     declared server, and the tool must be one that server advertises at boot — a
+#     typo (or a tool the server does not offer) fails boot loudly.
 #   * "emit_chart" is a built-in, code-backed sink (not an MCP tool).
-#   * "*" is a shorthand for "every tool the MCP server advertises", handy while
-#     iterating; the explicit list below is the auditable production form.
+#   * There is no wildcard: list every tool by name.
 #
-# Omitting this whole section defaults `fetcher` to ["*"] and `charter` to
-# ["emit_chart"].
+# This section is required (as are [ss_chat.grants], [report.grants] and
+# [ss_report.grants]): there is no default grant.
 
 [insight.grants]
 # The datacenter analytics tools the insight fetcher may call.
@@ -118,12 +119,12 @@ file = "prompt_guide/ss_charter_system.md"
 # permanent false deny for `member`, so the ceiling now matches [report.grants].fetcher.
 # `AuthzConfig::validate_intent_reachability` fails boot if this drifts again.
 fetcher = [
-    "bill_revenue",
-    "bill_charge",
-    "member_analysis",
-    "business_metrics",
-    "station_revenue_ranking",
-    "bill_member_analysis",
+    "datacenter__bill_revenue",
+    "datacenter__bill_charge",
+    "datacenter__member_analysis",
+    "datacenter__business_metrics",
+    "datacenter__station_revenue_ranking",
+    "datacenter__bill_member_analysis",
 ]
 charter = ["emit_chart"]
 
@@ -133,22 +134,19 @@ charter = ["emit_chart"]
 # pipeline (fetcher → analyst → charter → finalizer), but over the 星星電力 investor-platform
 # tools instead of the EV-charging ones, and with its own stage prompts (`ss_*_system`).
 #
-# The grant is deliberately an EXPLICIT list, not `"*"`: the MCP server advertises both the
-# EV-charging tools and the `ss_*` ones, so a wildcard here would hand the SS fetcher the
-# datacenter tools its prompt says nothing about. Names resolve exactly as `[insight.grants]`
-# does (boot-validated against the server's advertised set; `emit_chart` is the built-in sink).
-#
-# Omitting this whole section defaults `fetcher` to the six `ss_*` tools below and `charter`
-# to ["emit_chart"].
+# The datacenter MCP server advertises both the EV-charging tools and the `ss_*` ones, so this
+# list names only the `ss_*` ones. Names resolve exactly as `[insight.grants]` does
+# (`<server>__<tool>`, boot-checked against what the server advertises; `emit_chart` is the
+# built-in sink). Required; `fetcher` must not be empty.
 
 [ss_chat.grants]
 fetcher = [
-    "ss_sunshine_hours",
-    "ss_energy_storage",
-    "ss_power_wheeling",
-    "ss_power_pipeline",
-    "ss_btm_projects",
-    "ss_ftm_projects",
+    "datacenter__ss_sunshine_hours",
+    "datacenter__ss_energy_storage",
+    "datacenter__ss_power_wheeling",
+    "datacenter__ss_power_pipeline",
+    "datacenter__ss_btm_projects",
+    "datacenter__ss_ftm_projects",
 ]
 charter = ["emit_chart"]
 
@@ -158,9 +156,8 @@ charter = ["emit_chart"]
 # report by injecting the composer's structured data into this template — the LLM never writes
 # HTML. The template must contain the `__REPORT_DATA_JSON__` placeholder (checked at boot); its
 # design tokens (brand palette) are baked into the template's `:root` CSS block, so retuning the
-# brand is a template edit. Omitting this section defaults to `report_template/report.html`.
-#
-# The /report fetcher reuses the `[insight.grants].fetcher` tools above (the same broad snapshot).
+# brand is a template edit. Omitting `template` defaults to `report_template/report.html`;
+# [report.grants] below is required.
 
 [report]
 template = "report_template/report.html"
@@ -173,12 +170,12 @@ template = "report_template/report.html"
 # permissions, and a report with only some topics permitted degrades rather than refusing.
 [report.grants]
 fetcher = [
-    "bill_revenue",
-    "station_revenue_ranking",
-    "bill_charge",
-    "business_metrics",
-    "member_analysis",
-    "bill_member_analysis",
+    "datacenter__bill_revenue",
+    "datacenter__station_revenue_ranking",
+    "datacenter__bill_charge",
+    "datacenter__business_metrics",
+    "datacenter__member_analysis",
+    "datacenter__bill_member_analysis",
 ]
 
 
@@ -189,8 +186,8 @@ fetcher = [
 # report is section-shaped, one section per tool, because four of the six tools are current-stage
 # snapshots with no time axis), so one template could never read both.
 #
-# The template must contain the `__REPORT_DATA_JSON__` placeholder (checked at boot). Omitting this
-# section defaults to `report_template/ss_report.html` and the six `ss_*` tools below.
+# The template must contain the `__REPORT_DATA_JSON__` placeholder (checked at boot). Omitting
+# `template` defaults to `report_template/ss_report.html`; [ss_report.grants] below is required.
 
 [ss_report]
 template = "report_template/ss_report.html"
@@ -199,19 +196,18 @@ template = "report_template/ss_report.html"
 # `[report.grants]` is separate from `[insight.grants].fetcher`: a report may draw on the whole
 # tool set without widening what a chat turn reaches.
 #
-# An EXPLICIT list, never `"*"` — the MCP server advertises the starcharger tools alongside these,
-# so a wildcard would hand the SS fetcher six EV-charging tools its prompt and template know
-# nothing about. It is a ceiling, not a guarantee: per-request narrowing intersects it with the
+# The MCP server advertises the starcharger tools alongside these, so the list names only the
+# six `ss_*` ones its prompt and template know about. It is a ceiling, not a guarantee: per-request narrowing intersects it with the
 # caller's Falcon permissions, and a report covering only some business lines degrades (the
 # unfetched sections are simply absent from the rendered report) rather than refusing.
 [ss_report.grants]
 fetcher = [
-    "ss_sunshine_hours",
-    "ss_energy_storage",
-    "ss_power_wheeling",
-    "ss_power_pipeline",
-    "ss_btm_projects",
-    "ss_ftm_projects",
+    "datacenter__ss_sunshine_hours",
+    "datacenter__ss_energy_storage",
+    "datacenter__ss_power_wheeling",
+    "datacenter__ss_power_pipeline",
+    "datacenter__ss_btm_projects",
+    "datacenter__ss_ftm_projects",
 ]
 
 
@@ -241,14 +237,14 @@ ss_chat_permissions = [
     "hdrenewables:elecsvc:startrade-power:bizdev",
 ]
 
-# Falcon permission code -> the MCP data tools it unlocks.
+# Falcon permission code -> the MCP data tools it unlocks (`<server>__<tool>` names).
 [authz.permission_tools]
 # 財務
-"hdrenewables:elecsvc:starcharger:finance" = ["bill_revenue", "station_revenue_ranking"]  # CONFIRM? station_revenue_ranking
+"hdrenewables:elecsvc:starcharger:finance" = ["datacenter__bill_revenue", "datacenter__station_revenue_ranking"]  # CONFIRM? station_revenue_ranking
 # 營運績效
-"hdrenewables:elecsvc:starcharger:opperf" = ["bill_charge", "business_metrics"]           # CONFIRM? business_metrics
+"hdrenewables:elecsvc:starcharger:opperf" = ["datacenter__bill_charge", "datacenter__business_metrics"]           # CONFIRM? business_metrics
 # 業務發展
-"hdrenewables:elecsvc:starcharger:bizdev" = ["member_analysis", "bill_member_analysis"]
+"hdrenewables:elecsvc:starcharger:bizdev" = ["datacenter__member_analysis", "datacenter__bill_member_analysis"]
 # 工程專案 — no MCP endpoint serves engineering-project data yet, so this permission
 # unlocks nothing. Deliberately present rather than omitted: an absent row and an
 # empty row must not be confused.
@@ -260,26 +256,26 @@ ss_chat_permissions = [
 # Low confidence or unrecognised: no tools, so it always lands on the refusal branch,
 # matching the existing "don't answer when unsure" behavior.
 unknown = []
-revenue = ["bill_revenue", "station_revenue_ranking"]
-charging = ["bill_charge", "business_metrics"]
-member = ["member_analysis", "bill_member_analysis"]
+revenue = ["datacenter__bill_revenue", "datacenter__station_revenue_ranking"]
+charging = ["datacenter__bill_charge", "datacenter__business_metrics"]
+member = ["datacenter__member_analysis", "datacenter__bill_member_analysis"]
 # Site-build: `business_metrics` carries the network-scale series (total / running stations,
 # total piles, new stations and piles per period), which is exactly what a 站點建置 question
 # asks for. Until 2026-09-14 this row was empty (FU-003: "no engineering-project endpoint
 # yet"), so every 站點建置 question — even from an admin — hit `authz.insufficient` while the
 # greeting still advertised the topic. CONFIRM? domain owner: keep on `business_metrics`
 # (opperf permission) or add an engineering-project tool when one exists.
-site-build = ["business_metrics"]
+site-build = ["datacenter__business_metrics"]
 # A full report spans every topic. Its gate is the one exception to the strict rule:
 # a non-empty intersection is enough, and the report degrades to the permitted topics
 # rather than refusing outright.
 report = [
-    "bill_revenue",
-    "station_revenue_ranking",
-    "bill_charge",
-    "business_metrics",
-    "member_analysis",
-    "bill_member_analysis",
+    "datacenter__bill_revenue",
+    "datacenter__station_revenue_ranking",
+    "datacenter__bill_charge",
+    "datacenter__business_metrics",
+    "datacenter__member_analysis",
+    "datacenter__bill_member_analysis",
 ]
 
 
@@ -364,8 +360,8 @@ tool_call_timeout_ms = 60000
 # token sent as `Authorization: Bearer …` to that server only (must end in _MCP_TOKEN).
 # A declared variable must be set; any non-blank *_MCP_URL / *_MCP_TOKEN variable that no
 # table declares stops the boot. An environment without one of the servers uses its own
-# config file (`--config`), not a missing variable. Until multi-server routing exists, boot
-# accepts exactly one table.
+# config file (`--config`), not a missing variable. A tool of server <name> is offered to the
+# model as `<name>__<tool>`, which is the name every grant above uses.
 [mcp.servers.datacenter]
 url_env = "DATACENTER_MCP_URL"
 

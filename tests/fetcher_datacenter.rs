@@ -34,7 +34,8 @@
 //! Optional:
 //!
 //! - `OPENROUTER_BASE_URL` — defaults to `https://openrouter.ai/api/v1`
-//! - `FETCHER_TOOL` — the MCP tool the fetcher is granted (default `bill_revenue`)
+//! - `FETCHER_TOOL` — the `datacenter` server's own name of the tool the fetcher is granted
+//!   (default `bill_revenue`; the catalog name is `datacenter__<it>`)
 //! - `FETCHER_PROMPT` — the user request (default asks for recent revenue)
 
 use std::sync::Arc;
@@ -48,8 +49,9 @@ use datacenter_agent::agent::payload::{
     AgentPayload, ArtifactKey, InitialPrompt, LlmCapability, PayloadKind, Tool,
 };
 use datacenter_agent::agent::tools::{McpTool, ToolId};
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::boot::start_mcp;
+use datacenter_agent::config::AppConfig;
+use datacenter_agent::mcp_topology::EnvView;
 
 /// Read a required env var, failing with a message that names what to set.
 fn require_env(key: &str) -> String {
@@ -65,7 +67,7 @@ fn require_env(key: &str) -> String {
 async fn fetcher_fetches_real_data_from_the_datacenter() {
     let _ = dotenvy::dotenv();
 
-    let mcp_url = require_env("DATACENTER_MCP_URL");
+    require_env("DATACENTER_MCP_URL");
     let api_key = require_env("OPENROUTER_API_KEY");
     let model = require_env("OPENROUTER_MODEL");
     let base_url = std::env::var("OPENROUTER_BASE_URL")
@@ -74,34 +76,20 @@ async fn fetcher_fetches_real_data_from_the_datacenter() {
     let prompt = std::env::var("FETCHER_PROMPT")
         .unwrap_or_else(|_| "Fetch the most recent available revenue figures.".into());
 
-    // ── connect to the datacenter MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; the tool comes from its catalog ──
+    let app_config = AppConfig::load("config/config.toml").expect("load config/config.toml");
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .expect("list MCP tools");
-    let names: Vec<&str> = discovered
-        .iter()
-        .map(|t| t.function.name.as_str())
-        .collect();
-    eprintln!("discovered {} MCP tools: {names:?}", discovered.len());
-
-    // Pick the tool the fetcher is granted; its real schema drives the advertised parameters.
-    let tool_def = discovered
-        .iter()
-        .find(|t| t.function.name == fetcher_tool)
-        .unwrap_or_else(|| {
-            panic!("tool `{fetcher_tool}` not advertised by the server; available: {names:?} — set FETCHER_TOOL")
-        });
-    let parameters = tool_def
-        .function
-        .parameters
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
-    let description = tool_def.function.description.clone().unwrap_or_default();
+        .unwrap_or_else(|e| panic!("start MCP: {e}"));
+    let names = booted.catalog.tool_names();
+    eprintln!("discovered {} MCP tools: {names:?}", names.len());
+    let catalog_name = format!("datacenter__{fetcher_tool}");
+    let tool_def = booted.catalog.mcp_tool(&catalog_name).unwrap_or_else(|| {
+        panic!("`{catalog_name}` is not in the tool catalog; available: {names:?}")
+    });
+    let parameters = tool_def.parameters().clone();
+    let description = tool_def.description().to_string();
+    let (handle, _) = booted.catalog.route(&catalog_name).expect("routed");
 
     // ── build the fetcher: a ConfiguredAgent with a real LLM + one real MCP data tool ──
     let resolved = ResolvedLlm {
@@ -119,8 +107,8 @@ async fn fetcher_fetches_real_data_from_the_datacenter() {
     let llm: Arc<dyn LlmCapability> =
         Arc::new(OpenAiLlm::from_resolved(&resolved).expect("build OpenAiLlm"));
 
-    // The advertised name is the canonical ToolId string (`bill_revenue`); `fetcher_tool` is
-    // the raw MCP name actually sent to the server (they coincide by default).
+    // The advertised name is the canonical ToolId string (`datacenter__bill_revenue`);
+    // `fetcher_tool` is the server's own (wire) name, the only one sent to it.
     let mcp_tool: Box<dyn Tool> = Box::new(McpTool::new(
         handle,
         ToolId::BillRevenue,
@@ -155,7 +143,7 @@ async fn fetcher_fetches_real_data_from_the_datacenter() {
         .await
         .expect("fetcher run should succeed");
 
-    let _ = client.shutdown().await;
+    booted.fleet.shutdown().await;
 
     // ── assert it produced the fetcher.records artifact ──
     match out {

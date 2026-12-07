@@ -2,8 +2,9 @@
 //!
 //! `POST /insight`, `/insight/stream`, `/report` and `/report/stream` were retired. AC-001 asks
 //! for an HTTP-level check that those paths answer `404` regardless of the `Authorization` header.
-//! That needs a served router, and serving one needs a full [`AppState`] — whose `mcp` field is an
-//! `McpHandle` wrapping a private `Peer<RoleClient>` that only `McpClient::connect_http` produces.
+//! That needs a served router, and serving one needs a full [`AppState`] — whose tool catalog
+//! holds `McpHandle`s wrapping a private `Peer<RoleClient>` that only a connected `McpClient`
+//! produces.
 //! So an HTTP-level assertion requires either a live MCP server or an in-memory rmcp server behind
 //! a dev-dependency on rmcp's `server` feature (this crate depends on rmcp as a client only).
 //!

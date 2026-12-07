@@ -12,31 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The MCP half of boot, shared by the server binary and the eval CLI: config → topology →
-//! fleet → the pieces [`AppState`](crate::appstate::AppState) takes.
+//! The MCP half of boot, shared by the server binary and the eval CLI: config → static grant
+//! check → topology → fleet → [`ToolCatalog`] → the advertised-grant check.
 //!
 //! It takes the whole [`AppConfig`], not an `McpConfig`, so a caller cannot hand the fleet a
 //! policy other than the loaded `[mcp]` table.
 
-use std::sync::Arc;
-
-use async_openai::types::chat::ChatCompletionTool;
-
 use crate::config::AppConfig;
-use crate::mcp_client::McpHandle;
 use crate::mcp_fleet::{FleetError, McpFleet};
 use crate::mcp_topology::{EnvView, ServerName, Topology, TopologyError};
+use crate::tool_catalog::{check_grants, check_grants_advertised, GrantError, ToolCatalog};
 
-/// The started fleet, plus the one server's pieces `AppState` takes until T06.
+/// The started fleet and the catalog built from it.
 pub struct BootedMcp {
     /// Every connected server; shut it down when serving ends.
     pub fleet: McpFleet,
-    /// The one server's call handle.
-    pub mcp: McpHandle,
-    /// The one server's tools.
-    pub tools: Arc<Vec<ChatCompletionTool>>,
-    /// The one server's handshake instructions.
-    pub instructions: Arc<Option<String>>,
+    /// The tool catalog of every connected server; publish it
+    /// ([`ToolCatalog::publish`]) for [`AppState`](crate::appstate::AppState).
+    pub catalog: ToolCatalog,
 }
 
 impl BootedMcp {
@@ -49,45 +42,37 @@ impl BootedMcp {
 /// Why the MCP half of boot failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
+    /// A grant cannot work: the static check, before anything connects, or a granted tool its
+    /// server did not advertise.
+    #[error(transparent)]
+    Grants(#[from] GrantError),
     /// The declared topology is unusable (config or environment).
     #[error(transparent)]
     Topology(#[from] TopologyError),
-    /// TEMPORARY(T06): more than one server is declared.
-    #[error(
-        "config_error: [mcp.servers] declares {0} servers, but multi-server routing is not available yet — declare exactly one"
-    )]
-    MultipleServers(usize),
     /// A server failed to start, or not every server was ready by the deadline.
     #[error(transparent)]
     Fleet(#[from] FleetError),
 }
 
-/// Resolve `app_config`'s `[mcp.servers]` against `env` and start the fleet under its `[mcp]`
-/// policy.
+/// Check `app_config`'s grants ([`check_grants`], no network), resolve its `[mcp.servers]`
+/// against `env`, start the fleet under its `[mcp]` policy, build the [`ToolCatalog`], and check
+/// that every granted tool was advertised ([`check_grants_advertised`]).
 ///
 /// # Errors
 ///
-/// [`BootError`]; on a fleet failure every session that opened is already closed.
+/// [`BootError`]; when the fleet failed or a granted tool was not advertised, every session that
+/// opened is already closed.
 pub async fn start_mcp(app_config: &AppConfig, env: &EnvView) -> Result<BootedMcp, BootError> {
+    check_grants(app_config)?;
     let topology = Topology::resolve(&app_config.mcp, env)?;
-    // TEMPORARY(T06): the rest of the app consumes one server (one handle, one tool list, one
-    // instructions string) until the tool catalog routes by server. T06 deletes this check.
-    if topology.servers().len() > 1 {
-        return Err(BootError::MultipleServers(topology.servers().len()));
-    }
     let fleet = McpFleet::start(&topology, &app_config.mcp).await?;
-    let server = &fleet.servers()[0];
-    let (mcp, tools, instructions) = (
-        server.handle(),
-        server.tools().clone(),
-        server.instructions().clone(),
-    );
-    Ok(BootedMcp {
-        fleet,
-        mcp,
-        tools,
-        instructions,
-    })
+    let catalog = ToolCatalog::from_fleet(&fleet);
+    // Until T08 a granted tool its server did not advertise aborts boot; this is the one place.
+    if let Err(err) = check_grants_advertised(app_config, &catalog) {
+        fleet.shutdown().await;
+        return Err(err.into());
+    }
+    Ok(BootedMcp { fleet, catalog })
 }
 
 #[cfg(test)]
@@ -97,8 +82,8 @@ mod tests {
     use super::*;
     use crate::config::McpServerConfig;
     use crate::mcp_client::ToolFailureKind;
-    use crate::mcp_error_taint::{guarded, DATA_TOOLS};
-    use crate::test_support::{FakeMcpHttp, FakeMcpMode, FakeMcpUrlShape};
+    use crate::mcp_error_taint::guarded;
+    use crate::test_support::{FakeMcpHttp, FakeMcpMode, FakeMcpUrlShape, SHIPPED_TOOLS};
 
     /// The shipped config with a short `[mcp].tool_call_timeout_ms` and `servers` declared.
     fn app_config(timeout_ms: u64, servers: &[(&str, &str)]) -> AppConfig {
@@ -128,7 +113,7 @@ mod tests {
     async fn the_configured_call_timeout_reaches_the_fleet_deadline_and_every_handle() {
         guarded(async {
             let timeout = Duration::from_millis(400);
-            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
             let env = EnvView::from_pairs([("DATACENTER_MCP_URL", fake.url.clone())]);
             let config = app_config(400, &[("datacenter", "DATACENTER_MCP_URL")]);
 
@@ -136,12 +121,16 @@ mod tests {
                 .await
                 .expect("boot within the guard")
                 .expect("boots");
-            assert_eq!(booted.tools.len(), DATA_TOOLS.len());
+            assert_eq!(booted.catalog.tool_names().len(), SHIPPED_TOOLS.len());
             fake.set_mode(FakeMcpMode::Hang);
+            let (handle, wire) = booted
+                .catalog
+                .route("datacenter__bill_revenue")
+                .expect("routed");
             let started = Instant::now();
             let failed = tokio::time::timeout(
                 Duration::from_secs(10),
-                booted.mcp.call_tool_text("bill_revenue", Default::default()),
+                handle.call_tool_text(wire, Default::default()),
             )
             .await
             .expect("the call ends within the guard")
@@ -167,27 +156,86 @@ mod tests {
         .await;
     }
 
-    /// Item 5: boot rejects two declared servers with a config error, before connecting anything.
+    /// Two declared servers boot into one catalog, and a model-facing name reaches its own server
+    /// by the upstream's wire name: `eng__bill_revenue` and `eng__x__y` (the first `__` splits)
+    /// are called on `eng` as `bill_revenue` and `x__y`; `datacenter` sees neither. Routing by
+    /// the prefixed name, or to the wrong server, fails the `called_tools` assertions (and the
+    /// fake's own check for a prefixed name on the wire).
     #[tokio::test]
-    async fn boot_rejects_more_than_one_server_until_multi_server_routing_exists() {
-        let config = app_config(
-            400,
-            &[("datacenter", "DATACENTER_MCP_URL"), ("eng", "ENG_MCP_URL")],
-        );
-        // Unroutable addresses: nothing may be dialled.
-        let env = EnvView::from_pairs([
-            ("DATACENTER_MCP_URL", "http://192.0.2.1:9/mcp"),
-            ("ENG_MCP_URL", "http://192.0.2.2:9/mcp"),
-        ]);
-        let err = tokio::time::timeout(Duration::from_secs(1), start_mcp(&config, &env))
+    async fn two_servers_boot_into_one_catalog_and_each_name_reaches_its_own_server() {
+        guarded(async {
+            let datacenter = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
+            let eng = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["bill_revenue", "x__y"]).await;
+            let env = EnvView::from_pairs([
+                ("DATACENTER_MCP_URL", datacenter.url.clone()),
+                ("ENG_MCP_URL", eng.url.clone()),
+            ]);
+            let config = app_config(
+                2_000,
+                &[("datacenter", "DATACENTER_MCP_URL"), ("eng", "ENG_MCP_URL")],
+            );
+            let booted = start_mcp(&config, &env).await.expect("boots");
+            let names = booted.catalog.tool_names();
+            for name in ["datacenter__bill_revenue", "eng__bill_revenue", "eng__x__y"] {
+                assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+            }
+            for name in ["eng__bill_revenue", "eng__x__y"] {
+                let (handle, wire) = booted.catalog.route(name).expect("routed");
+                handle
+                    .call_tool_text(wire, Default::default())
+                    .await
+                    .expect("called");
+            }
+            assert_eq!(eng.called_tools(), vec!["bill_revenue", "x__y"]);
+            assert!(datacenter.called_tools().is_empty());
+            booted.fleet.shutdown().await;
+        })
+        .await;
+    }
+
+    /// A granted tool its server did not advertise aborts boot, naming the server and the tool,
+    /// and the session that opened is closed (the server saw its `DELETE`).
+    #[tokio::test]
+    async fn a_granted_tool_the_server_did_not_advertise_aborts_boot() {
+        guarded(async {
+            let advertised: Vec<&str> = SHIPPED_TOOLS
+                .iter()
+                .copied()
+                .filter(|tool| *tool != "ss_ftm_projects")
+                .collect();
+            let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &advertised).await;
+            let env = EnvView::from_pairs([("DATACENTER_MCP_URL", fake.url.clone())]);
+            let config = app_config(2_000, &[("datacenter", "DATACENTER_MCP_URL")]);
+            let err = start_mcp(&config, &env).await.err().expect("boot aborts");
+            assert!(
+                matches!(&err, BootError::Grants(GrantError::NotAdvertised { server, name, .. })
+                    if server == "datacenter" && name == "datacenter__ss_ftm_projects"),
+                "{err}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.contains("datacenter") && text.contains("ss_ftm_projects"),
+                "{text}"
+            );
+            assert_eq!(fake.deletes(), 1, "the opened session is closed");
+        })
+        .await;
+    }
+
+    /// The static grant check runs before anything resolves or connects: a wildcard grant with no
+    /// URL in the environment is a grant error, not an unset-URL topology error.
+    #[tokio::test]
+    async fn the_static_grant_check_runs_before_the_topology_or_any_connect() {
+        let mut config = app_config(400, &[("datacenter", "DATACENTER_MCP_URL")]);
+        config.insight_grants.fetcher.push("datacenter__*".into());
+        let err = start_mcp(&config, &EnvView::default())
             .await
-            .expect("rejected without connecting")
             .err()
-            .expect("two servers are rejected");
-        assert!(matches!(err, BootError::MultipleServers(2)), "{err}");
-        assert!(err
-            .to_string()
-            .contains("multi-server routing is not available yet"));
+            .expect("rejected");
+        assert!(
+            matches!(err, BootError::Grants(GrantError::Wildcard { .. })),
+            "{err}"
+        );
     }
 
     /// A topology error reaches the caller as such (D2 through the boot path).

@@ -127,7 +127,7 @@ async fn a_forgotten_session_is_re_established_and_the_next_call_succeeds() {
     .await
 }
 
-/// `tools/list` (`list_openrouter_tools`) recovers the same way.
+/// `tools/list` (`list_tools_unbounded`) recovers the same way.
 #[tokio::test]
 async fn tools_list_recovers_after_a_forgotten_session_too() {
     guarded(async {
@@ -136,7 +136,7 @@ async fn tools_list_recovers_after_a_forgotten_session_too() {
         let handle = client.handle();
         fake.forget_sessions();
         let tools = handle
-            .list_openrouter_tools()
+            .list_tools_unbounded()
             .await
             .expect("tools/list after the server forgot the session");
         assert_eq!(tools.len(), DATA_TOOLS.len());

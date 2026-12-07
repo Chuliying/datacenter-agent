@@ -37,9 +37,7 @@ use crate::agent::wiring::{build_greeting_pipeline, greeting_pipeline_id};
 /// model message is the `Final` answer. Buffered: greetings are collected at boot, not streamed.
 pub async fn build_one_greeting(state: &AppState) -> Result<String> {
     let orchestrator = build_greeting_pipeline(
-        state.mcp.clone(),
-        &state.tools,
-        state.instructions.as_deref(),
+        &state.tool_catalog(),
         &state.insight_grants.fetcher,
         &state.prompts.greeting_fetcher_system,
         &state.prompts.greeting_analyst_system,

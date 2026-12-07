@@ -255,16 +255,11 @@ pub(crate) async fn run_response_live_with(
         BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
         config => RuntimeError::Config(config.to_string()),
     })?;
+    let fleet = mcp.fleet;
+    let (_catalog_tx, catalog_rx) = mcp.catalog.publish();
     let result = async {
-        let state = AppState::without_identity(
-            app_config,
-            mcp.mcp.clone(),
-            mcp.tools.clone(),
-            mcp.instructions.clone(),
-            llm,
-            Arc::new(prompts),
-        )
-        .map_err(|err| RuntimeError::Config(format!("{err:#}")))?;
+        let state = AppState::without_identity(app_config, catalog_rx, llm, Arc::new(prompts))
+            .map_err(|err| RuntimeError::Config(format!("{err:#}")))?;
         let identity = live_eval_identity(&state, permission_codes)?;
 
         let mut report = EvalReport {
@@ -321,7 +316,7 @@ pub(crate) async fn run_response_live_with(
         Ok(report)
     }
     .await;
-    mcp.fleet.shutdown().await;
+    fleet.shutdown().await;
     result
 }
 
@@ -447,7 +442,9 @@ fn read_sse_turn(body: &str) -> LiveTurn {
             _ => {}
         }
     }
-    if done && !resolved {
+    // A prelude refusal: the turn ended cleanly without resolving an intent. A failure before
+    // `intent.resolved` is a failure, not a refusal.
+    if done && !resolved && turn.failure.is_none() {
         turn.refused = true;
     }
     if !done && turn.failure.is_none() {
@@ -698,12 +695,16 @@ mod tests {
             .filter_map(|body| serde_json::from_str::<serde_json::Value>(body).ok())
             .flat_map(|body| body["tools"].as_array().cloned().unwrap_or_default())
             .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
-            .filter(|name| name != "emit_chart" && name != "emit_report")
+            .filter(|name| crate::tool_catalog::BuiltinTool::from_name(name).is_none())
             .collect()
     }
 
+    /// The model-facing names of the shipped server's `tools`.
     fn names(tools: &[&str]) -> BTreeSet<String> {
-        tools.iter().map(|tool| (*tool).to_string()).collect()
+        tools
+            .iter()
+            .map(|tool| format!("datacenter__{tool}"))
+            .collect()
     }
 
     /// Live mode is the production `/agent/stream` turn: the report pipeline's four stages run in
@@ -954,6 +955,18 @@ mod tests {
                 report.regressions
             );
             assert_eq!(report.fallbacks, 1);
+            // Both cases ran a pipeline: the totals are sums over the two cases. The scripted LLM
+            // reports 2 total tokens per call, so the token total is exact; a `-=` underflows, a
+            // `*=` or `=` leaves a total that is not the sum. Each case's latency is at least its
+            // own pipeline's loopback round trips, so the sum is non-zero (`*=` keeps it at 0).
+            assert!(llm.requests() > 2, "both cases called the LLM");
+            assert_eq!(report.tokens, 2 * llm.requests() as u64);
+            assert!(report.latency_ms > 0, "{}", report.latency_ms);
+            assert_eq!(
+                report.provenance.as_deref(),
+                Some("unit test live baseline"),
+                "the baseline's provenance reaches the report"
+            );
         })
         .await
     }
@@ -1014,12 +1027,10 @@ mod tests {
             let mcp = crate::test_support::stub_mcp_with_tools(tools).await;
             let llm = ScriptedChatCompletions::start();
             let app_config = AppConfig::load("config/config.toml").expect("loads");
-            let tools = Arc::new(mcp.handle.list_openrouter_tools().await.expect("listed"));
+            let catalog = crate::test_support::publish(&mcp.catalog);
             let state = AppState::without_identity(
                 &app_config,
-                mcp.handle.clone(),
-                tools,
-                Arc::new(None),
+                catalog,
                 llm_at(&llm.base_url),
                 Arc::new(PromptBank::from_app_config(&app_config).expect("prompts")),
             )
@@ -1150,6 +1161,27 @@ mod tests {
         assert!(!turn.refused);
         let empty = read_sse_turn("");
         assert!(empty.failure.is_some());
+        assert!(
+            !empty.refused,
+            "an empty body is a failure, not a refusal: {empty:?}"
+        );
+    }
+
+    /// T05 close-out D: an `error` frame before `intent.resolved` is a failure, never scored as a
+    /// refusal — with or without a `done` after it.
+    #[test]
+    fn an_error_before_the_intent_is_a_failure_not_a_refusal() {
+        let error =
+            serde_json::json!({"event": "error", "code": "server.internal", "data": "sealed"});
+        for body in [sse(std::slice::from_ref(&error)), sse(&[error, done()])] {
+            let turn = read_sse_turn(&body);
+            assert_eq!(
+                turn.failure.as_deref(),
+                Some("server.internal: sealed"),
+                "{body}"
+            );
+            assert!(!turn.refused, "{body}: {turn:?}");
+        }
     }
 
     fn temp_artifact(contents: &str) -> PathBuf {

@@ -57,9 +57,9 @@ use datacenter_agent::agent::pipeline::report_pipeline_id;
 use datacenter_agent::agent::report::ReportData;
 use datacenter_agent::agent::wiring::build_report_pipeline;
 use datacenter_agent::appstate::PromptBank;
+use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::mcp_topology::EnvView;
 
 fn require_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| {
@@ -127,7 +127,7 @@ fn chart_coverage(data: &ReportData) -> Vec<ChartCoverage> {
 async fn every_report_chart_gets_data_across_repeated_runs() {
     let _ = dotenvy::dotenv();
 
-    let mcp_url = require_env("DATACENTER_MCP_URL");
+    require_env("DATACENTER_MCP_URL");
     let api_key = require_env("OPENROUTER_API_KEY");
     let model = require_env("OPENROUTER_MODEL");
     let base_url = std::env::var("OPENROUTER_BASE_URL")
@@ -140,26 +140,17 @@ async fn every_report_chart_gets_data_across_repeated_runs() {
     let app_config = AppConfig::load("config/config.toml").expect("load config/config.toml");
     let prompts = PromptBank::from_app_config(&app_config).expect("resolve prompt bank");
     let template = Arc::new(app_config.report_template.clone());
-    let grant = app_config
-        .report_grants
-        .clone()
-        .expect("config.toml must define [report.grants]")
-        .fetcher;
+    let grant = app_config.report_grants.fetcher.clone();
     assert!(
         grant.len() > 1,
         "this harness is about multi-tool coverage; the grant has {} tool(s)",
         grant.len()
     );
 
-    // ── connect to the datacenter and discover the advertised tools ──
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; its catalog holds the tools ──
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .expect("list MCP tools");
+        .unwrap_or_else(|e| panic!("start MCP: {e}"));
 
     let resolved = ResolvedLlm {
         provider: Provider::OpenRouter,
@@ -183,9 +174,7 @@ async fn every_report_chart_gets_data_across_repeated_runs() {
         // Fully buffered (`sink: None`): this harness asserts on artifacts, not on the SSE frames,
         // which `streaming_datacenter` already covers.
         let orchestrator = build_report_pipeline(
-            handle.clone(),
-            &discovered,
-            None,
+            &booted.catalog,
             &prompts.fetcher_system,
             &prompts.report_analyst_system,
             &prompts.report_composer_system,

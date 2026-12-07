@@ -70,7 +70,8 @@ pub struct AgentTurnDeps<'a> {
     /// Authorization mappings supplied by the identity-protected HTTP host. Legacy runtime
     /// callers leave this unset, which preserves their existing memory behavior.
     pub authz: Option<&'a crate::config::AuthzConfig>,
-    /// MCP tool names advertised at boot.
+    /// The model-facing names of every tool in the request's catalog snapshot (the SS gate
+    /// intersects its grant with them).
     pub advertised_tools: &'a [String],
     /// Boot data ceiling for the insight fetcher.
     pub insight_grant: &'a [String],
@@ -394,7 +395,6 @@ fn memory_turn_is_allowed(
         &identity.permissions.codes,
         intent,
         report,
-        deps.advertised_tools,
         &[],
         &[],
     );
@@ -606,23 +606,19 @@ mod tests {
         let cfg = runtime_config();
         let app = AppConfig::load("config/config.toml").expect("app config should load");
         let authz = app.authz.clone().expect("shipped authz config should load");
-        let report_grant = app
-            .report_grants
-            .clone()
-            .expect("shipped config declares [report.grants]")
-            .fetcher;
+        let report_grant = app.report_grants.fetcher.clone();
         let insight_grant = app.insight_grants.fetcher.clone();
         let pipeline = InputPipeline::default();
         let policy = RuleAnswerPolicy::new(&cfg.thresholds.confidence);
         let audit_sink = Arc::new(CapturingAuditSink::default());
         let audit = AuditWriter::new(audit_sink, AuditFailurePolicy::FailClosed);
         let advertised: Vec<String> = [
-            "bill_revenue",
-            "station_revenue_ranking",
-            "bill_charge",
-            "business_metrics",
-            "member_analysis",
-            "bill_member_analysis",
+            "datacenter__bill_revenue",
+            "datacenter__station_revenue_ranking",
+            "datacenter__bill_charge",
+            "datacenter__business_metrics",
+            "datacenter__member_analysis",
+            "datacenter__bill_member_analysis",
         ]
         .into_iter()
         .map(str::to_string)
@@ -697,8 +693,11 @@ mod tests {
         let policy = RuleAnswerPolicy::new(&cfg.thresholds.confidence);
         let audit_sink = Arc::new(CapturingAuditSink::default());
         let audit = AuditWriter::new(audit_sink, AuditFailurePolicy::FailClosed);
-        let advertised = vec!["business_metrics".to_string()];
-        let ss_grant = vec!["ss_sunshine_hours".to_string()];
+        let advertised = vec![
+            "datacenter__business_metrics".to_string(),
+            "datacenter__ss_sunshine_hours".to_string(),
+        ];
+        let ss_grant = vec!["datacenter__ss_sunshine_hours".to_string()];
         let id = identity(123, &["hdrenewables:elecsvc:startrade-power:finance"]);
 
         let ss_deps = AgentTurnDeps {
@@ -759,17 +758,17 @@ mod tests {
         let pipeline = InputPipeline::default();
         let policy = RuleAnswerPolicy::new(&cfg.thresholds.confidence);
         let advertised = [
-            "bill_revenue",
-            "station_revenue_ranking",
-            "bill_charge",
-            "business_metrics",
-            "member_analysis",
-            "bill_member_analysis",
+            "datacenter__bill_revenue",
+            "datacenter__station_revenue_ranking",
+            "datacenter__bill_charge",
+            "datacenter__business_metrics",
+            "datacenter__member_analysis",
+            "datacenter__bill_member_analysis",
         ]
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-        let insight_grant = vec!["*".to_string()];
+        let insight_grant = advertised.clone();
         let report_grant = advertised.clone();
         let audit_sink = Arc::new(CapturingAuditSink::default());
         let audit = AuditWriter::new(audit_sink.clone(), AuditFailurePolicy::FailClosed);

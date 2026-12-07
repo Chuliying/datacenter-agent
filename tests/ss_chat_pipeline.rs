@@ -68,9 +68,9 @@ use datacenter_agent::agent::payload::{AgentPayload, InitialPrompt};
 use datacenter_agent::agent::pipeline::ss_chat_pipeline_id;
 use datacenter_agent::agent::wiring::build_ss_chat_pipeline;
 use datacenter_agent::appstate::PromptBank;
+use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::mcp_topology::EnvView;
 use tokio::sync::mpsc;
 
 /// The seven manager-level questions from `eomc-mcp/docs/ss_chatbot_agent_test.md`, in order.
@@ -175,7 +175,7 @@ fn summarize(ev: &AgentEvent) -> String {
 async fn ss_chat_pipeline_answers_the_manager_question_set() {
     let _ = dotenvy::dotenv();
 
-    let mcp_url = require_env("DATACENTER_MCP_URL");
+    require_env("DATACENTER_MCP_URL");
     let api_key = require_env("OPENROUTER_API_KEY");
     let model = require_env("OPENROUTER_MODEL");
     let base_url = std::env::var("OPENROUTER_BASE_URL")
@@ -186,16 +186,10 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
     let prompts = PromptBank::from_app_config(&app_config).expect("resolve prompt bank");
     let grants = &app_config.ss_chat_grants;
 
-    // ── connect to the MCP server and discover its tools ──
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; its catalog holds the tools ──
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .unwrap_or_else(|e| panic!("connect MCP at {mcp_url}: {e:#}"));
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .expect("list MCP tools");
-    let instructions = client.server_instructions();
+        .unwrap_or_else(|e| panic!("start MCP: {e}"));
 
     let resolved = ResolvedLlm {
         provider: Provider::OpenRouter,
@@ -221,9 +215,7 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
 
         // The production builder, with the production prompts + grant.
         let orchestrator = build_ss_chat_pipeline(
-            handle.clone(),
-            &discovered,
-            instructions.as_deref(),
+            &booted.catalog,
             &prompts.ss_fetcher_system,
             &prompts.ss_analyst_system,
             &prompts.ss_charter_system,
@@ -293,14 +285,16 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
         // `emit_chart` is the charter's built-in code-backed sink, not an MCP tool.
         for name in &tools_called {
             assert!(
-                name.starts_with("ss_") || name == "emit_chart",
+                name.starts_with("datacenter__ss_") || name == "emit_chart",
                 "{label}: the SS pipeline called non-SS tool `{name}` (called: {tools_called:?})"
             );
         }
         // Every question in the set is a data question, so at least one `ss_*` tool must have run
         // — otherwise the answer was written without touching the investor platform at all.
         assert!(
-            tools_called.iter().any(|name| name.starts_with("ss_")),
+            tools_called
+                .iter()
+                .any(|name| name.starts_with("datacenter__ss_")),
             "{label}: no ss_* tool was called; the answer cannot be grounded in real data \
              (called: {tools_called:?})"
         );
@@ -315,5 +309,5 @@ async fn ss_chat_pipeline_answers_the_manager_question_set() {
         );
     }
 
-    let _ = client.shutdown().await;
+    booted.fleet.shutdown().await;
 }

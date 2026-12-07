@@ -43,7 +43,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
 
 use datacenter_agent::agent::clock::{Clock, SystemClock};
@@ -52,9 +52,9 @@ use datacenter_agent::agent::pipeline::report_pipeline_id;
 use datacenter_agent::agent::report::ReportData;
 use datacenter_agent::agent::wiring::build_report_pipeline;
 use datacenter_agent::appstate::{LlmDefaults, PromptBank};
+use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::McpClient;
+use datacenter_agent::mcp_topology::EnvView;
 
 #[derive(Debug, Parser)]
 #[command(about = "Generate a real starcharger (EOMC) report and write it to an HTML file")]
@@ -89,25 +89,15 @@ async fn main() -> Result<()> {
         AppConfig::load(&args.config).with_context(|| format!("load {}", args.config.display()))?;
     let prompts = PromptBank::from_app_config(&app_config).context("resolve the prompt bank")?;
     let template = Arc::new(app_config.report_template.clone());
-    let grant = app_config
-        .report_grants
-        .clone()
-        .ok_or_else(|| anyhow!("config has no [report.grants] section"))?
-        .fetcher;
+    let grant = app_config.report_grants.fetcher.clone();
     let resolved = LlmDefaults::from_env()
         .context("resolve the LLM from the environment")?
         .resolved();
 
-    // ── connect to the datacenter and discover its tools ──
-    let mcp_url = std::env::var("DATACENTER_MCP_URL").context("env_error: DATACENTER_MCP_URL")?;
-    let client = McpClient::connect_http(&mcp_url, &McpConfig::default())
+    // ── start the MCP fleet exactly as the server does; its catalog holds the tools ──
+    let booted = start_mcp(&app_config, &EnvView::from_process())
         .await
-        .with_context(|| format!("connect MCP at {mcp_url}"))?;
-    let handle = client.handle();
-    let discovered = handle
-        .list_openrouter_tools()
-        .await
-        .context("list MCP tools")?;
+        .context("start MCP")?;
 
     std::fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("create {}", args.out_dir.display()))?;
@@ -124,9 +114,7 @@ async fn main() -> Result<()> {
 
         // `sink: None` — fully buffered. Streaming frames add nothing when the artifact is a file.
         let orchestrator = build_report_pipeline(
-            handle.clone(),
-            &discovered,
-            None,
+            &booted.catalog,
             &prompts.fetcher_system,
             &prompts.report_analyst_system,
             &prompts.report_composer_system,
@@ -196,6 +184,7 @@ async fn main() -> Result<()> {
         println!("  wrote {}", json_path.display());
     }
 
+    booted.fleet.shutdown().await;
     Ok(())
 }
 

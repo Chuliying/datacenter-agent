@@ -13,7 +13,9 @@
 // limitations under the License.
 
 //! Session recovery against the **real** datacenter-mcp server (`refactor-plan.md` B3/B19), on
-//! loopback, with one [`McpClient`] throughout:
+//! loopback, with one MCP session throughout — opened by `boot::start_mcp`, the server's own
+//! boot path (the shipped `config/config.toml`, `DATACENTER_MCP_URL` pointed at the loopback
+//! server), and reached through the tool catalog's route for `datacenter__bill_revenue`:
 //!
 //! 1. it lists the tools and calls one; the server is killed and started again on the same port
 //!    (a fresh process with no memory of the session); it lists and calls again;
@@ -45,8 +47,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use datacenter_agent::config::McpConfig;
-use datacenter_agent::mcp_client::{McpClient, McpHandle, ToolFailureKind};
+use datacenter_agent::boot::start_mcp;
+use datacenter_agent::config::AppConfig;
+use datacenter_agent::mcp_client::{McpHandle, ToolFailureKind};
+use datacenter_agent::mcp_topology::EnvView;
 
 /// A server process that is killed when dropped.
 struct Server(Child);
@@ -127,11 +131,11 @@ fn stop(mut server: Server, port: u16) -> Result<()> {
 }
 
 async fn exercise(handle: &McpHandle, label: &str) -> Result<()> {
-    let tools = handle
-        .list_openrouter_tools()
+    let tools = tokio::time::timeout(Duration::from_secs(60), handle.list_tools_unbounded())
         .await
+        .with_context(|| format!("{label}: tools/list did not finish within 60 s"))?
         .with_context(|| format!("{label}: tools/list"))?;
-    let names: Vec<String> = tools.iter().map(|t| t.function.name.clone()).collect();
+    let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
     println!("{label}: tools/list -> {} tools {names:?}", names.len());
     match handle
         .call_tool_text("bill_revenue", serde_json::Map::new())
@@ -177,14 +181,23 @@ async fn main() -> Result<()> {
     let upstream = spawn_upstream()?;
 
     let first = start(&bin, &dir, port, upstream.port)?;
-    let client = McpClient::connect_http(&url, &McpConfig::default()).await?;
-    let handle = client.handle();
+    let app_config = AppConfig::load("config/config.toml").context("load config/config.toml")?;
+    let booted = start_mcp(
+        &app_config,
+        &EnvView::from_pairs([("DATACENTER_MCP_URL", url.clone())]),
+    )
+    .await
+    .context("start MCP")?;
+    let (handle, _) = booted
+        .catalog
+        .route("datacenter__bill_revenue")
+        .context("datacenter__bill_revenue is not in the catalog")?;
     exercise(&handle, "before restart").await?;
 
     stop(first, port)?;
     let second = start(&bin, &dir, port, upstream.port)?;
     exercise(&handle, "after restart, same client").await?;
-    println!("OK: the same McpClient kept working across a server restart");
+    println!("OK: the same MCP session kept working across a server restart");
 
     // A restart while a call is in flight: the server holds the call (its upstream never
     // answers), and is killed and started again on the same port.
@@ -219,6 +232,7 @@ async fn main() -> Result<()> {
         ),
     }
     exercise(&handle, "after the in-flight restart, same client").await?;
-    println!("OK: the same McpClient recovered after a restart with a call in flight");
+    println!("OK: the same MCP session recovered after a restart with a call in flight");
+    booted.fleet.shutdown().await;
     Ok(())
 }

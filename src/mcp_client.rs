@@ -16,14 +16,14 @@
 //!
 //! ## Friendly note
 //!
-//! [`McpClient`] connects to the datacenter MCP server over HTTP
-//!  and performs the MCP `initialize` handshake.
+//! [`McpClient`] connects to one MCP server over HTTP and performs the MCP handshake; the
+//! [`McpFleet`](crate::mcp_fleet::McpFleet) opens one per declared server.
 //!
-//! During the initilization, the MCP server sends its instructions to the client,
-//! which are then stored and sent to the LLM on every request.
+//! During the handshake the server may send its instructions (tool conventions), which reach
+//! the LLM through the [`ToolCatalog`](crate::tool_catalog::ToolCatalog).
 //!
-//! We store `mcp_handle` in the application state `AppState` and pass it
-//! to every request handler.
+//! Each server's [`McpHandle`] lives in the tool catalog, which every request reads once; a
+//! tool call reaches its server through [`ToolCatalog::route`](crate::tool_catalog::ToolCatalog::route).
 //!
 //! ## The tool-call error boundary
 //!
@@ -42,7 +42,6 @@ use std::time::Duration;
 use crate::config::McpConfig;
 use crate::mcp_topology::{BearerToken, Endpoint};
 use anyhow::{Context, Result};
-use async_openai::types::chat::{ChatCompletionTool, FunctionObjectArgs};
 use rmcp::{
     model::{CallToolRequestParams, ProtocolVersion},
     service::{ClientLifecycleMode, RunningService},
@@ -52,6 +51,68 @@ use rmcp::{
     },
     ClientServiceExt, Peer, RoleClient, ServiceError,
 };
+
+/// One tool a server listed, under the server's own (wire) name. Nothing about it is checked
+/// yet: the [`ToolCatalog`](crate::tool_catalog::ToolCatalog) decides whether it is admitted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedTool {
+    /// The server's own name for the tool — upstream text, unchecked.
+    pub name: String,
+    /// The server's description (empty when it sent none).
+    pub description: String,
+    /// The tool's JSON-Schema input object.
+    pub parameters: serde_json::Value,
+}
+
+/// A failed `tools/list`: the same closed [`ToolFailureKind`] as a `tools/call` failure, an
+/// [`ErrorRef`] for the one log line the caller writes about it, and that line's detail — built
+/// through the same allow-list as a `tools/call` failure's ([`log_detail_of`]), not yet escaped.
+/// Neither `Display` (an operator-facing boot error) nor `Debug` shows the detail.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ListToolsError {
+    kind: ToolFailureKind,
+    ref_id: ErrorRef,
+    detail: String,
+}
+
+impl fmt::Debug for ListToolsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListToolsError")
+            .field("kind", &self.kind)
+            .field("ref_id", &self.ref_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ListToolsError {
+    /// Why the listing failed.
+    pub fn kind(&self) -> ToolFailureKind {
+        self.kind
+    }
+
+    /// The id the caller logs the detail under.
+    pub fn ref_id(&self) -> &ErrorRef {
+        &self.ref_id
+    }
+
+    /// What to log: allow-listed (no text the server wrote), not yet escaped or capped — the
+    /// caller passes it through [`log_detail`].
+    pub(crate) fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for ListToolsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "tools/list failed ({:?}; detail in the log under {})",
+            self.kind, self.ref_id
+        )
+    }
+}
+
+impl std::error::Error for ListToolsError {}
 
 /// The most characters of an upstream JSON-RPC error `message` that reach the model.
 pub const UPSTREAM_MESSAGE_MAX_CHARS: usize = 500;
@@ -69,22 +130,6 @@ pub struct McpHandle {
     tool_call_timeout: Duration,
 }
 
-#[cfg(test)]
-impl McpHandle {
-    /// Wrap a peer that a test obtained from an in-memory transport.
-    ///
-    /// `peer` is private, and the only production path to one is a completed handshake
-    /// (`McpClient::open`), which needs a live MCP server. Router-level tests need an
-    /// [`AppState`](crate::appstate::AppState) — that is the sole reason this exists. It is
-    /// `#[cfg(test)]`, so it adds nothing to the crate's public surface.
-    pub(crate) fn from_peer_for_tests(peer: Peer<RoleClient>) -> Self {
-        Self {
-            peer,
-            tool_call_timeout: McpConfig::default().tool_call_timeout(),
-        }
-    }
-}
-
 impl McpClient {
     /// Connect to a MCP server over HTTP, with no bearer token.
     ///
@@ -94,14 +139,14 @@ impl McpClient {
     /// fails as [`ToolFailureKind::Timeout`] after it.
     ///
     /// Boot does not use this: [`McpFleet`](crate::mcp_fleet::McpFleet) connects every declared
-    /// server under one deadline of its own. This is for a caller that holds one URL (the
-    /// examples, the live tests).
+    /// server under one deadline of its own. This is for this crate's tests, which hold one URL.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the handshake fails or does not finish within the call timeout. The
     /// error text carries no URL.
-    pub async fn connect_http(url: &str, config: &McpConfig) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) async fn connect_http(url: &str, config: &McpConfig) -> Result<Self> {
         let timeout = config.tool_call_timeout();
         match tokio::time::timeout(timeout, Self::open(&Endpoint::new(url), None, config)).await {
             Ok(client) => client,
@@ -196,8 +241,10 @@ impl McpClient {
         Self::from_service(service, config)
     }
 
-    /// Get a cloneable handle for issuing tool calls.
-    pub fn handle(&self) -> McpHandle {
+    /// A cloneable handle for issuing tool calls. Crate-private: outside the crate a server is
+    /// reached through the [`ToolCatalog`](crate::tool_catalog::ToolCatalog), which routes by the
+    /// model-facing name.
+    pub(crate) fn handle(&self) -> McpHandle {
         McpHandle {
             peer: self.service.peer().clone(),
             tool_call_timeout: self.tool_call_timeout,
@@ -328,54 +375,43 @@ fn lifecycle() -> ClientLifecycleMode {
 }
 
 impl McpHandle {
-    /// List the server's tools and convert each into an async-openai
-    /// [`ChatCompletionTool`].
+    /// List the server's tools (`tools/list`, every page) as [`ListedTool`]s, by the server's own
+    /// names — **unbounded**: the caller bounds it (the fleet's one deadline). Dropping the future
+    /// drops rmcp's `list_tools` request, whose `AbandonedRequestGuard` sends
+    /// `notifications/cancelled`; the worker then releases the request's stream as it does for an
+    /// abandoned `tools/call` (see `mcp-client.md`, 卡住的呼叫). A server that keeps the stream
+    /// alive with keep-alives is not ended by the read timeout, so the caller's bound is the only
+    /// one.
     ///
-    /// Serves as the bridge between protocols: an MCP `Tool` exposes a
-    /// `name`, an optional `description`, and an `input_schema` (a JSON Schema
-    /// object) which resembles `async-openai`'s `FunctionObject`.
+    /// Nothing here checks the names: the [`ToolCatalog`](crate::tool_catalog::ToolCatalog)
+    /// admits or rejects each one when it is built.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the `tools/list` request fails or a returned schema
-    /// cannot be turned into a function object.
-    pub async fn list_openrouter_tools(&self) -> Result<Vec<ChatCompletionTool>> {
-        tokio::time::timeout(self.tool_call_timeout, self.list_tools_unbounded())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "listing tools from the MCP server did not finish within {} ms",
-                    self.tool_call_timeout.as_millis()
-                )
-            })?
-    }
-
-    /// [`list_openrouter_tools`](Self::list_openrouter_tools) without its time bound: the caller
-    /// bounds it (the fleet's one deadline). Dropping the future drops rmcp's `list_tools`
-    /// request, whose `AbandonedRequestGuard` sends `notifications/cancelled`; the worker then
-    /// releases the request's stream as it does for an abandoned `tools/call` (see
-    /// `mcp-client.md`, 卡住的呼叫). A server that keeps the stream alive with keep-alives is not
-    /// ended by the read timeout, so the caller's bound is the only one.
-    pub(crate) async fn list_tools_unbounded(&self) -> Result<Vec<ChatCompletionTool>> {
-        let tools = self
-            .peer
-            .list_all_tools()
-            .await
-            .context("listing tools from the MCP server")?;
-
-        tools
+    /// [`ListToolsError`]: the rmcp error is classified like a `tools/call` failure and dropped;
+    /// what may be logged of it is the error's [`detail`](ListToolsError::detail), which the caller
+    /// logs once under the error's ref (the fleet does, with the server's token redacted).
+    pub async fn list_tools_unbounded(&self) -> Result<Vec<ListedTool>, ListToolsError> {
+        let tools = match self.peer.list_all_tools().await {
+            Ok(tools) => tools,
+            Err(err) => {
+                let (kind, _) = kind_of(&err);
+                return Err(ListToolsError {
+                    kind,
+                    ref_id: ErrorRef::generate(),
+                    detail: log_detail_of(&err),
+                });
+            }
+        };
+        Ok(tools
             .into_iter()
-            .map(|t| {
-                let function = FunctionObjectArgs::default()
-                    .name(t.name.to_string())
-                    .description(t.description.map(|d| d.to_string()).unwrap_or_default())
-                    // The MCP input schema is a JSON Schema object.
-                    .parameters(serde_json::Value::Object((*t.input_schema).clone()))
-                    .build()
-                    .context("building a function object from an MCP tool")?;
-                Ok(ChatCompletionTool { function })
+            .map(|tool| ListedTool {
+                name: tool.name.to_string(),
+                description: tool.description.map(|d| d.to_string()).unwrap_or_default(),
+                // The MCP input schema is a JSON Schema object.
+                parameters: serde_json::Value::Object((*tool.input_schema).clone()),
             })
-            .collect()
+            .collect())
     }
 
     /// Call a tool by name and return its text content joined into a single
@@ -925,7 +961,14 @@ impl ToolCallError {
 /// function (and [`log_detail_of`]) and nothing else. Anything not recognised is
 /// [`ToolFailureKind::Unclassified`].
 fn classify(tool: &str, err: &ServiceError) -> ToolCallError {
-    let (kind, upstream) = match err {
+    let (kind, upstream) = kind_of(err);
+    fail(tool, kind, upstream, &log_detail_of(err))
+}
+
+/// The [`ToolFailureKind`] of an rmcp error, and the sanitised JSON-RPC `message` when it is a
+/// protocol error. Shared by `tools/call` ([`classify`]) and `tools/list`.
+fn kind_of(err: &ServiceError) -> (ToolFailureKind, Option<UpstreamMessage>) {
+    match err {
         ServiceError::McpError(data) if is_rmcp_session_notice(data) => {
             (ToolFailureKind::SessionLost, None)
         }
@@ -962,8 +1005,7 @@ fn classify(tool: &str, err: &ServiceError) -> ToolCallError {
             (kind, None)
         }
         _ => (ToolFailureKind::Unclassified, None),
-    };
-    fail(tool, kind, upstream, &log_detail_of(err))
+    }
 }
 
 /// The streamable-HTTP error inside a transport error, if that is what it is.
@@ -1094,6 +1136,63 @@ fn transport_log_detail(transport: &rmcp::transport::DynamicTransportError) -> S
     }
 }
 
+/// The text logged for a failed [`McpClient::open`], before redaction and escaping: the same
+/// allow-list as a `tools/call` failure. A handshake error (`ClientInitializeError`, rmcp 3.12.1
+/// `service/client.rs` 77–125) logs, variant by variant:
+/// - `TransportError { error, context }`: rmcp's fixed context, then [`transport_log_detail`];
+/// - `JsonRpcError`: the JSON-RPC error the server sent, logged *by design* like a `tools/call`'s
+///   ([`log_detail_of`]'s `McpError`);
+/// - `ConnectionClosed` (rmcp's own context words), `NoPreferredProtocolVersion`, `Cancelled`:
+///   their own text;
+/// - `LegacyFallbackFailed`: both halves, each by these rules;
+/// - withheld — server text: `ExpectedInitResponse`/`ExpectedInitResult` (a `Debug` of what the
+///   server sent), `ConflictInitResponseId`/`UncorrelatedErrorResponse` (ids the server chose),
+///   `NoCompatibleProtocolVersion` (the server's version list); and any variant a later rmcp adds.
+///
+/// Any other error is the HTTP client failing to build (reqwest's builder: no server involved,
+/// its chain is logged) or, in tests, an error of another type, which gets a fixed description.
+pub(crate) fn connect_log_detail(err: &anyhow::Error) -> String {
+    if let Some(init) = err.downcast_ref::<rmcp::service::ClientInitializeError>() {
+        return format!(
+            "MCP initialize handshake failed: {}",
+            handshake_log_detail(init)
+        );
+    }
+    if let Some(build) = err.downcast_ref::<reqwest::Error>() {
+        return format!("building the MCP HTTP client: {}", error_chain(build));
+    }
+    "connect failed with an error of an unexpected type (text withheld)".to_string()
+}
+
+/// [`connect_log_detail`] for one handshake error.
+fn handshake_log_detail(err: &rmcp::service::ClientInitializeError) -> String {
+    use rmcp::service::ClientInitializeError as E;
+    match err {
+        E::TransportError { error, context } => {
+            format!("{context}: {}", transport_log_detail(error))
+        }
+        E::JsonRpcError(_)
+        | E::ConnectionClosed(_)
+        | E::NoPreferredProtocolVersion
+        | E::Cancelled => error_chain(err),
+        E::LegacyFallbackFailed { discover, fallback } => format!(
+            "discover: {}; legacy initialize: {}",
+            handshake_log_detail(discover),
+            handshake_log_detail(fallback)
+        ),
+        E::ExpectedInitResponse(_) | E::ExpectedInitResult(_) => {
+            "unexpected handshake response (server text withheld)".to_string()
+        }
+        E::ConflictInitResponseId(..) | E::UncorrelatedErrorResponse { .. } => {
+            "handshake response with an unexpected id (server text withheld)".to_string()
+        }
+        E::NoCompatibleProtocolVersion { .. } => {
+            "no compatible protocol version (server's list withheld)".to_string()
+        }
+        _ => "handshake error not audited as free of server text (text withheld)".to_string(),
+    }
+}
+
 /// Build the [`ToolCallError`] and write the one log line about it.
 fn fail(
     tool: &str,
@@ -1179,7 +1278,7 @@ pub(crate) fn log_detail(raw: &str) -> String {
 
 /// The logged form of any other runtime string field: see [`log_safe`], capped at
 /// [`LOG_FIELD_MAX_CHARS`].
-fn log_field(raw: &str) -> String {
+pub(crate) fn log_field(raw: &str) -> String {
     log_safe(raw, LOG_FIELD_MAX_CHARS)
 }
 

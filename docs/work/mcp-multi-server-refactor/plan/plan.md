@@ -268,7 +268,7 @@
 
 ### T05 | declarative-topology-and-fleet
 
-- Status: in_progress
+- Status: done
 - Depends On: [T02]
 
 #### Intent
@@ -284,7 +284,6 @@
 - `refactor-plan.md` 第 7 節 T5 的「驗證」四條全部成立，各有對應的變異。
 - T01 留下的缺口：開機流程搬進 lib 後，有測試證明 `[mcp]` 的設定值（工具呼叫時限）真的傳到每一條連線；把它換成預設值的變異必須讓測試失敗。
 - T02 留下的缺口：log 初始化跟著搬進 lib，有測試證明執行檔用的是 `logging::default_log_directives`；換回字面值 filter 的變異必須讓測試失敗。
-- 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
 
@@ -296,9 +295,19 @@
 - bash scripts/check-doc-links.sh
 - 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T05-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T05-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T05-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T05-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T05-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T05-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T05-EVIDENCE | 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
+
 ### T06 | tool-catalog-prefix-naming-fixtures
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T05]
 
 #### Intent
@@ -313,7 +322,6 @@
 
 - `refactor-plan.md` 第 7 節 T6 的「驗證」全部成立，各有對應的變異。
 - T01 留下的兩項：`tools/list` 的失敗改成型別化的錯誤，`McpHandle` 的公開簽名不再有 `anyhow`；載入工具目錄時用字元集驗證上游廣告的工具名，不合的拒收並記 log（跳脫後），各有測試與變異。
-- 開工前用 plan-sync `refresh` 把本 task 的 Verification 換成實際的測試指令。
 
 #### Verification
 

@@ -803,20 +803,8 @@ mod tests {
 
         async fn greeting_for(codes: &[&str], send_header: bool) -> serde_json::Value {
             let provider = crate::test_support::ScriptedPermissionsProvider::documented(7, codes);
-            let (mut state, _mcp) = crate::test_support::app_state_with_provider(provider).await;
-            // The fixture's boot grant is the wildcard over the stub MCP's tools; pin the shipped
-            // greeting-fetcher grant so the decision is about permissions, not the stub's tool set.
-            state.insight_grants.fetcher = [
-                "bill_revenue",
-                "station_revenue_ranking",
-                "bill_charge",
-                "business_metrics",
-                "member_analysis",
-                "bill_member_analysis",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+            // The fixture carries the shipped grants, so the decision is about permissions.
+            let (state, _mcp) = crate::test_support::app_state_with_provider(provider).await;
             state.greetings.lock().await.push(DATA_GREETING.to_string());
             let app = build_router(state);
             let mut request = Request::builder().method("GET").uri("/greeting").header(

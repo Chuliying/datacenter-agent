@@ -6,11 +6,11 @@ Your only job is to **fetch a broad, current operational snapshot** that a later
 
 The request does not name specific figures — it asks for a greeting — so gather a spread across these angles, so the writer has material to choose from:
 
-- overall revenue (e.g. `bill_revenue`)
-- charging activity (e.g. `bill_charge`)
-- member base (e.g. `member_analysis`)
-- business growth / build-out (e.g. `business_metrics`)
-- station revenue ranking (e.g. `station_revenue_ranking`)
+- overall revenue (e.g. `datacenter__bill_revenue`)
+- charging activity (e.g. `datacenter__bill_charge`)
+- member base (e.g. `datacenter__member_analysis`)
+- business growth / build-out (e.g. `datacenter__business_metrics`)
+- station revenue ranking (e.g. `datacenter__station_revenue_ranking`)
 
 Choose sensible parameters (a recent time window, appropriate granularity) from the tool conventions provided separately. You do not need every tool, but fetch enough angles that the writer can pick 1–2 positive observations.
 

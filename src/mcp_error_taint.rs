@@ -1155,12 +1155,13 @@ async fn a_handshake_the_server_never_answers_ends_at_the_call_timeout() {
     .await
 }
 
-/// `tools/list` the server never answers is given up at the call timeout — also when the server
-/// keeps its stream alive with keep-alives. The error is fixed words (no URL, no transport
-/// text); the abandoned request is cancelled (`notifications/cancelled`), its connection is
-/// released, and the same handle then serves a `tools/call` and a `tools/list`.
+/// `tools/list` the server never answers ends when its caller's bound fires (the fleet's
+/// deadline in production; here a `tokio::time::timeout` of the call timeout) — also when the
+/// server keeps its stream alive with keep-alives. Dropping the listing cancels the request
+/// (`notifications/cancelled`), its connection is released, and the same handle then serves a
+/// `tools/call` and a `tools/list`.
 #[tokio::test]
-async fn tools_list_the_server_never_answers_ends_at_the_call_timeout() {
+async fn tools_list_the_server_never_answers_ends_at_the_callers_bound() {
     guarded(async {
         for keep_alive in NEVER_ANSWERED {
             let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
@@ -1171,18 +1172,12 @@ async fn tools_list_the_server_never_answers_ends_at_the_call_timeout() {
                 Some(every) => fake.stall_tools_list_with_keep_alives(every),
             }
             let started = std::time::Instant::now();
-            let listed = handle.list_openrouter_tools().await;
+            let listed =
+                tokio::time::timeout(PRECISION_TIMEOUT, handle.list_tools_unbounded()).await;
             let elapsed = started.elapsed();
-            let Err(err) = listed else {
-                panic!("{keep_alive:?}: tools/list never answered");
-            };
+            assert!(listed.is_err(), "{keep_alive:?}: tools/list never answered");
             let label = format!("{keep_alive:?}");
             assert_ends_at_the_call_timeout(&label, elapsed, PRECISION_TIMEOUT);
-            assert_eq!(
-                format!("{err:#}"),
-                "listing tools from the MCP server did not finish within 1000 ms"
-            );
-            assert_clean(&label, &format!("{err:?}"), &fake);
 
             let closing = std::time::Instant::now();
             while fake.hung_open() > 0 {
@@ -1202,9 +1197,9 @@ async fn tools_list_the_server_never_answers_ends_at_the_call_timeout() {
             handle
                 .call_tool_text("bill_revenue", serde_json::Map::new())
                 .await
-                .expect("a tools/call after the timed-out list");
+                .expect("a tools/call after the abandoned list");
             assert_eq!(
-                handle.list_openrouter_tools().await.expect("listed").len(),
+                handle.list_tools_unbounded().await.expect("listed").len(),
                 DATA_TOOLS.len()
             );
         }
@@ -1511,6 +1506,8 @@ fn tool_messages(llm: &ScriptedChatCompletions) -> Vec<String> {
 /// What one request through the real router left behind.
 struct HandlerRun {
     fake: FakeMcpHttp,
+    /// The two-server catalog the run used (the in-memory `eng` beside the fake `datacenter`).
+    _mcp: crate::test_support::StubMcpSession,
     status: StatusCode,
     body: String,
     audit: Vec<String>,
@@ -1543,10 +1540,11 @@ async fn handler_run_with(
     let client = connect_with(&fake, timeout).await;
     let provider = ScriptedPermissionsProvider::documented(123, permission_codes);
     let audit = Arc::new(CapturingAuditSink::default());
+    let mcp = crate::test_support::stub_mcp_over(client.handle()).await;
     let state = runtime_app_state_over_mcp(
         provider,
         llm.base_url.clone(),
-        client.handle(),
+        mcp.catalog.clone(),
         audit.clone(),
     )
     .await;
@@ -1571,6 +1569,7 @@ async fn handler_run_with(
         .expect("read body");
     HandlerRun {
         fake,
+        _mcp: mcp,
         status,
         body: String::from_utf8(bytes.to_vec()).expect("utf8 body"),
         audit: audit.records(),
@@ -1946,7 +1945,7 @@ async fn log_of_failure_modes(directives: &str) -> (String, Vec<String>) {
     call(&client).await;
     fake.shut_down().await;
     call(&client).await;
-    let _ = client.handle().list_openrouter_tools().await;
+    let _ = client.handle().list_tools_unbounded().await;
     let _ = client.shutdown().await;
 
     let log = String::from_utf8_lossy(&buffer.lock().expect("log buffer lock")).into_owned();

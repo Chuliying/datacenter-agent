@@ -16,11 +16,15 @@
 //! is involved, so virtual time is exact); everything observable only on the wire (session
 //! `DELETE`s, `Authorization` headers, redirects) runs over [`FakeMcpHttp`] on a real clock with
 //! short real deadlines. Every test is `guarded`, so a missing deadline fails instead of hanging.
+//!
+//! Start failures are covered at both stages over the wire: a failed handshake and a failed
+//! `tools/list` (each answered with server text echoing the path, `?token=` query and
+//! `Authorization` header) log one line under the error's ref that carries none of it.
 
 use std::time::Duration;
 
 use super::*;
-use crate::mcp_error_taint::{captured_log, guarded, timeout_config};
+use crate::mcp_error_taint::{captured_log, guarded, line_target, timeout_config};
 use crate::mcp_topology::ServerSpec;
 use crate::test_support::{
     in_memory_client, install_tracing_capture, FakeInitMode, FakeMcpHttp, FakeMcpMode,
@@ -97,9 +101,9 @@ async fn two_servers_start_with_their_own_tools_and_instructions() {
                     server
                         .tools()
                         .iter()
-                        .map(|tool| tool.function.name.clone())
+                        .map(|tool| tool.name.clone())
                         .collect(),
-                    server.instructions().as_ref().clone(),
+                    server.instructions().map(str::to_string),
                 )
             })
             .collect();
@@ -424,4 +428,163 @@ async fn the_token_is_in_no_log_line_error_or_debug_output() {
         }
     })
     .await;
+}
+
+/// This crate's one log line under `ref_id` carries none of `fake`'s secrets (path marker,
+/// `?token=` marker, bearer token — the fake's token is unreserved, so its percent-encoded form
+/// is the same text) and no rmcp or reqwest type text; no line of this crate carries the secrets.
+/// rmcp's own TRACE lines are in the capture too and are not ours to assert on.
+fn assert_clean_failure_log(ref_id: &ErrorRef, fake: &FakeMcpHttp) {
+    let log = captured_log();
+    let ours: Vec<&str> = log
+        .lines()
+        .filter(|line| line_target(line).is_some_and(|t| t.starts_with("datacenter_agent")))
+        .collect();
+    let under_ref: Vec<&&str> = ours
+        .iter()
+        .filter(|line| line.contains(ref_id.as_str()))
+        .collect();
+    assert_eq!(under_ref.len(), 1, "one line under the ref: {under_ref:#?}");
+    let line = under_ref[0];
+    assert!(line.contains("MCP server failed to start"), "{line}");
+    for needle in ["rmcp::", "reqwest", "bad request", "authorization"] {
+        assert!(
+            !line.to_ascii_lowercase().contains(needle),
+            "`{needle}` in: {line}"
+        );
+    }
+    for line in &ours {
+        for needle in [
+            fake.path_marker.as_str(),
+            fake.token_marker.as_str(),
+            fake.bearer_marker.as_str(),
+        ] {
+            assert!(!line.contains(needle), "`{needle}` in: {line}");
+        }
+    }
+}
+
+/// T05 close-out A(1): `tools/list` at start answered `400 text/plain` echoing the request line
+/// and the `Authorization` header fails start at `ListTools`, and the failure's log line holds
+/// none of that text.
+#[tokio::test]
+async fn a_failed_tools_list_echoing_secrets_logs_none_of_them() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        alpha.set_echo_tools_list(true);
+        let err = start_http(vec![spec("alpha", &alpha, true)], Duration::from_secs(5))
+            .await
+            .err()
+            .expect("tools/list fails");
+        let FleetError::Failed {
+            server,
+            stage,
+            ref_id,
+        } = &err
+        else {
+            panic!("expected Failed, got {err}");
+        };
+        assert_eq!((server.as_str(), *stage), ("alpha", FleetStage::ListTools));
+        assert_no_secret("the error", &format!("{err} {err:?}"), &alpha);
+        assert_clean_failure_log(ref_id, &alpha);
+        assert_eq!(alpha.deletes(), 1, "the opened session is closed");
+    })
+    .await;
+}
+
+/// T05 close-out A(2): `server/discover` and `initialize` answered `200 application/json` with a
+/// body that is not JSON-RPC and echoes every secret fail start at `Connect`, and the failure's
+/// log line holds none of it.
+#[tokio::test]
+async fn a_failed_handshake_echoing_secrets_logs_none_of_them() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        alpha.set_init_mode(FakeInitMode::EchoJson);
+        let err = start_http(vec![spec("alpha", &alpha, true)], Duration::from_secs(5))
+            .await
+            .err()
+            .expect("the handshake fails");
+        let FleetError::Failed {
+            server,
+            stage,
+            ref_id,
+        } = &err
+        else {
+            panic!("expected Failed, got {err}");
+        };
+        assert_eq!((server.as_str(), *stage), ("alpha", FleetStage::Connect));
+        assert_no_secret("the error", &format!("{err} {err:?}"), &alpha);
+        assert_clean_failure_log(ref_id, &alpha);
+    })
+    .await;
+}
+
+/// T05 close-out D: a session whose `tools/list` is still in flight at the deadline is closed —
+/// after `NotReady` the server has seen its `DELETE`.
+#[tokio::test]
+async fn a_session_listing_at_the_deadline_is_closed() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        alpha.set_stall_tools_list(true);
+        let err = start_http(vec![spec("alpha", &alpha, false)], Duration::from_millis(400))
+            .await
+            .err()
+            .expect("tools/list stalls");
+        assert!(
+            matches!(&err, FleetError::NotReady { servers, .. } if servers.len() == 1 && servers[0].as_str() == "alpha"),
+            "{err}"
+        );
+        assert_eq!(alpha.deletes(), 1, "the listing session must be closed");
+    })
+    .await;
+}
+
+/// T05 close-out D: a handshake that never answers ends at the one fleet deadline, naming that
+/// server only (the healthy one beside it is closed).
+#[tokio::test]
+async fn a_hung_handshake_is_not_ready_at_the_deadline() {
+    guarded(async {
+        let deadline = Duration::from_millis(500);
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        let beta = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["b_one"]).await;
+        beta.set_init_mode(FakeInitMode::Hang);
+        let started = std::time::Instant::now();
+        let err = start_http(
+            vec![spec("alpha", &alpha, false), spec("beta", &beta, false)],
+            deadline,
+        )
+        .await
+        .err()
+        .expect("beta never answers");
+        let elapsed = started.elapsed();
+        let FleetError::NotReady {
+            servers,
+            deadline: reported,
+        } = &err
+        else {
+            panic!("expected NotReady, got {err}");
+        };
+        let names: Vec<&str> = servers.iter().map(ServerName::as_str).collect();
+        assert_eq!(names, ["beta"]);
+        assert_eq!(*reported, deadline);
+        assert!(
+            elapsed >= deadline && elapsed < deadline * 3,
+            "{elapsed:?} is not about one deadline"
+        );
+        assert_eq!(alpha.deletes(), 1, "alpha's session is closed");
+    })
+    .await;
+}
+
+/// The second redaction layer: the server's token, raw and percent-encoded, becomes
+/// `[redacted-token]`; without a token the detail is unchanged.
+#[test]
+fn failure_detail_replaces_the_token_raw_and_percent_encoded() {
+    let token = BearerToken::for_tests("s3cr et/+t0k");
+    let detail = "saw s3cr et/+t0k and s3cr%20et%2F%2Bt0k here";
+    assert_eq!(
+        failure_detail(detail, Some(&token)),
+        "saw [redacted-token] and [redacted-token] here"
+    );
+    assert_eq!(failure_detail(detail, None), detail);
 }

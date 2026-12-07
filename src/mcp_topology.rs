@@ -108,9 +108,9 @@ impl fmt::Display for ServerName {
 pub struct Endpoint(String);
 
 impl Endpoint {
-    /// Wrap a URL. Production endpoints come from [`Topology::resolve`]; this is also the seam
-    /// [`McpClient::connect_http`](crate::mcp_client::McpClient::connect_http) uses for a URL its
-    /// caller already holds.
+    /// Wrap a URL a test already holds. Production endpoints come only from
+    /// [`Topology::resolve`].
+    #[cfg(test)]
     pub(crate) fn new(url: impl Into<String>) -> Self {
         Self(url.into())
     }
@@ -276,9 +276,13 @@ impl Topology {
     }
 }
 
-/// `url` parses as an absolute `http://` or `https://` URL.
+/// `url` parses as an absolute `http://` or `https://` URL with no userinfo (`user:pass@`).
 fn is_http_url(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 /// Which of a server's two variables a rule is about.
@@ -332,7 +336,6 @@ fn check_variable_name(
         Err(TopologyError::InvalidVariableName {
             server: server.clone(),
             role,
-            variable: variable.to_string(),
         })
     }
 }
@@ -438,9 +441,11 @@ pub enum TopologyError {
         /// Which part of the rule it breaks.
         reason: &'static str,
     },
-    /// A `url_env` or `token_env` value is not a valid variable name for its role.
+    /// A `url_env` or `token_env` value is not a valid variable name for its role. What was
+    /// written is not kept: a mistake here is often the URL or token itself pasted in place of
+    /// the variable's name.
     #[error(
-        "config_error: [mcp.servers.{server}].{key} = {variable:?} is not valid — it must be upper-case letters, digits and `_`, start with a letter and end in `{suffix}`",
+        "config_error: [mcp.servers.{server}].{key} is not a valid variable name — it must be upper-case letters, digits and `_`, start with a letter and end in `{suffix}` (give the variable's name, not its value)",
         key = role.key(),
         suffix = role.suffix()
     )]
@@ -449,8 +454,6 @@ pub enum TopologyError {
         server: ServerName,
         /// `url_env` or `token_env`.
         role: VarRole,
-        /// The variable name as written.
-        variable: String,
     },
     /// Two declarations name the same variable.
     #[error(
@@ -490,9 +493,10 @@ pub enum TopologyError {
         /// The variable.
         variable: String,
     },
-    /// A URL variable's value is not an `http://` or `https://` URL.
+    /// A URL variable's value is not an `http://` or `https://` URL, or carries a
+    /// `user:password@` part (a credential belongs in `token_env`).
     #[error(
-        "env_error: {variable} (the URL of MCP server `{server}`) is not an http:// or https:// URL"
+        "env_error: {variable} (the URL of MCP server `{server}`) is not an http:// or https:// URL without a user:password@ part — a credential goes in the server's token_env"
     )]
     InvalidUrl {
         /// The declaring server.
@@ -866,12 +870,136 @@ mod tests {
                 ("eng", url_env, token_env),
             ]);
             let err = resolve(&bad, &full_env()).expect_err(url_env);
+            // Only the cases with a valid `url_env` reach the token check.
+            let role = if url_env == "ENG_MCP_URL" {
+                VarRole::Token
+            } else {
+                VarRole::Url
+            };
             assert!(
-                matches!(&err, TopologyError::InvalidVariableName { server, .. } if server.as_str() == "eng"),
+                matches!(&err, TopologyError::InvalidVariableName { server, role: r } if server.as_str() == "eng" && *r == role),
                 "{url_env} / {token_env:?}: {err}"
             );
             assert_names_only(&err, &["mcp.servers.eng]"], &["datacenter", "DATACENTER"]);
         }
+    }
+
+    /// T05 close-out B: a URL or token pasted where a variable name belongs is not echoed —
+    /// neither by `Display` nor by `Debug`; the message names the config key and the server.
+    #[test]
+    fn an_invalid_variable_name_does_not_echo_what_was_written() {
+        let pasted_url = "http://admin:hunter2@eng.example.internal/mcp?token=pastedtok3n";
+        let pasted_token = "sk-live-ABCDEF0123456789pastedsecret";
+        for (url_env, token_env, role, key) in [
+            (pasted_url, None, VarRole::Url, "url_env"),
+            (
+                "ENG_MCP_URL",
+                Some(pasted_token),
+                VarRole::Token,
+                "token_env",
+            ),
+        ] {
+            let bad = config(&[("eng", url_env, token_env)]);
+            let err = resolve(&bad, &full_env()).expect_err("invalid variable name");
+            assert!(
+                matches!(&err, TopologyError::InvalidVariableName { server, role: r } if server.as_str() == "eng" && *r == role),
+                "{err}"
+            );
+            let text = format!("{err} {err:?}");
+            for secret in [
+                "hunter2",
+                "admin",
+                "pastedtok3n",
+                "example.internal",
+                "pastedsecret",
+            ] {
+                assert!(!text.contains(secret), "`{secret}` in {text}");
+            }
+            assert!(text.contains(&format!("[mcp.servers.eng].{key}")), "{text}");
+        }
+    }
+
+    /// T05 close-out C: a URL with a `user:password@` part is rejected as `InvalidUrl`, naming
+    /// the server and variable, not the value.
+    #[test]
+    fn a_url_with_userinfo_is_rejected() {
+        for bad in [
+            "http://admin:hunter2@eng.example.internal/mcp",
+            "https://admin@eng.example.internal/mcp",
+        ] {
+            let err = resolve(&two_servers(), &env_with("ENG_MCP_URL", bad)).expect_err(bad);
+            assert!(
+                matches!(&err, TopologyError::InvalidUrl { server, variable } if server.as_str() == "eng" && variable == "ENG_MCP_URL"),
+                "{bad}: {err}"
+            );
+            assert_names_only(
+                &err,
+                &["ENG_MCP_URL", "`eng`"],
+                &["datacenter", "hunter2", "admin"],
+            );
+        }
+    }
+
+    /// T05 close-out D: a URL variable reused as another server's token is rejected — by the
+    /// suffix rule (`InvalidVariableName`, token role), before the shared-name rule could see it:
+    /// a `…_MCP_URL` name is never a valid token variable — and one token variable used by two
+    /// servers is `SharedVariable`.
+    #[test]
+    fn a_variable_shared_as_url_and_token_or_as_two_tokens_is_rejected() {
+        let url_vs_token = config(&[
+            ("datacenter", "DATACENTER_MCP_URL", None),
+            ("eng", "ENG_MCP_URL", Some("DATACENTER_MCP_URL")),
+        ]);
+        let err = resolve(&url_vs_token, &full_env()).expect_err("url as token");
+        assert!(
+            matches!(
+                &err,
+                TopologyError::InvalidVariableName {
+                    role: VarRole::Token,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        let token_vs_token = config(&[
+            ("datacenter", "DATACENTER_MCP_URL", Some("SHARED_MCP_TOKEN")),
+            ("eng", "ENG_MCP_URL", Some("SHARED_MCP_TOKEN")),
+        ]);
+        let err = resolve(
+            &token_vs_token,
+            &[
+                ("DATACENTER_MCP_URL", DC_URL),
+                ("ENG_MCP_URL", ENG_URL),
+                ("SHARED_MCP_TOKEN", ENG_TOKEN),
+            ],
+        )
+        .expect_err("shared token");
+        assert!(
+            matches!(&err, TopologyError::SharedVariable { variable, first, second }
+                if variable == "SHARED_MCP_TOKEN" && first.as_str() == "datacenter" && second.as_str() == "eng"),
+            "{err}"
+        );
+        assert_names_only(&err, &["SHARED_MCP_TOKEN", "datacenter", "eng"], &[]);
+    }
+
+    /// T05 close-out D: a token variable whose value is not UTF-8 is `NotUnicode` with the token
+    /// role.
+    #[test]
+    fn a_non_unicode_token_names_its_server_and_variable() {
+        let env =
+            EnvView::from_pairs(env_without("ENG_MCP_TOKEN")).with_non_unicode("ENG_MCP_TOKEN");
+        let err = Topology::resolve(&two_servers(), &env).expect_err("not UTF-8");
+        assert!(
+            matches!(&err, TopologyError::NotUnicode { server, role: VarRole::Token, variable }
+                if server.as_str() == "eng" && variable == "ENG_MCP_TOKEN"),
+            "{err}"
+        );
+        assert_names_only(
+            &err,
+            &["ENG_MCP_TOKEN", "`eng`", "bearer token"],
+            &["datacenter"],
+        );
     }
 
     #[test]

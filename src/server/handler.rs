@@ -58,6 +58,7 @@ use crate::server::authz::{
     authorize_pipeline, authorize_ss_chat, greeting_capabilities, greeting_scope_allows,
     AuthorizationDecision,
 };
+use crate::tool_catalog::ToolCatalog;
 
 /// SSE keep-alive interval.
 ///
@@ -146,15 +147,10 @@ async fn resolve_greeting_scope(
     state: &AppState,
     headers: &HeaderMap,
 ) -> (GreetingScope, Vec<String>) {
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
     let Some(header) = headers.get(FALCON_AUTHORIZATION_HEADER) else {
         return (
             GreetingScope::Full,
-            greeting_capabilities(&state.authz, None, &advertised),
+            greeting_capabilities(&state.authz, None),
         );
     };
     let Some(token) = parse_bearer(header) else {
@@ -167,12 +163,11 @@ async fn resolve_greeting_scope(
             return (GreetingScope::Neutral, Vec::new());
         }
     };
-    let capabilities = greeting_capabilities(&state.authz, Some(&permissions.codes), &advertised);
+    let capabilities = greeting_capabilities(&state.authz, Some(&permissions.codes));
     let scope = if greeting_scope_allows(
         &state.authz,
         &permissions.codes,
         &state.insight_grants.fetcher,
-        &advertised,
     ) {
         GreetingScope::Full
     } else {
@@ -429,6 +424,7 @@ pub async fn ss_report_stream(
 /// of an anonymous body buried in the handler.
 type PipelineSelector = fn(
     &AppState,
+    &ToolCatalog,
     &NormalizedInput,
     &AuthorizationDecision,
     Arc<dyn EventSink>,
@@ -437,20 +433,20 @@ type PipelineSelector = fn(
 /// Per-route authorization gate, run after the prelude resolves the intent and before any
 /// pipeline (and therefore any LLM or MCP call) is built. Both prompt routes carry one; a route
 /// without a gate would be an end-user-unauthenticated way into the same pipelines.
-type RouteAuthz = fn(&AppState, &IdentityContext, &NormalizedInput) -> AuthorizationDecision;
+///
+/// Both take the request's ONE [`ToolCatalog`] snapshot, the one its prompt, tool array and
+/// routing are built from.
+type RouteAuthz =
+    fn(&AppState, &ToolCatalog, &IdentityContext, &NormalizedInput) -> AuthorizationDecision;
 
 /// `/agent/stream`'s gate: the boot ∩ permission ∩ intent-required three-way intersection,
 /// with the report predicate keyed off [`wants_report_pipeline`] (top **or** candidate intent).
 fn authorize_agent_route(
     state: &AppState,
+    _catalog: &ToolCatalog,
     identity: &IdentityContext,
     normalized: &NormalizedInput,
 ) -> AuthorizationDecision {
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
     authorize_pipeline(
         &state.authz,
         if wants_report_pipeline(normalized) {
@@ -461,7 +457,6 @@ fn authorize_agent_route(
         &identity.permissions.codes,
         &normalized.intent,
         wants_report_pipeline(normalized),
-        &advertised,
         &state.insight_grants.charter,
         &["emit_report".to_string()],
     )
@@ -475,19 +470,15 @@ fn authorize_agent_route(
 /// the agent route's empty-intersection refusal.
 fn authorize_ss_chat_route(
     state: &AppState,
+    catalog: &ToolCatalog,
     identity: &IdentityContext,
     _normalized: &NormalizedInput,
 ) -> AuthorizationDecision {
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
     authorize_ss_chat(
         &state.authz,
         &state.ss_chat_grants.fetcher,
         &identity.permissions.codes,
-        &advertised,
+        &catalog.tool_names(),
         &state.ss_chat_grants.charter,
     )
 }
@@ -496,6 +487,7 @@ fn authorize_ss_chat_route(
 /// [`wants_report_pipeline`]), else the insight pipeline.
 fn select_agent_pipeline(
     state: &AppState,
+    catalog: &ToolCatalog,
     normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
@@ -503,9 +495,7 @@ fn select_agent_pipeline(
     let resolved = state.llm.resolved();
     if wants_report_pipeline(normalized) {
         let orch = build_report_pipeline(
-            state.mcp.clone(),
-            &state.tools,
-            state.instructions.as_deref(),
+            catalog,
             &state.prompts.fetcher_system,
             &state.prompts.report_analyst_system,
             &state.prompts.report_composer_system,
@@ -518,9 +508,7 @@ fn select_agent_pipeline(
         Ok((orch, report_pipeline_id()))
     } else {
         let orch = build_insight_pipeline(
-            state.mcp.clone(),
-            &state.tools,
-            state.instructions.as_deref(),
+            catalog,
             &state.prompts.fetcher_system,
             &state.prompts.analyst_system,
             &state.prompts.charter_system,
@@ -541,14 +529,13 @@ fn select_agent_pipeline(
 /// change here, not in the streaming body.
 fn select_ss_chat_pipeline(
     state: &AppState,
+    catalog: &ToolCatalog,
     _normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
 ) -> Result<(Orchestrator, PipelineId), ClientFault> {
     let orch = build_ss_chat_pipeline(
-        state.mcp.clone(),
-        &state.tools,
-        state.instructions.as_deref(),
+        catalog,
         &state.prompts.ss_fetcher_system,
         &state.prompts.ss_analyst_system,
         &state.prompts.ss_charter_system,
@@ -570,19 +557,15 @@ fn select_ss_chat_pipeline(
 /// on the whole tool set without widening what a chat turn reaches.
 fn authorize_ss_report_route(
     state: &AppState,
+    catalog: &ToolCatalog,
     identity: &IdentityContext,
     _normalized: &NormalizedInput,
 ) -> AuthorizationDecision {
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
     authorize_ss_chat(
         &state.authz,
         &state.ss_report_grants.fetcher,
         &identity.permissions.codes,
-        &advertised,
+        &catalog.tool_names(),
         // No charter stage on this pipeline — the report renders charts from the emitted data, so
         // there is no `emit_chart` grant to authorize.
         &[],
@@ -613,14 +596,13 @@ fn wants_full_ss_sweep(normalized: &NormalizedInput) -> bool {
 /// [`wants_full_ss_sweep`].
 fn select_ss_report_pipeline(
     state: &AppState,
+    catalog: &ToolCatalog,
     normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
 ) -> Result<(Orchestrator, PipelineId), ClientFault> {
     let orch = build_ss_report_pipeline(
-        state.mcp.clone(),
-        &state.tools,
-        state.instructions.as_deref(),
+        catalog,
         &state.prompts.ss_fetcher_system,
         &state.prompts.ss_report_analyst_system,
         &state.prompts.ss_report_composer_system,
@@ -687,11 +669,9 @@ async fn run_chat_stream(
     };
     let audit = AuditWriter::new(runtime.audit_sink.clone(), runtime.audit_failure_policy);
 
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
+    // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
+    let catalog = state.tool_catalog();
+    let advertised = catalog.tool_names();
     let plan = {
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
@@ -748,7 +728,7 @@ async fn run_chat_stream(
     };
 
     // ── authorization gate: after intent resolution, before any pipeline/LLM/MCP work ──
-    let decision = route_authz(&state, &identity, &normalized);
+    let decision = route_authz(&state, &catalog, &identity, &normalized);
     if !decision.allowed {
         let copy = insufficient_permission_copy(&decision);
         if let Err(err) = audit
@@ -797,6 +777,7 @@ async fn run_chat_stream(
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
     let (orchestrator, pipeline_id) = match select_pipeline(
         &state,
+        &catalog,
         &normalized,
         &decision,
         sink.clone(),
@@ -1078,6 +1059,7 @@ fn resolve_outcome(outcome: Result<AgentPayload, ClientFault>) -> Result<String,
 /// `sink = Some(_)` selects the streaming shape; `None` is buffered (spec D1/D2).
 fn build_openai_pipeline(
     state: &AppState,
+    catalog: &ToolCatalog,
     report: bool,
     effective_data_grant: &[String],
     sink: Option<Arc<dyn EventSink>>,
@@ -1085,9 +1067,7 @@ fn build_openai_pipeline(
     let resolved = state.llm.resolved();
     if report {
         let orch = build_report_pipeline(
-            state.mcp.clone(),
-            &state.tools,
-            state.instructions.as_deref(),
+            catalog,
             &state.prompts.fetcher_system,
             &state.prompts.report_analyst_system,
             &state.prompts.report_composer_system,
@@ -1099,9 +1079,7 @@ fn build_openai_pipeline(
         Ok((orch, report_pipeline_id()))
     } else {
         let orch = build_insight_pipeline(
-            state.mcp.clone(),
-            &state.tools,
-            state.instructions.as_deref(),
+            catalog,
             &state.prompts.fetcher_system,
             &state.prompts.analyst_system,
             &state.prompts.charter_system,
@@ -1145,6 +1123,7 @@ pub async fn chat_completions(
 /// drive the real handler body over a pipeline that panics or ends without a `Final` payload.
 type OpenAiPipelineBuilder = fn(
     &AppState,
+    &ToolCatalog,
     bool,
     &[String],
     Option<Arc<dyn EventSink>>,
@@ -1234,12 +1213,10 @@ async fn run_chat_completions(
     };
     let audit = AuditWriter::new(runtime.audit_sink.clone(), runtime.audit_failure_policy);
 
+    // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
+    let catalog = state.tool_catalog();
+    let advertised = catalog.tool_names();
     let plan = {
-        let advertised = state
-            .tools
-            .iter()
-            .map(|tool| tool.function.name.clone())
-            .collect::<Vec<_>>();
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
             input_pipeline: &runtime.input_pipeline,
@@ -1293,11 +1270,6 @@ async fn run_chat_completions(
         } => (started, prefix, *agent_input, *normalized),
     };
 
-    let advertised = state
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect::<Vec<_>>();
     let decision = authorize_pipeline(
         &state.authz,
         if wants_report_pipeline(&normalized) {
@@ -1308,7 +1280,6 @@ async fn run_chat_completions(
         &identity.permissions.codes,
         &normalized.intent,
         wants_report_pipeline(&normalized),
-        &advertised,
         &state.insight_grants.charter,
         &["emit_report".to_string()],
     );
@@ -1365,6 +1336,7 @@ async fn run_chat_completions(
     if stream {
         openai_stream_response(
             &state,
+            &catalog,
             build,
             report,
             initial,
@@ -1383,6 +1355,7 @@ async fn run_chat_completions(
     } else {
         openai_buffered_response(
             &state,
+            &catalog,
             build,
             report,
             initial,
@@ -1455,6 +1428,7 @@ fn openai_refusal(
 #[allow(clippy::too_many_arguments)]
 async fn openai_buffered_response(
     state: &AppState,
+    catalog: &ToolCatalog,
     build: OpenAiPipelineBuilder,
     report: bool,
     initial: AgentPayload,
@@ -1473,6 +1447,7 @@ async fn openai_buffered_response(
 
     let (orchestrator, pipeline_id) = match build(
         state,
+        catalog,
         report,
         effective_data_grant,
         Some(sink.clone()),
@@ -1592,6 +1567,7 @@ async fn openai_buffered_response(
 #[allow(clippy::too_many_arguments)]
 async fn openai_stream_response(
     state: &AppState,
+    catalog: &ToolCatalog,
     build: OpenAiPipelineBuilder,
     report: bool,
     initial: AgentPayload,
@@ -1611,6 +1587,7 @@ async fn openai_stream_response(
 
     let (orchestrator, pipeline_id) = match build(
         state,
+        catalog,
         report,
         effective_data_grant,
         Some(sink.clone()),
@@ -2716,6 +2693,7 @@ mod tests {
         type Selected = Result<(Orchestrator, PipelineId), ClientFault>;
         fn flood_then_fail(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2724,6 +2702,7 @@ mod tests {
         }
         fn fail(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2732,6 +2711,7 @@ mod tests {
         }
         fn panics(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2740,6 +2720,7 @@ mod tests {
         }
         fn not_final(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2748,6 +2729,7 @@ mod tests {
         }
         fn final_answer(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2756,6 +2738,7 @@ mod tests {
         }
         fn final_then_drop_bomb(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             sink: Arc<dyn EventSink>,
@@ -2764,6 +2747,7 @@ mod tests {
         }
         fn unknown_pipeline(
             _: &AppState,
+            _: &ToolCatalog,
             _: &NormalizedInput,
             _: &AuthorizationDecision,
             _: Arc<dyn EventSink>,
@@ -2775,6 +2759,7 @@ mod tests {
         type Built = anyhow::Result<(Orchestrator, PipelineId)>;
         fn build_panics(
             _: &AppState,
+            _: &ToolCatalog,
             _: bool,
             _: &[String],
             sink: Option<Arc<dyn EventSink>>,
@@ -2786,6 +2771,7 @@ mod tests {
         }
         fn build_not_final(
             _: &AppState,
+            _: &ToolCatalog,
             _: bool,
             _: &[String],
             sink: Option<Arc<dyn EventSink>>,
@@ -2795,6 +2781,7 @@ mod tests {
 
         fn allow_all(
             _: &AppState,
+            _: &ToolCatalog,
             _: &IdentityContext,
             _: &NormalizedInput,
         ) -> AuthorizationDecision {

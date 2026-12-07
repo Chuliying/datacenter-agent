@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::agent::wiring::expand_grant;
+use crate::agent::wiring::dedup_grant;
 use crate::config::AuthzConfig;
 
 /// The result of intersecting boot, permission, and intent grants.
@@ -38,16 +38,16 @@ pub fn greeting_scope_allows(
     config: &AuthzConfig,
     permission_codes: &HashSet<String>,
     greeting_fetcher_grant: &[String],
-    advertised: &[String],
 ) -> bool {
-    let required = expand_grant(greeting_fetcher_grant, advertised);
+    let required = dedup_grant(greeting_fetcher_grant);
     if required.is_empty() {
         return false;
     }
     let granted = permission_codes
         .iter()
         .filter_map(|code| config.permission_tools.get(code))
-        .flat_map(|grant| expand_grant(grant, advertised))
+        .flatten()
+        .cloned()
         .collect::<HashSet<_>>();
     required.iter().all(|tool| granted.contains(tool))
 }
@@ -67,13 +67,13 @@ const NON_CAPABILITY_INTENTS: [&str; 2] = ["unknown", "report"];
 pub fn greeting_capabilities(
     config: &AuthzConfig,
     permission_codes: Option<&HashSet<String>>,
-    advertised: &[String],
 ) -> Vec<String> {
     let granted = permission_codes.map(|codes| {
         codes
             .iter()
             .filter_map(|code| config.permission_tools.get(code))
-            .flat_map(|grant| expand_grant(grant, advertised))
+            .flatten()
+            .cloned()
             .collect::<HashSet<_>>()
     });
     let mut capabilities = config
@@ -82,9 +82,7 @@ pub fn greeting_capabilities(
         .filter(|(intent, _)| !NON_CAPABILITY_INTENTS.contains(&intent.as_str()))
         .filter(|(_, required)| match &granted {
             None => true,
-            Some(granted) => expand_grant(required, advertised)
-                .iter()
-                .all(|tool| granted.contains(tool)),
+            Some(granted) => required.iter().all(|tool| granted.contains(tool)),
         })
         .map(|(intent, _)| intent.clone())
         .collect::<Vec<_>>();
@@ -109,32 +107,29 @@ pub fn authorize_pipeline(
     permission_codes: &HashSet<String>,
     intent: &str,
     wants_report_pipeline: bool,
-    advertised: &[String],
     charter_grant: &[String],
     composer_grant: &[String],
 ) -> AuthorizationDecision {
-    let boot_grant = expand_grant(boot_data_grant, advertised);
+    let boot_grant = dedup_grant(boot_data_grant);
     let required_tools = if wants_report_pipeline {
         config
             .intent_tools
             .get("report")
-            .map(|grant| expand_grant(grant, advertised))
+            .map(|grant| dedup_grant(grant))
             .unwrap_or_default()
     } else {
         config
             .intent_tools
             .get(intent)
-            .map(|grant| expand_grant(grant, advertised))
+            .map(|grant| dedup_grant(grant))
             .unwrap_or_default()
     };
 
-    let permission_grant = permission_codes
+    let permission_set: HashSet<String> = permission_codes
         .iter()
         .filter_map(|code| config.permission_tools.get(code))
-        .flat_map(|grant| grant.iter().cloned())
-        .collect::<Vec<_>>();
-    let permission_set: HashSet<String> = expand_grant(&permission_grant, advertised)
-        .into_iter()
+        .flatten()
+        .cloned()
         .collect();
     let required_set: HashSet<String> = required_tools.iter().cloned().collect();
     let effective_data_grant = boot_grant
@@ -155,7 +150,7 @@ pub fn authorize_pipeline(
                     .intent_tools
                     .get(*topic)
                     .map(|tools| {
-                        expand_grant(tools, advertised)
+                        tools
                             .iter()
                             .any(|tool| !effective_data_grant.iter().any(|grant| grant == tool))
                     })
@@ -191,7 +186,7 @@ pub fn authorize_pipeline(
 /// `/ss-chat/stream`'s authorization: permission-set membership instead of intent requirements.
 ///
 /// Holding **any** code in `[authz].ss_chat_permissions` unlocks the full SS grant (intersected
-/// with the advertised MCP set, mirroring [`authorize_pipeline`]'s never-widen rule); holding
+/// with `advertised`, the request's catalog tool names — never widening); holding
 /// none — including holding only the `startrade-power` *parent* page, if the config lists only
 /// sub-pages — refuses. `omitted_topics` stays empty: SS has no degraded mode today, the answer
 /// is all-or-nothing.
@@ -242,12 +237,7 @@ mod tests {
             .expect("shipped config declares authz")
     }
 
-    /// The real `[insight.grants].fetcher` ceiling, not `["*"]`.
-    ///
-    /// Every other test in this module passes a wildcard boot grant, which makes the boot
-    /// leg of the three-way intersection a no-op. A ceiling that fails to cover an intent's
-    /// required tools is therefore invisible to them; this helper exists so at least one
-    /// test spends the shipped ceiling.
+    /// The real `[insight.grants].fetcher` ceiling.
     fn shipped_insight_fetcher_grant() -> Vec<String> {
         crate::config::AppConfig::load("config/config.toml")
             .expect("shipped config should load")
@@ -255,14 +245,15 @@ mod tests {
             .fetcher
     }
 
-    fn advertised() -> Vec<String> {
+    /// Every starcharger data tool, as a boot grant that does not narrow (there is no wildcard).
+    fn all_data_tools() -> Vec<String> {
         [
-            "bill_revenue",
-            "station_revenue_ranking",
-            "bill_charge",
-            "business_metrics",
-            "member_analysis",
-            "bill_member_analysis",
+            "datacenter__bill_revenue",
+            "datacenter__station_revenue_ranking",
+            "datacenter__bill_charge",
+            "datacenter__business_metrics",
+            "datacenter__member_analysis",
+            "datacenter__bill_member_analysis",
         ]
         .into_iter()
         .map(str::to_string)
@@ -284,7 +275,7 @@ mod tests {
             .into_iter()
             .map(str::to_string)
             .collect::<HashSet<_>>();
-        assert!(greeting_scope_allows(&config, &all, &grant, &advertised()));
+        assert!(greeting_scope_allows(&config, &all, &grant));
     }
 
     /// A page-only role (engproj maps to no tools) and a partial role both get the neutral greeting.
@@ -295,33 +286,25 @@ mod tests {
         assert!(!greeting_scope_allows(
             &config,
             &permissions(ENGPROJ),
-            &grant,
-            &advertised()
+            &grant
         ));
         assert!(!greeting_scope_allows(
             &config,
             &permissions(FINANCE),
-            &grant,
-            &advertised()
+            &grant
         ));
-        assert!(!greeting_scope_allows(
-            &config,
-            &HashSet::new(),
-            &grant,
-            &advertised()
-        ));
+        assert!(!greeting_scope_allows(&config, &HashSet::new(), &grant));
     }
 
     /// Capabilities list exactly the intents a caller can run; page-only roles get none.
     #[test]
     fn greeting_capabilities_follow_the_permission_grant() {
         let config = config();
-        let adv = advertised();
         let all = [FINANCE, OPPERF, BIZDEV]
             .into_iter()
             .map(str::to_string)
             .collect::<HashSet<_>>();
-        let full = greeting_capabilities(&config, Some(&all), &adv);
+        let full = greeting_capabilities(&config, Some(&all));
         for intent in ["revenue", "charging", "member", "site-build"] {
             assert!(
                 full.contains(&intent.to_string()),
@@ -332,32 +315,31 @@ mod tests {
         assert!(!full.contains(&"report".to_string()));
         assert!(!full.contains(&SS_CHAT_CAPABILITY.to_string()));
 
-        let finance_only = greeting_capabilities(&config, Some(&permissions(FINANCE)), &adv);
+        let finance_only = greeting_capabilities(&config, Some(&permissions(FINANCE)));
         assert!(finance_only.contains(&"revenue".to_string()));
         assert!(!finance_only.contains(&"charging".to_string()));
         assert!(!finance_only.contains(&"member".to_string()));
 
         // engproj maps to no tools, and `site-build` now requires `business_metrics`: a page-only
         // role has no capability at all (the greeting no longer advertises a topic it will refuse).
-        let page_only = greeting_capabilities(&config, Some(&permissions(ENGPROJ)), &adv);
+        let page_only = greeting_capabilities(&config, Some(&permissions(ENGPROJ)));
         assert!(page_only.is_empty(), "{page_only:?}");
 
-        let none = greeting_capabilities(&config, Some(&HashSet::new()), &adv);
+        let none = greeting_capabilities(&config, Some(&HashSet::new()));
         assert!(none.is_empty(), "{none:?}");
 
         // opperf unlocks `business_metrics`, so it carries both `charging` and `site-build`.
-        let opperf_only = greeting_capabilities(&config, Some(&permissions(OPPERF)), &adv);
+        let opperf_only = greeting_capabilities(&config, Some(&permissions(OPPERF)));
         assert!(opperf_only.contains(&"charging".to_string()));
         assert!(opperf_only.contains(&"site-build".to_string()));
 
         let ss = greeting_capabilities(
             &config,
             Some(&permissions("hdrenewables:elecsvc:startrade-power:finance")),
-            &adv,
         );
         assert!(ss.contains(&SS_CHAT_CAPABILITY.to_string()));
 
-        let legacy = greeting_capabilities(&config, None, &adv);
+        let legacy = greeting_capabilities(&config, None);
         assert!(
             legacy.contains(&"revenue".to_string())
                 && legacy.contains(&SS_CHAT_CAPABILITY.to_string())
@@ -372,16 +354,19 @@ mod tests {
             .into_iter()
             .map(str::to_string)
             .collect::<HashSet<_>>();
-        assert!(!greeting_scope_allows(&config, &all, &[], &advertised()));
+        assert!(!greeting_scope_allows(&config, &all, &[]));
     }
 
     /// The SS gate: any configured startrade-power sub-page unlocks the full SS grant.
     #[test]
     fn ss_chat_any_configured_permission_unlocks_the_grant() {
-        let ss_grant: Vec<String> = ["ss_sunshine_hours", "ss_energy_storage"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let ss_grant: Vec<String> = [
+            "datacenter__ss_sunshine_hours",
+            "datacenter__ss_energy_storage",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         let advertised = ss_grant.clone();
 
         let decision = authorize_ss_chat(
@@ -400,7 +385,7 @@ mod tests {
     /// *parent* page (AC-008's rule carries over) and a starcharger-only permission set.
     #[test]
     fn ss_chat_refuses_parent_only_and_other_unit_permissions() {
-        let ss_grant: Vec<String> = vec!["ss_sunshine_hours".to_string()];
+        let ss_grant: Vec<String> = vec!["datacenter__ss_sunshine_hours".to_string()];
         for code in [
             "hdrenewables:elecsvc:startrade-power",
             "hdrenewables:elecsvc:starcharger:finance",
@@ -429,11 +414,10 @@ mod tests {
         for intent in ["revenue", "charging", "member", "report"] {
             let decision = authorize_pipeline(
                 &config(),
-                &["*".into()],
+                &all_data_tools(),
                 &permissions("hdrenewables:elecsvc:starcharger"),
                 intent,
                 intent == "report",
-                &advertised(),
                 &["emit_chart".into()],
                 &["emit_report".into()],
             );
@@ -455,11 +439,10 @@ mod tests {
     fn ac008_another_business_unit_permission_grants_no_tools() {
         let decision = authorize_pipeline(
             &config(),
-            &["*".into()],
+            &all_data_tools(),
             &permissions("hdrenewables:elecsvc:startrade-power:finance"),
             "revenue",
             false,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
@@ -475,11 +458,10 @@ mod tests {
     fn finance_permission_cannot_authorize_a_member_intent() {
         let decision = authorize_pipeline(
             &config(),
-            &["*".into()],
+            &all_data_tools(),
             &permissions(FINANCE),
             "member",
             false,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
@@ -492,18 +474,17 @@ mod tests {
     fn strict_intent_requires_all_required_tools_not_just_one() {
         let decision = authorize_pipeline(
             &config(),
-            &["bill_revenue".into()],
+            &["datacenter__bill_revenue".into()],
             &permissions(FINANCE),
             "revenue",
             false,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
 
         assert_eq!(
             decision.effective_data_grant,
-            vec!["bill_revenue".to_string()]
+            vec!["datacenter__bill_revenue".to_string()]
         );
         assert!(
             !decision.allowed,
@@ -511,20 +492,19 @@ mod tests {
         );
         assert_eq!(
             decision.omitted_tools,
-            vec!["station_revenue_ranking".to_string()]
+            vec!["datacenter__station_revenue_ranking".to_string()]
         );
     }
 
     #[test]
     /// S-RUNTIME-SEC-02 AC-007
-    fn wildcard_is_expanded_before_intersection_and_output_grants_are_preserved() {
+    fn the_boot_grant_is_intersected_and_output_grants_are_preserved() {
         let decision = authorize_pipeline(
             &config(),
-            &["*".into()],
+            &all_data_tools(),
             &permissions(BIZDEV),
             "member",
             false,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
@@ -532,8 +512,8 @@ mod tests {
         assert_eq!(
             decision.effective_data_grant,
             vec![
-                "member_analysis".to_string(),
-                "bill_member_analysis".to_string()
+                "datacenter__member_analysis".to_string(),
+                "datacenter__bill_member_analysis".to_string()
             ]
         );
         assert!(decision.allowed);
@@ -545,11 +525,10 @@ mod tests {
     fn report_predicate_allows_partial_access_for_a_mixed_prompt() {
         let decision = authorize_pipeline(
             &config(),
-            &["*".into()],
+            &all_data_tools(),
             &permissions(FINANCE),
             "revenue",
             true,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
@@ -562,8 +541,8 @@ mod tests {
         assert_eq!(
             decision.effective_data_grant,
             vec![
-                "bill_revenue".to_string(),
-                "station_revenue_ranking".to_string()
+                "datacenter__bill_revenue".to_string(),
+                "datacenter__station_revenue_ranking".to_string()
             ]
         );
         assert_eq!(decision.omitted_tools.len(), 4);
@@ -573,11 +552,10 @@ mod tests {
     fn unknown_or_empty_required_intent_is_default_deny() {
         let decision = authorize_pipeline(
             &config(),
-            &["*".into()],
+            &all_data_tools(),
             &permissions(OPPERF),
             "unknown",
             false,
-            &advertised(),
             &[],
             &[],
         );
@@ -598,7 +576,6 @@ mod tests {
             &permissions(BIZDEV),
             "member",
             false,
-            &advertised(),
             &["emit_chart".into()],
             &["emit_report".into()],
         );
@@ -613,8 +590,8 @@ mod tests {
         assert_eq!(
             decision.effective_data_grant,
             vec![
-                "member_analysis".to_string(),
-                "bill_member_analysis".to_string()
+                "datacenter__member_analysis".to_string(),
+                "datacenter__bill_member_analysis".to_string()
             ]
         );
     }
