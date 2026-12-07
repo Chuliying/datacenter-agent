@@ -166,8 +166,7 @@ charter = ["emit_chart"]
 template = "report_template/report.html"
 
 # The report pipeline's own tool ceiling, separate from `[insight.grants].fetcher` on
-# purpose. Reports may use the full six-tool snapshot without widening insight's
-# five-tool grant.
+# purpose, so the two can differ (today both list the same six tools).
 #
 # It is a ceiling, not a guarantee: per-request narrowing intersects it with the caller's
 # permissions, and a report with only some topics permitted degrades rather than refusing.

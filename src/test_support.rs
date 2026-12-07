@@ -781,6 +781,9 @@ struct FakeMcpState {
     /// When set, `tools/list` is answered `400 text/plain` echoing the request line and the
     /// `Authorization` header (raw and percent-encoded).
     echo_tools_list: std::sync::atomic::AtomicBool,
+    /// When set, a `tools/list` answer carries this `ttlMs` (SEP-2549): the client may treat the
+    /// list as fresh that long — and rmcp's cache, unless turned off, keeps it after it expires.
+    tools_list_ttl_ms: StdMutex<Option<u64>>,
     /// The `serverInfo` `(name, version)` the handshake answers with.
     server_info: StdMutex<(String, String)>,
     /// The tool name of every `tools/call` that reached the server, in order.
@@ -847,6 +850,7 @@ impl FakeMcpHttp {
             stall_tools_list: StdMutex::new(None),
             silent_discover: Default::default(),
             echo_tools_list: Default::default(),
+            tools_list_ttl_ms: StdMutex::new(None),
             server_info: StdMutex::new(("fake-mcp".into(), "0".into())),
             called: StdMutex::new(Vec::new()),
             deletes: AtomicUsize::new(0),
@@ -990,6 +994,11 @@ impl FakeMcpHttp {
     /// Answer `tools/list` with a `400` echoing the request line and `Authorization` header.
     pub(crate) fn set_echo_tools_list(&self, echo: bool) {
         self.state.echo_tools_list.store(echo, Ordering::SeqCst);
+    }
+
+    /// Answer `tools/list` with this `ttlMs` from now on (`None`: without one, the default).
+    pub(crate) fn set_tools_list_ttl_ms(&self, ttl_ms: Option<u64>) {
+        *self.state.tools_list_ttl_ms.lock().expect("fake MCP lock") = ttl_ms;
     }
 
     /// The tool name of every `tools/call` that reached the server so far, in order.
@@ -1520,9 +1529,12 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
             .await;
         }
         "tools/list" => {
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "jsonrpc": "2.0", "id": id, "result": {"tools": state.tools}
             });
+            if let Some(ttl_ms) = *state.tools_list_ttl_ms.lock().expect("fake MCP lock") {
+                result["result"]["ttlMs"] = ttl_ms.into();
+            }
             respond(
                 &mut socket,
                 "200 OK",

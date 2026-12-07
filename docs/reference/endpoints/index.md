@@ -5,7 +5,7 @@
 
 ## 路由表
 
-Router 由兩個 sub-router `merge` 而成，各自帶自己的 timeout 與 auth layer。**共 6 條。**
+Router 由兩個 sub-router `merge` 而成，各自帶自己的 timeout 與 auth layer。**共 7 條。**
 
 ### Standard group（6 條，120 s timeout，`require_bearer` → 418）
 

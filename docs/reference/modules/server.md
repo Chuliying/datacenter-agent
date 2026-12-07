@@ -126,7 +126,7 @@ ref 記一筆 log。
 |---|---|---|
 | LLM 呼叫失敗：HTTP 錯誤、frame 解不開、連不上、沒有 choice、被截斷、被內容過濾、串流無結束；MCP 工具連續失敗；stage 缺必要產物（`MissingArtifact`）、模型叫了沒授權的工具（`UnknownTool`）、stage 步數用完 | `upstream.error` | 502 |
 | 權限允許，但需要的工具不在這次 request 的快照裡（`authz::decide`） | `upstream.source_unavailable` | 503 |
-| pipeline 建構失敗（四個 selector、`/v1` 兩處）、未知 pipeline、stage 收到不接受的 payload（`Mismatch`）、pipeline 結束時不是 `Final`（`/v1` 與 SSE 路由都是）、pipeline task panic、async-openai 的 request／message builder 拒絕、OpenAI sub-router 的非逾時 middleware 錯誤 | `server.internal` | 500 |
+| pipeline 建構失敗（三個 selector 共四處、`/v1` 兩處）、未知 pipeline、stage 收到不接受的 payload（`Mismatch`）、pipeline 結束時不是 `Final`（`/v1` 與 SSE 路由都是）、pipeline task panic、async-openai 的 request／message builder 拒絕、OpenAI sub-router 的非逾時 middleware 錯誤 | `server.internal` | 500 |
 | runtime prelude 失敗（audit sink 等）、`PermissionDegraded` audit 寫入失敗 | `server.unavailable` | 503 |
 
 串流端點（`/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1` 的 `stream=true`）在 header 送出後失敗時一律是 `200` + 帶 code 的 frame／error 物件；在 header 之前（建構、prelude、授權 audit）失敗時與非串流相同。

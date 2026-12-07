@@ -47,7 +47,7 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
 - `[mcp].tool_call_timeout_ms`：一次 `tools/call` 的時限，也是開機等 MCP 的期限、每次 `tools/list` 的時限、關閉每個 session 的時限；
   HTTP client 的 read timeout 是它加 5 秒。
 - **開機最久多久**：server binary 等 MCP 最多一個 `tool_call_timeout_ms`（到期就以已 ready 的 server 開始服務）。
-  eval CLI 要每台都 ready；失敗時先等到期限、再關掉已開的 session（每個也以同一時限為界），最壞約 2 × `tool_call_timeout_ms`。
+  eval CLI 要每台都 ready；有一台失敗就立刻結束（沒有失敗則在期限結束），再關掉已開的 session（每個也以同一時限為界），最壞約 2 × `tool_call_timeout_ms`。
 - `RUST_LOG` 見下方「log」。
 
 規則與錯誤字句由 `mcp_topology::tests` 釘住（每一種 `TopologyError`、大小寫不分的未使用變數、空白即未設、userinfo URL、token 字元集、
@@ -86,7 +86,7 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
 | `notifications/tools/list_changed`，或 `refresh_interval_ms` 到了 | 探測 |
 | 探測失敗 | unavailable；**先等目前的 backoff** 再重新連線 |
 
-backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後才歸零，所以一台時好時壞的 server 不會每次都從 500 ms 重來；
+backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後才回到初始值 `min(500 ms, retry_backoff_max_ms)`，所以一台時好時壞的 server 不會每次都從 500 ms 重來；
 同一台 server 的兩次探測至少間隔初始 backoff（500 ms）。
 
 - **握手不放棄。** rmcp 3.12.1 丟掉握手 future 時不會結束 worker inline 等待的握手請求（見下方「連線設定」），所以每次連線嘗試以自己的 task
@@ -122,7 +122,7 @@ backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後�
 - 握手：fleet 不給握手設時限（見上「握手不放棄」）；只有開機期限決定**開機**等多久。測試用的 `McpClient::connect_http`（`#[cfg(test)]`）
   把握手包在呼叫時限裡，逾時的錯誤是 `MCP initialize handshake did not finish within <ms> ms`（不含 URL）。沒有時限時，對真的 server 握手**可能永遠等下去**：
   rmcp 0.17 的 server 在每條 POST 請求串流上先送 priming event、之後每 15 秒一個 keep-alive，HTTP client 的 read timeout 因此永遠不會觸發
-  （`a_handshake_the_server_never_answers_ends_at_the_call_timeout`、`tools_list_the_server_never_answers_ends_at_the_call_timeout`）。被放棄的請求：
+  （`a_handshake_the_server_never_answers_ends_at_the_call_timeout`、`tools_list_the_server_never_answers_ends_at_the_callers_bound`）。被放棄的請求：
   - `tools/list`：丟掉 future 就是丟掉 rmcp 的 `list_tools` 請求，它的 `AbandonedRequestGuard` 送出 `notifications/cancelled`，之後那條連線的處理和被放棄的
     `tools/call` 一樣（見「卡住的呼叫」）。
   - 握手：放棄**不會**結束 worker inline 等待的兩個握手請求（discover 沒回答；discover 被拒後 `initialize` 沒回答）。機制與 rmcp 3.12.1 原始碼行號只寫在一處：

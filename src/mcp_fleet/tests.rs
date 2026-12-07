@@ -1325,6 +1325,45 @@ async fn a_session_given_up_after_a_failed_probe_is_closed() {
     .await;
 }
 
+/// A probe whose `tools/list` fails on the transport is a failure, never answered from a cached
+/// list. Real sockets: the server's lists carry a `ttlMs`, which rmcp 3.12.1's response cache
+/// (on by default, with `serve_stale_on_error`) would keep and serve once a re-fetch fails. The
+/// server then goes away; the refresh probe's connect is refused, so the server must become
+/// unavailable. Without `ClientCacheConfig::disabled()` in `McpClient::from_service` the probe
+/// "succeeds" with the stale list and the dead server stays ready (checked).
+#[tokio::test]
+async fn a_probe_failing_on_the_transport_is_not_answered_from_a_cached_list() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        alpha.set_tools_list_ttl_ms(Some(1));
+        let config = policy(
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+        );
+        let fleet = McpFleet::start(
+            &Topology::for_tests(vec![spec("stale", &alpha, false)]),
+            &config,
+            StartMode::Degraded,
+            BTreeSet::new(),
+        )
+        .await
+        .expect("starts");
+        assert!(is_ready(&fleet.catalog(), "stale"));
+        alpha.shut_down().await;
+        let mut rx = fleet.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_for(&mut rx, |c| !is_ready(c, "stale")),
+        )
+        .await
+        .expect("the refresh probe of a server that went away fails (not served from a cache)");
+        assert!(fleet.catalog().tool_names().is_empty());
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
 /// An unavailable server that stays unavailable publishes no new snapshot: the watch version does
 /// not change across failed retries.
 #[tokio::test(start_paused = true)]

@@ -100,7 +100,7 @@ reasoning：它填三張扁平表遠比填一棵 array-of-object-of-array 可靠
 
 它與 `/agent/stream`、`/ss-chat/stream` 同在 streaming nested router 上，因此**identity layer、
 per-actor limiter、global burst limiter、bearer gate 一律適用**。這點由
-`route_contract::ss_report_route_requires_identity_and_a_startrade_permission` 釘住。
+`server::route::tests::ss_report_route_requires_identity_and_a_startrade_permission` 釘住。
 
 ## 記憶體 replay 與 `/ss-chat/stream` 同一家族
 

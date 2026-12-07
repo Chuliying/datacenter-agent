@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error_code`. Every such failure is now sealed (`fault::seal`): logged once — URLs redacted,
   control characters escaped, length capped — under an error ref, and only a stable code, that
   code's fixed sentence and the ref go out. `ResponseFailed.error_code` holds the stable code
-  only (`upstream.error`, `server.internal`, `authz.insufficient`).
+  only (`upstream.error`, `upstream.source_unavailable`, `server.internal`,
+  `authz.insufficient`).
 - **Client-visible change: error text is now a fixed sentence per code plus an error ref.** The
   SSE `error` frame is `{"event":"error","data":"<sentence> (error ref <ref>)","code":"<code>"}`
   and `code` is always present; the OpenAI `message` and the standard envelope's `error` are the
@@ -99,15 +100,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `300000`)**: the cap on the wait between connect attempts to an unavailable MCP server, and how
   often a ready server's tool list is re-read.
 - **`[mcp].tool_call_timeout_ms` (default `60000`).** One `tools/call` (fails as a timeout
-  instead of hanging the request), the whole startup handshake and the whole `tools/list` (all
-  pages) are given up after it — a slow but healthy handshake or listing too. MCP shutdown is not
-  bounded by it: rmcp gives up its session `DELETE` after 5 s. It bounds one call, not a turn:
-  with the upstream hung, a report stage fails after at most (granted data tools + 1) × the
-  timeout.
+  instead of hanging the request) and the whole `tools/list` (all pages) are given up after it —
+  a slow but healthy listing too. It is also the start deadline: boot waits that long for every
+  server's handshake and first listing. A handshake itself is never given up: only the wait ends,
+  the attempt runs on and a late answer is adopted (the server becomes ready then); a server that
+  holds a handshake open with keep-alives holds that one attempt open and stays unavailable until
+  it ends it. MCP shutdown closes each session bounded by it, after waiting for a close already in
+  flight (a session given up after a failed probe, bounded the same way), so shutdown can take up
+  to about twice the timeout. It bounds one call, not a turn: with the upstream hung, a report
+  stage fails after at most (granted data tools + 1) × the timeout.
 - **Time bounds on MCP startup and the MCP HTTP client.** A handshake or `tools/list` the server
   never answers used to hang startup for ever (also against the real server, which keeps every
-  request stream alive with keep-alives); both are now given up after the call timeout. The HTTP
-  client is now built by the agent instead of rmcp (rmcp's had no time bound): read timeout =
+  request stream alive with keep-alives). Startup now waits for them at most the call timeout,
+  and a `tools/list` is given up after it; a handshake is not — it runs on and a late answer is
+  adopted (see `[mcp].tool_call_timeout_ms` above). The HTTP client is now built by the agent
+  instead of rmcp (rmcp's had no time bound): read timeout =
   the call timeout + 5 s (from sending a request to its response headers, connect included, then
   each wait for more body bytes), no connect or total timeout. The read timeout matters only
   where no call timeout applies: a notification stream on which the server sends nothing, or
@@ -193,7 +200,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails a turn that ends without a `done` or `error` frame.
 
 - **`McpClient::connect_http` and `McpHandle::list_openrouter_tools` are gone from the public
-  API**: every caller boots through `boot::start_mcp` and reads tools from the `ToolCatalog`.
+  API**: every caller boots through `boot::start_mcp` (the eval CLI through
+  `boot::start_mcp_all_ready`) and reads tools from the `ToolCatalog`.
   `McpHandle::list_tools_unbounded` returns a typed `ListToolsError` (no `anyhow`).
 - **rmcp 0.17 → 3.12 (client only).** The datacenter-mcp server stays on rmcp 0.17; the client
   connects with `ClientLifecycleMode::Auto` — it probes `server/discover` and falls back to the

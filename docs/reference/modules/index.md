@@ -37,7 +37,7 @@ src/
 ### Sub-agent 層（[`src/agent/`](../../../src/agent/mod.rs)）
 | 模組 | 職責 | 子頁 |
 |---|---|---|
-| `agent` | payload / tool / sub-agent 三份 contract 的移植；insight、report、greeting 三條 pipeline 的組裝與 production wiring | [agent](./agent.md) |
+| `agent` | payload / tool / sub-agent 三份 contract 的移植；insight、ss-chat、report、ss-report、greeting 五條 pipeline 的組裝與 production wiring | [agent](./agent.md) |
 
 ### Runtime 核心（[`src/runtime/`](../../../src/runtime/mod.rs)，與 HTTP 解耦）
 | 模組 | 職責 | 子頁 |

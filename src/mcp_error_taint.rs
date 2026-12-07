@@ -1253,6 +1253,15 @@ async fn tools_list_the_server_never_answers_ends_at_the_callers_bound() {
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // The cancellation is its own POST, which may be counted after the stalled
+            // connection closed: wait for it (bounded), then require exactly one.
+            while fake.cancellations() == 0 {
+                assert!(
+                    closing.elapsed() < STALLED_REQUEST_GRACE,
+                    "{label}: the abandoned list was never cancelled"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             assert_eq!(
                 fake.cancellations(),
                 1,
@@ -1268,6 +1277,7 @@ async fn tools_list_the_server_never_answers_ends_at_the_callers_bound() {
                 handle.list_tools_unbounded().await.expect("listed").len(),
                 DATA_TOOLS.len()
             );
+            assert_eq!(fake.cancellations(), 1, "{label}: no second cancellation");
         }
     })
     .await

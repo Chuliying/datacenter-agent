@@ -17,7 +17,7 @@
 
 `eval --response --live [--baseline <path>]`（預設 baseline `config/runtime/evals/response-baseline.json`；它目前是 `pending`，live 模式因此直接以 `Config` 錯誤結束，要先錄好 baseline）。`runner::run_response_live_with`：
 
-- 讀**寫死的** `config/config.toml`（eval CLI 沒有 `--config` 旗標），以 `boot::start_mcp_all_ready` 開 MCP fleet：與 server binary 同一條 boot 路徑（靜態 grant 檢查 → topology → fleet），差別是**全有或全無**——任何一台啟動失敗或到期限沒就緒，整個 run 以 `RuntimeError::Upstream`（sealed）結束；失敗時要等到期限再加上關閉已開 session 的時間，最壞約 2 × `[mcp].tool_call_timeout_ms`。
+- 讀**寫死的** `config/config.toml`（eval CLI 沒有 `--config` 旗標），以 `boot::start_mcp_all_ready` 開 MCP fleet：與 server binary 同一條 boot 路徑（靜態 grant 檢查 → topology → fleet），差別是**全有或全無**——任何一台啟動失敗或到期限沒就緒，整個 run 以 `RuntimeError::Upstream`（sealed）結束；有一台失敗就立刻結束、沒有失敗則在期限結束，再加上關閉已開 session 的時間，最壞約 2 × `[mcp].tool_call_timeout_ms`。
 - MCP 的 URL 與 token 從**行程環境**讀（`EnvView::from_process`）。eval CLI **不載入 `.env`**（`src/bin/eval.rs` 沒有呼叫 `dotenvy`），所以要先在 shell 裡 export；`OPENROUTER_API_KEY` 與 `OPENROUTER_MODEL` 也一樣。
 - 建正式的 `AppState`（`AppState::without_identity`，不掛 HTTP 身份層），每個 case 以合成的操作者（`LIVE_EVAL_PERMISSION_CODES`，三個 `starcharger` 主題權限碼）走 `/agent/stream` 那一段 turn：prelude、授權收窄、sub-agent pipeline。
 - 一個 case 的 turn 失敗（LLM 或 MCP 錯誤、`upstream.source_unavailable`）只讓那個 case 失敗：regression 行帶的是 client 會看到的 code 與 error ref，細節在 log 裡同一個 ref 那一行；run 繼續。拒答與 fallback 從 SSE frame 的結構判斷（`read_sse_turn`），不看答案文字。

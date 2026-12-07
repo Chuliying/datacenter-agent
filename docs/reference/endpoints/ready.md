@@ -35,7 +35,7 @@ Readiness 探針：服務是否**準備好接流量**。檢查三件事：
 ```
 
 - `mcp`：每一台在 `[mcp.servers.<name>]` 宣告的 server，依名稱排序。`state` 是 `ready` 或 `unavailable`。
-- `missing_tools`：這台 server 的工具裡，被授權（四段 grants 的聯集）卻不在目前目錄裡的，排序過。server
+- `missing_tools`：這台 server 的工具裡，被授權（四段 grants 與 `[authz.permission_tools]`、`[authz.intent_tools]` 的聯集）卻不在目前目錄裡的，排序過。server
   unavailable 時就是它被授權的全部工具。
 - body 只有 config 裡的名字：沒有 URL、沒有錯誤文字。
 

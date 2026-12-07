@@ -24,11 +24,11 @@
 //! detail is logged **once**, together with that ref, and dropped.
 //!
 //! [`FaultCode`] is the closed set of codes a **sealed** failure may carry — exactly the ones some
-//! path seals today (`upstream.error`, `server.unavailable`, `server.internal`). [`StableCode`] is
-//! the whole wire set of [`crate::server::codes`] (the audit's typed `error_code`); every
-//! `FaultCode` converts to it losslessly. The other ten codes (`auth.*`, `identity.*`,
-//! `authz.insufficient`, `rate_limit.*`, `request.invalid`) are answered with authored constant
-//! text by their own middleware and can never be sealed.
+//! path seals today (`upstream.error`, `upstream.source_unavailable`, `server.unavailable`,
+//! `server.internal`). [`StableCode`] is the whole wire set of [`crate::server::codes`] (the
+//! audit's typed `error_code`); every `FaultCode` converts to it losslessly. The other ten codes
+//! (`auth.*`, `identity.*`, `authz.insufficient`, `rate_limit.*`, `request.invalid`) are answered
+//! with authored constant text by their own middleware and can never be sealed.
 //!
 //! There are exactly two ways to get a `ClientFault`:
 //!

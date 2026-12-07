@@ -10,11 +10,11 @@ wire 是標準 OpenAI；內部映射成 `AgentRequest`，跑**同一套** runtim
 
 ## 與其他端點的三個不同
 
-| 面向 | 本端點 | 其他 8 條 |
+| 面向 | 本端點 | 其他 6 條 |
 |---|---|---|
 | Auth 失敗 | `401` + OpenAI error envelope | `418` + 專案 error body |
 | Request timeout | 600 s，逾時回 `504` + **非空** OpenAI envelope | 120 s，逾時回 `504` 空 body |
-| Runtime | **必要**；`RUNTIME_ENABLED=false` 時回 `503` | `/agent/stream` 同樣必要；直接 pipeline 端點不需要 |
+| Runtime | **必要**；`RUNTIME_ENABLED=false` 時回 `503` | `/agent/stream`、`/ss-chat/stream`、`/ss-report` 同樣必要；`/health`、`/ready`、`/greeting` 不需要 |
 
 600 s 是必要的：非串流路徑要等整條 multi-stage pipeline 跑完才能回 `chat.completion`，
 routinely 超過 120 s。

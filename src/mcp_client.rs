@@ -166,8 +166,9 @@ impl ProbeSignal {
 
     /// The server's tool list changed: request a probe, even if one is running.
     pub(crate) fn list_changed(&self) {
-        self.0.relist.store(true, Ordering::Release);
-        self.0.pending.store(true, Ordering::Release);
+        // `SeqCst`, paired with `finish`: see there.
+        self.0.relist.store(true, Ordering::SeqCst);
+        self.0.pending.store(true, Ordering::SeqCst);
         self.0.wake.notify_one();
     }
 
@@ -188,10 +189,31 @@ impl ProbeSignal {
     }
 
     /// The probe that [`begin`](Self::begin) started has finished.
+    ///
+    /// Clear `pending` (1), count the probe (2), then re-check `relist` (3) and request another
+    /// probe if a list change arrived since `begin`. Every interleaving:
+    ///
+    /// - `list_changed` (store `relist`, then `pending`, all four stores/loads `SeqCst`): if (3)
+    ///   reads `relist` false, that store comes after (3), so its `pending` store comes after (1)
+    ///   and `pending` ends true; otherwise (3) sets it. A change is never lost. (Storing the
+    ///   value of a `relist` read made *before* the clear, as this did, let a change landing in
+    ///   between be overwritten with `false` until the next refresh.)
+    /// - `nudge` from a call that started before (2): dropped if it reads the generation after (2)
+    ///   or swaps `pending` before (1); if it swaps after (1) it requests one more probe or
+    ///   coalesces into the one (3) requested — at most one extra, never a loss. From a call that
+    ///   started after (2): its swap comes after (1) (it read the generation (2) wrote), so it
+    ///   requests a probe or coalesces likewise.
+    /// - `requested` / `begin` run on the supervisor that calls this, so neither overlaps it; the
+    ///   supervisor reads `pending` before waiting, so (3) needs no wake-up.
+    ///
+    /// No endless re-probing: (3) requests a probe only if `relist` is set, which only
+    /// `list_changed` sets and `begin` clears — each extra probe needs a change after its `begin`.
     pub(crate) fn finish(&self) {
+        self.0.pending.store(false, Ordering::SeqCst);
         self.0.generation.fetch_add(1, Ordering::AcqRel);
-        let again = self.0.relist.load(Ordering::Acquire);
-        self.0.pending.store(again, Ordering::Release);
+        if self.0.relist.load(Ordering::SeqCst) {
+            self.0.pending.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1495,6 +1517,40 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), test)
             .await
             .expect("the test hung past 30 s — did a timeout under test stop working?")
+    }
+
+    /// Whether a probe is requested right now: `requested()` resolves without waiting.
+    fn probe_requested(signal: &ProbeSignal) -> bool {
+        use futures::FutureExt;
+        signal.requested().now_or_never().is_some()
+    }
+
+    /// A list change that arrives while a probe runs asks for one more probe after it.
+    #[test]
+    fn a_list_change_during_a_probe_requests_another_after_it() {
+        let signal = ProbeSignal::default();
+        signal.list_changed();
+        assert!(probe_requested(&signal));
+        signal.begin();
+        signal.list_changed();
+        signal.finish();
+        assert!(
+            probe_requested(&signal),
+            "the change during the probe is not lost"
+        );
+        signal.begin();
+        signal.finish();
+        assert!(!probe_requested(&signal), "and only one more probe");
+    }
+
+    /// A probe with no list change during it leaves no probe requested.
+    #[test]
+    fn a_probe_without_a_list_change_requests_none_after_it() {
+        let signal = ProbeSignal::default();
+        signal.list_changed();
+        signal.begin();
+        signal.finish();
+        assert!(!probe_requested(&signal));
     }
 
     fn protocol_error(message: String) -> rmcp::ErrorData {
