@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`[mcp].retry_backoff_max_ms` (default `30000`) and `[mcp].refresh_interval_ms` (default
+  `300000`)**: the cap on the wait between connect attempts to an unavailable MCP server, and how
+  often a ready server's tool list is re-read.
 - **`[mcp].tool_call_timeout_ms` (default `60000`).** One `tools/call` (fails as a timeout
   instead of hanging the request), the whole startup handshake and the whole `tools/list` (all
   pages) are given up after it — a slow but healthy handshake or listing too. MCP shutdown is not
@@ -112,6 +115,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Boot no longer waits for every MCP server** (breaking for deploy checks). Static config errors
+  still abort boot. At the deadline (`[mcp].tool_call_timeout_ms`) serving starts with the servers
+  that are ready; the others are `unavailable` and retried in the background (exponential backoff
+  from 500 ms up to `[mcp].retry_backoff_max_ms`, one attempt per server at a time). A ready
+  server's tool list is re-read on `notifications/tools/list_changed`, after a call fails on its
+  connection or session (concurrent failures trigger one re-read), and every
+  `[mcp].refresh_interval_ms`; a failed re-read makes it unavailable until it reconnects. A
+  granted tool no server advertises no longer fails boot; it is logged (`granted MCP tool
+  unavailable`, server and tool). The `eval` binary still requires every server at start.
+- **New stable code `upstream.source_unavailable` (HTTP 503).** Authorization now has three
+  outcomes, in order: no permission → `authz.insufficient` (unchanged); permitted but a tool the
+  request needs is on an unavailable server or not advertised → `503 upstream.source_unavailable`,
+  before any LLM or MCP call, audited as `ResponseFailed { error_code: "upstream.source_unavailable" }`;
+  else the request runs. On `/agent/stream`, `/ss-chat/stream`, `/ss-report/stream` it is the JSON
+  envelope `{"error":"A data source this request needs is temporarily unavailable. (error ref
+  err-…)","code":"upstream.source_unavailable"}` (no stream is opened); on `/v1/chat/completions`
+  the OpenAI error object with `"type":"server_error"` and the same `code`. The missing tool and
+  server are logged under the ref, never sent.
+- **`/ready` reports each MCP server, and has a strict mode.** The body gains `strict` and `mcp`:
+  `[{"name","state":"ready"|"unavailable","missing_tools":[…]}]` (config names only). `200` when
+  the LLM settings are complete and at least one server is ready; with `?strict=true`, `503` while
+  any server is unavailable or any granted tool is missing. A malformed `strict` is `400`.
 - **MCP servers are declared in the config: `[mcp.servers.<name>]`** with `url_env` (a variable
   ending in `_MCP_URL`) and an optional `token_env` (ending in `_MCP_TOKEN`, sent as
   `Authorization: Bearer …` to that server only). The shipped config declares `datacenter` on
@@ -126,7 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server's own name. Every grant must be written with the prefix: there is **no wildcard**
   (`"*"` or `"<server>__*"` fails boot) and **no default grant** — `[insight.grants]`,
   `[report.grants]`, `[ss_chat.grants]` and `[ss_report.grants]` are all required. Boot fails when
-  a grant names an undeclared server or a tool its server did not advertise. A listed tool whose
+  a grant names an undeclared server (a granted tool the server does not advertise is logged, not
+  fatal — see below). A listed tool whose
   prefixed name is over 64 characters or has a character outside `[A-Za-z0-9_-]` is left out
   (logged).
 - **Prompt change: MCP server conventions are per stage and attributed to their server.** The
@@ -141,9 +167,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool array are unchanged.
 - **Boot fails when `[ss_report.grants].fetcher` is empty**, as it already did for
   `[ss_chat.grants].fetcher` (an empty grant built a report with no data tools).
-- **An MCP bearer token (`token_env`) must be an RFC 6750 `b64token`**: ASCII letters, digits and
-  `-._~+/`, optionally followed by `=` padding. Anything else (`"`, `\`, other punctuation) fails
-  boot as before with `InvalidToken`, naming only the variable and server.
+- **An MCP bearer token (`token_env`) must be printable ASCII other than `"` and `\`**: no space,
+  tab, control or non-ASCII character (`id|secret`, `a:b`, JWTs and base64 with `+/=` are
+  accepted). Anything else fails boot as before with `InvalidToken`, naming only the variable and
+  server.
 - **Prompt change: the `emit_ss_report` parameter schema names the data tools by their prefixed
   names** (`datacenter__ss_sunshine_hours`, …; 13 mentions), matching the composer prompt and the
   material keys.

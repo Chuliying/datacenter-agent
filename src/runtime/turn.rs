@@ -70,9 +70,6 @@ pub struct AgentTurnDeps<'a> {
     /// Authorization mappings supplied by the identity-protected HTTP host. Legacy runtime
     /// callers leave this unset, which preserves their existing memory behavior.
     pub authz: Option<&'a crate::config::AuthzConfig>,
-    /// The model-facing names of every tool in the request's catalog snapshot (the SS gate
-    /// intersects its grant with them).
-    pub advertised_tools: &'a [String],
     /// Boot data ceiling for the insight fetcher.
     pub insight_grant: &'a [String],
     /// Boot data ceiling for the SS chat fetcher.
@@ -369,7 +366,6 @@ fn memory_turn_is_allowed(
             authz,
             deps.ss_grant,
             &identity.permissions.codes,
-            deps.advertised_tools,
             &[],
         )
         .allowed;
@@ -551,7 +547,6 @@ mod tests {
                 sessions,
                 audit: &audit,
                 authz: None,
-                advertised_tools: &[],
                 insight_grant: &[],
                 ss_grant: &[],
                 ss_route: false,
@@ -612,18 +607,6 @@ mod tests {
         let policy = RuleAnswerPolicy::new(&cfg.thresholds.confidence);
         let audit_sink = Arc::new(CapturingAuditSink::default());
         let audit = AuditWriter::new(audit_sink, AuditFailurePolicy::FailClosed);
-        let advertised: Vec<String> = [
-            "datacenter__bill_revenue",
-            "datacenter__station_revenue_ranking",
-            "datacenter__bill_charge",
-            "datacenter__business_metrics",
-            "datacenter__member_analysis",
-            "datacenter__bill_member_analysis",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
         let deps = AgentTurnDeps {
             runtime_config: &cfg,
             input_pipeline: &pipeline,
@@ -632,7 +615,6 @@ mod tests {
             sessions: None,
             audit: &audit,
             authz: Some(&authz),
-            advertised_tools: &advertised,
             insight_grant: &insight_grant,
             ss_grant: &[],
             ss_route: false,
@@ -693,10 +675,6 @@ mod tests {
         let policy = RuleAnswerPolicy::new(&cfg.thresholds.confidence);
         let audit_sink = Arc::new(CapturingAuditSink::default());
         let audit = AuditWriter::new(audit_sink, AuditFailurePolicy::FailClosed);
-        let advertised = vec![
-            "datacenter__business_metrics".to_string(),
-            "datacenter__ss_sunshine_hours".to_string(),
-        ];
         let ss_grant = vec!["datacenter__ss_sunshine_hours".to_string()];
         let id = identity(123, &["hdrenewables:elecsvc:startrade-power:finance"]);
 
@@ -708,7 +686,6 @@ mod tests {
             sessions: None,
             audit: &audit,
             authz: Some(&authz),
-            advertised_tools: &advertised,
             insight_grant: &[],
             ss_grant: &ss_grant,
             ss_route: true,
@@ -784,7 +761,6 @@ mod tests {
                 sessions: Some(sessions),
                 audit: &audit,
                 authz: Some(&authz),
-                advertised_tools: &advertised,
                 insight_grant: &insight_grant,
                 ss_grant: &[],
                 ss_route: false,

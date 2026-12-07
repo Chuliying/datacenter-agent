@@ -83,6 +83,7 @@ impl ErrorBody {
 pub fn fault_status(code: FaultCode) -> StatusCode {
     match code {
         FaultCode::UpstreamError => StatusCode::BAD_GATEWAY,
+        FaultCode::SourceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         FaultCode::ServerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         FaultCode::ServerInternal => StatusCode::INTERNAL_SERVER_ERROR,
     }

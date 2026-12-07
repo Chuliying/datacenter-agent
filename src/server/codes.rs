@@ -16,5 +16,8 @@ pub const RATE_LIMIT_GLOBAL: &str = "rate_limit.global";
 pub const RATE_LIMIT_ACTOR: &str = "rate_limit.actor";
 pub const REQUEST_INVALID: &str = "request.invalid";
 pub const UPSTREAM_ERROR: &str = "upstream.error";
+/// A data source the request needs (an MCP server, or a granted tool it no longer advertises) is
+/// unavailable right now. Only ever answered after the caller's permission was granted.
+pub const UPSTREAM_SOURCE_UNAVAILABLE: &str = "upstream.source_unavailable";
 pub const SERVER_UNAVAILABLE: &str = "server.unavailable";
 pub const SERVER_INTERNAL: &str = "server.internal";

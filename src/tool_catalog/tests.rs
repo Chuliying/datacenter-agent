@@ -312,7 +312,7 @@ async fn a_stub_sent_a_prefixed_name_fails_the_test() {
 async fn a_taken_snapshot_survives_a_newer_publication() {
     guarded(async {
         let session = stub_mcp_with_tools(["bill_revenue"]).await;
-        let (sender, receiver) = session.catalog.as_ref().clone().publish();
+        let (sender, receiver) = tokio::sync::watch::channel(session.catalog.clone());
         let taken = receiver.borrow().clone();
         sender
             .send(Arc::new(catalog_of(
@@ -499,38 +499,47 @@ fn every_grant_list_is_checked_and_named() {
     }
 }
 
-// ──── the advertised-grant check ────
+// ──── granted tools a snapshot lacks ────
 
-/// A granted tool its server did not advertise is reported naming the list, the tool and the
-/// server — config names only.
+/// A granted tool its ready server did not advertise is missing as `NotAdvertised`; every tool
+/// of an unavailable server is missing as `ServerUnavailable` — each naming the tool and its
+/// server, config names only. Every shipped grant is present over the full tool set.
 #[tokio::test]
-async fn a_granted_tool_the_server_did_not_advertise_is_reported_by_config_names() {
+async fn a_granted_tool_the_snapshot_lacks_is_reported_with_its_server_and_cause() {
     guarded(async {
-        let config = shipped();
+        let granted = granted_tools(&shipped());
         let all = stub_mcp_with_tools(SHIPPED_TOOLS).await;
-        check_grants_advertised(&config, &all.catalog).expect("every shipped grant advertised");
+        assert_eq!(all.catalog.missing(&granted), vec![]);
 
-        let missing = stub_mcp_with_tools(
+        let lacking = stub_mcp_with_tools(
             SHIPPED_TOOLS
                 .iter()
                 .copied()
                 .filter(|tool| *tool != "ss_ftm_projects"),
         )
         .await;
-        let err = check_grants_advertised(&config, &missing.catalog).expect_err("missing tool");
         assert_eq!(
-            err,
-            GrantError::NotAdvertised {
-                list: "[ss_chat.grants].fetcher".into(),
+            lacking.catalog.missing(&granted),
+            vec![MissingTool {
                 name: "datacenter__ss_ftm_projects".into(),
-                server: "datacenter".into()
-            }
+                server: "datacenter".into(),
+                cause: MissingCause::NotAdvertised,
+            }]
         );
-        assert!(
-            err.to_string()
-                .contains("MCP server `datacenter` did not advertise"),
-            "{err}"
+
+        let down = ToolCatalog::assemble(
+            Vec::new(),
+            vec![(
+                ServerName::parse("datacenter").expect("valid"),
+                std::time::SystemTime::now(),
+            )],
         );
+        let missing = down.missing(&granted);
+        assert_eq!(missing.len(), granted.len());
+        assert!(missing.iter().all(
+            |tool| tool.server == "datacenter" && tool.cause == MissingCause::ServerUnavailable
+        ));
+        assert!(!down.servers().next().expect("declared").is_ready());
     })
     .await;
 }
@@ -663,46 +672,35 @@ async fn ss_report_calls_every_granted_tool_by_wire_name_and_frames_it_prefixed(
     .await;
 }
 
-/// T06 close-out F: a typo in `[authz.permission_tools]` or `[authz.intent_tools]` aborts boot
-/// naming that list, while every pipeline grant is advertised — so the check must walk the authz
-/// lists too, not only the pipeline grants.
+/// T06 close-out F, after T08: a typo in `[authz.permission_tools]` or `[authz.intent_tools]` is a
+/// granted tool the snapshot lacks, while every pipeline grant is advertised — so the granted set
+/// must walk the authz lists too, not only the pipeline grants.
 #[tokio::test]
-async fn a_typo_in_an_authz_list_is_reported_naming_that_list() {
+async fn a_typo_in_an_authz_list_is_a_missing_granted_tool() {
     guarded(async {
         let session = stub_mcp_with_tools(SHIPPED_TOOLS).await;
         let typo = "datacenter__bil_revenue".to_string();
+        let expected = vec![MissingTool {
+            name: typo.clone(),
+            server: "datacenter".into(),
+            cause: MissingCause::NotAdvertised,
+        }];
 
         let mut config = shipped();
         let authz = config.authz.as_mut().expect("shipped authz");
-        let (code, tools) = authz
+        let (_, tools) = authz
             .permission_tools
             .iter_mut()
             .next()
             .expect("a permission row");
-        let code = code.clone();
         tools.push(typo.clone());
-        assert_eq!(
-            check_grants_advertised(&config, &session.catalog),
-            Err(GrantError::NotAdvertised {
-                list: format!("[authz.permission_tools].\"{code}\""),
-                name: typo.clone(),
-                server: "datacenter".into()
-            })
-        );
+        assert_eq!(session.catalog.missing(&granted_tools(&config)), expected);
 
         let mut config = shipped();
         let authz = config.authz.as_mut().expect("shipped authz");
-        let (intent, tools) = authz.intent_tools.iter_mut().next().expect("an intent row");
-        let intent = intent.clone();
+        let (_, tools) = authz.intent_tools.iter_mut().next().expect("an intent row");
         tools.push(typo.clone());
-        assert_eq!(
-            check_grants_advertised(&config, &session.catalog),
-            Err(GrantError::NotAdvertised {
-                list: format!("[authz.intent_tools].{intent}"),
-                name: typo,
-                server: "datacenter".into()
-            })
-        );
+        assert_eq!(session.catalog.missing(&granted_tools(&config)), expected);
     })
     .await;
 }

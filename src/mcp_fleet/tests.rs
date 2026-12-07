@@ -21,6 +21,8 @@
 //! `tools/list` (each answered with server text echoing the path, `?token=` query and
 //! `Authorization` header) log one line under the error's ref that carries none of it.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
@@ -49,14 +51,26 @@ fn entries(names: &[&str]) -> Vec<(ServerName, Option<BearerToken>)> {
         .collect()
 }
 
-/// Start a fleet over in-memory stubs with [`DEADLINE`].
+/// Start an all-or-nothing fleet over in-memory stubs with [`DEADLINE`].
 async fn start_in_memory(stubs: &[Stub]) -> Result<McpFleet, FleetError> {
     let config = timeout_config(DEADLINE);
     let names: Vec<&str> = stubs.iter().map(|stub| stub.0).collect();
-    McpFleet::start_with(entries(&names), DEADLINE, |i| {
+    let stubs: Vec<Stub> = stubs.to_vec();
+    let open_config = config.clone();
+    let connect: Connect = Arc::new(move |i, probe| {
         let (_, tools, listing, instructions) = stubs[i];
-        in_memory_client(tools, listing, instructions, &config)
-    })
+        let config = open_config.clone();
+        Box::pin(
+            async move { in_memory_client(tools, listing, instructions, &config, probe).await },
+        )
+    });
+    McpFleet::start_with(
+        entries(&names),
+        &config,
+        StartMode::AllReady,
+        BTreeSet::new(),
+        connect,
+    )
     .await
 }
 
@@ -92,18 +106,14 @@ async fn two_servers_start_with_their_own_tools_and_instructions() {
         ])
         .await
         .expect("both start");
-        let servers = fleet.servers();
-        let summary: Vec<(&str, Vec<String>, Option<String>)> = servers
-            .iter()
+        let catalog = fleet.catalog();
+        let summary: Vec<(&str, Vec<String>, Option<String>)> = catalog
+            .servers()
             .map(|server| {
                 (
                     server.name().as_str(),
-                    server
-                        .tools()
-                        .iter()
-                        .map(|tool| tool.name.clone())
-                        .collect(),
-                    server.instructions().map(str::to_string),
+                    server.tools().to_vec(),
+                    server.conventions().map(str::to_string),
                 )
             })
             .collect();
@@ -112,10 +122,10 @@ async fn two_servers_start_with_their_own_tools_and_instructions() {
             [
                 (
                     "alpha",
-                    vec!["a_one".to_string(), "a_two".to_string()],
+                    vec!["alpha__a_one".to_string(), "alpha__a_two".to_string()],
                     Some("alpha rules".to_string())
                 ),
-                ("beta", vec!["b_one".to_string()], None),
+                ("beta", vec!["beta__b_one".to_string()], None),
             ]
         );
         fleet.shutdown().await;
@@ -176,7 +186,10 @@ async fn servers_start_concurrently_so_two_slow_ones_fit_one_deadline() {
         .await
         .expect("both fit one deadline when concurrent");
         assert!(started.elapsed() < DEADLINE, "{:?}", started.elapsed());
-        assert_eq!(fleet.servers().len(), 2);
+        assert_eq!(
+            fleet.catalog().servers().filter(|s| s.is_ready()).count(),
+            2
+        );
         fleet.shutdown().await;
     })
     .await;
@@ -194,7 +207,13 @@ fn spec(name: &str, fake: &FakeMcpHttp, with_token: bool) -> ServerSpec {
 
 async fn start_http(specs: Vec<ServerSpec>, deadline: Duration) -> Result<McpFleet, FleetError> {
     install_tracing_capture();
-    McpFleet::start(&Topology::for_tests(specs), &timeout_config(deadline)).await
+    McpFleet::start(
+        &Topology::for_tests(specs),
+        &timeout_config(deadline),
+        StartMode::AllReady,
+        BTreeSet::new(),
+    )
+    .await
 }
 
 /// Neither marker of `fake` (URL path, URL token, bearer token), nor any URL, is in `text`.
@@ -320,9 +339,10 @@ async fn the_token_goes_to_its_own_server_only() {
         )
         .await
         .expect("both start");
-        for (server, tool) in fleet.servers().iter().zip(["a_one", "b_one"]) {
-            server
-                .handle()
+        let catalog = fleet.catalog();
+        for (name, tool) in [("alpha__a_one", "a_one"), ("beta__b_one", "b_one")] {
+            let (handle, _) = catalog.route(name).expect("routed");
+            handle
                 .call_tool_text(tool, Default::default())
                 .await
                 .expect("the call succeeds");
@@ -359,7 +379,7 @@ async fn a_cross_origin_redirect_does_not_carry_the_token() {
         let fleet = start_http(vec![spec("alpha", &alpha, true)], Duration::from_secs(5))
             .await
             .expect("starts");
-        let handle = fleet.servers()[0].handle();
+        let (handle, _) = fleet.catalog().route("alpha__a_one").expect("routed");
 
         alpha.set_mode(FakeMcpMode::Redirect {
             status: 307,
@@ -656,25 +676,406 @@ async fn a_start_failure_message_is_logged_as_one_escaped_line_with_urls_redacte
     .await;
 }
 
-/// A failed close is logged as one escaped line, URLs redacted.
-#[test]
-fn a_close_failure_is_logged_as_one_escaped_line_with_urls_redacted() {
+/// A failed close is logged as one escaped line, URLs redacted — driven through `close_all`, the
+/// shutdown's own close loop (T07 close-out C), with a close that fails with a newline, a forged
+/// `key="v"` field and a URL carrying credentials, host, path and a token query. Checked: logging
+/// `{err:#}` raw in `log_close_failure` (or skipping it in `close_all`) fails this test.
+#[tokio::test]
+async fn a_close_failure_is_logged_as_one_escaped_line_with_urls_redacted() {
     install_tracing_capture();
-    let err =
-        anyhow::anyhow!("H2-CLOSE-FAILURE bad\nkey=\"H2forged\" https://user:pass@host.example/y")
-            .context("cancelling the MCP service");
-    log_close_failure(&ServerName::parse("alpha").expect("valid name"), &err);
+    let sessions = vec![(ServerName::parse("alpha").expect("valid name"), ())];
+    close_all(sessions, Duration::from_secs(1), |()| async {
+        Err(anyhow::anyhow!(
+            "H2-CLOSE-FAILURE bad\nkey=\"H2forged\" \
+             https://user:pass@h2host.example/h2path?token=H2TOKEN"
+        )
+        .context("cancelling the MCP service"))
+    })
+    .await;
     let log = captured_log();
     let lines: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("H2-CLOSE-FAILURE") || line.contains("H2forged"))
         .collect();
     assert_eq!(lines.len(), 1, "{lines:#?}");
+    let line = lines[0];
+    assert!(line.contains("MCP session close failed"), "{line}");
+    assert!(line.contains("server=alpha"), "{line}");
+    assert!(line.contains("bad\\u{a}key="), "{line}");
     assert!(
-        lines[0].contains("MCP session close failed"),
-        "{}",
-        lines[0]
+        !line.contains(" key=\"H2forged\""),
+        "a forged field: {line}"
     );
-    assert!(lines[0].contains("bad\\u{a}key="), "{}", lines[0]);
-    assert!(!lines[0].contains("user:pass"), "{}", lines[0]);
+    for secret in ["user:pass", "h2host.example", "h2path", "H2TOKEN"] {
+        assert!(!line.contains(secret), "{secret}: {line}");
+    }
+}
+
+// ──── the supervisor (T08) ────
+
+use crate::test_support::StubControl;
+use crate::tool_catalog::ToolCatalog;
+
+/// An `[mcp]` policy: `deadline` (call timeout and start deadline), backoff cap, refresh interval.
+fn policy(deadline: Duration, backoff_max: Duration, refresh: Duration) -> McpConfig {
+    McpConfig {
+        retry_backoff_max_ms: std::num::NonZeroU64::new(backoff_max.as_millis() as u64)
+            .expect("non-zero"),
+        refresh_interval_ms: std::num::NonZeroU64::new(refresh.as_millis() as u64)
+            .expect("non-zero"),
+        ..timeout_config(deadline)
+    }
+}
+
+/// Start a fleet over in-memory stubs driven by `controls` (one per server, in name order).
+async fn start_controlled(
+    servers: &[(&str, &StubControl)],
+    config: &McpConfig,
+    mode: StartMode,
+) -> Result<McpFleet, FleetError> {
+    McpFleet::start_over_stubs(servers, config, mode, BTreeSet::new()).await
+}
+
+/// Wait until the published catalog satisfies `ready` (the test's `guarded` bounds the wait).
+async fn wait_for(rx: &mut CatalogReceiver, ready: impl Fn(&ToolCatalog) -> bool) {
+    rx.wait_for(|catalog| ready(catalog))
+        .await
+        .expect("the fleet is alive");
+}
+
+fn is_ready(catalog: &ToolCatalog, server: &str) -> bool {
+    catalog.server(server).is_some_and(|s| s.is_ready())
+}
+
+/// Degraded start: beta's `tools/list` never answers, so start returns at exactly the deadline
+/// with alpha ready and beta unavailable (no error); beta is retried in the background, and once
+/// it answers it becomes ready in a newly published snapshot — no restart. Under `AllReady` the
+/// same setup is `NotReady` (`a_tools_list_that_never_answers_fails_start_at_the_deadline`).
+#[tokio::test(start_paused = true)]
+async fn degraded_start_serves_the_ready_server_at_the_deadline_and_recovers_the_other() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let beta = StubControl::new(&["b_one"], StubListing::Never, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let started = tokio::time::Instant::now();
+        let fleet = start_controlled(
+            &[("alpha", &alpha), ("beta", &beta)],
+            &config,
+            StartMode::Degraded,
+        )
+        .await
+        .expect("a degraded start never fails on upstream state");
+        assert_one_deadline(started.elapsed());
+        let catalog = fleet.catalog();
+        assert!(is_ready(&catalog, "alpha"));
+        assert!(!is_ready(&catalog, "beta"));
+        assert_eq!(catalog.tool_names(), ["alpha__a_one"]);
+
+        beta.set_listing(StubListing::Answer);
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| is_ready(c, "beta")).await;
+        assert!(fleet.catalog().lookup("beta__b_one").is_some());
+        assert!(beta.connects() >= 2, "beta was reconnected");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A server whose connect fails at once does not hold a degraded start until the deadline: start
+/// returns when every server's first attempt has ended.
+#[tokio::test(start_paused = true)]
+async fn a_degraded_start_returns_once_every_first_attempt_ended() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let beta = StubControl::new(&["b_one"], StubListing::Answer, None);
+        beta.set_refuse_connect(true);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let started = tokio::time::Instant::now();
+        let fleet = start_controlled(
+            &[("alpha", &alpha), ("beta", &beta)],
+            &config,
+            StartMode::Degraded,
+        )
+        .await
+        .expect("starts");
+        assert!(started.elapsed() < DEADLINE / 10, "{:?}", started.elapsed());
+        assert!(!is_ready(&fleet.catalog(), "beta"));
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Backoff: a server whose connect always fails is retried after 0.5 s, then 1 s, 2 s, then at the
+/// cap (`retry_backoff_max_ms` = 3 s) every 3 s — not faster, not slower.
+#[tokio::test(start_paused = true)]
+async fn retries_back_off_exponentially_up_to_the_configured_cap() {
+    guarded(async {
+        let beta = StubControl::new(&["b_one"], StubListing::Answer, None);
+        beta.set_refuse_connect(true);
+        let config = policy(DEADLINE, Duration::from_secs(3), Duration::from_secs(3600));
+        let t0 = tokio::time::Instant::now();
+        let fleet = start_controlled(&[("beta", &beta)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        // Attempts at 0, 0.5, 1.5, 3.5, 6.5, 9.5 s.
+        for (at_ms, expected) in [
+            (400, 1),
+            (600, 2),
+            (1_400, 2),
+            (1_600, 3),
+            (3_400, 3),
+            (3_600, 4),
+            (6_400, 4),
+            (6_600, 5),
+            (9_400, 5),
+            (9_600, 6),
+        ] {
+            tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+            assert_eq!(beta.connects(), expected, "at {at_ms} ms");
+        }
+        beta.set_refuse_connect(false);
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| is_ready(c, "beta")).await;
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Nudge coalescing: ten concurrent `tools/call`s failing as `SessionLost` — one every 100 ms, so
+/// most fail after the first one's probe already finished — trigger exactly ONE probe
+/// (`tools/list`), and the server stays ready because the probe succeeds. Without the
+/// generation gate in `ProbeSignal::nudge` every failure after a finished probe would probe again
+/// (checked: 10 lists); without the nudge there would be none before the hour-long refresh.
+#[tokio::test(start_paused = true)]
+async fn ten_concurrent_failing_calls_trigger_exactly_one_probe() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        let lists_at_start = alpha.lists();
+        alpha.set_calls_lose_session(true);
+        alpha.set_call_stagger(Duration::from_millis(100));
+        let (handle, wire) = {
+            let catalog = fleet.catalog();
+            let (handle, wire) = catalog.route("alpha__a_one").expect("routed");
+            (handle, wire.to_string())
+        };
+        let failures = futures::future::join_all(
+            (0..10).map(|_| handle.call_tool_text(&wire, Default::default())),
+        )
+        .await;
+        for failure in failures {
+            assert_eq!(
+                failure.expect_err("the call fails").kind(),
+                crate::mcp_client::ToolFailureKind::SessionLost
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alpha.lists() - lists_at_start, 1, "exactly one probe");
+        assert!(is_ready(&fleet.catalog(), "alpha"));
+        // A later failure (a call started after that probe finished) probes again: coalescing is
+        // not a mute.
+        alpha.set_call_stagger(Duration::ZERO);
+        let _ = handle.call_tool_text(&wire, Default::default()).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alpha.lists() - lists_at_start, 2);
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// `notifications/tools/list_changed` re-lists at once: a removed tool leaves the catalog and an
+/// added one joins it, in a newly published snapshot, and the change is logged naming the server
+/// and the tools.
+#[tokio::test(start_paused = true)]
+async fn a_list_changed_notification_publishes_the_new_tool_list_and_logs_the_difference() {
+    guarded(async {
+        install_tracing_capture();
+        let alpha = StubControl::new(&["l8_keep", "l8_gone"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        let before = fleet.catalog();
+        alpha.set_tools(&["l8_keep", "l8_new"]);
+        alpha.notify_list_changed().await;
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| c.lookup("alpha__l8_new").is_some()).await;
+        let after = fleet.catalog();
+        assert_eq!(after.tool_names(), ["alpha__l8_keep", "alpha__l8_new"]);
+        assert_eq!(before.tool_names(), ["alpha__l8_gone", "alpha__l8_keep"]);
+        let log = captured_log();
+        let line = log
+            .lines()
+            .find(|line| line.contains("MCP tool catalog changed") && line.contains("l8_new"))
+            .expect("the change is logged");
+        assert!(line.contains("server=alpha"), "{line}");
+        assert!(line.contains("added=[\"alpha__l8_new\"]"), "{line}");
+        assert!(line.contains("removed=[\"alpha__l8_gone\"]"), "{line}");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// The periodic refresh: a tool list changed without a notification is picked up when
+/// `refresh_interval_ms` has passed, not before.
+#[tokio::test(start_paused = true)]
+async fn the_periodic_refresh_picks_up_a_silent_tool_change() {
+    guarded(async {
+        let alpha = StubControl::new(&["p1_old"], StubListing::Answer, None);
+        let refresh = Duration::from_secs(20);
+        let config = policy(DEADLINE, Duration::from_secs(1), refresh);
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        alpha.set_tools(&["p1_new"]);
+        tokio::time::sleep(refresh - Duration::from_secs(1)).await;
+        assert!(fleet.catalog().lookup("alpha__p1_old").is_some());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(fleet.catalog().lookup("alpha__p1_new").is_some());
+        assert!(fleet.catalog().lookup("alpha__p1_old").is_none());
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A failed probe makes the server unavailable (its tools leave the catalog) and it is
+/// reconnected; when it lists again it is ready again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_probe_makes_the_server_unavailable_until_it_lists_again() {
+    guarded(async {
+        let alpha = StubControl::new(&["a_one"], StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(1), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        let mut rx = fleet.subscribe();
+        alpha.set_listing(StubListing::Error("p2 down"));
+        alpha.notify_list_changed().await;
+        wait_for(&mut rx, |c| !is_ready(c, "alpha")).await;
+        assert!(fleet.catalog().tool_names().is_empty());
+        alpha.set_listing(StubListing::Answer);
+        wait_for(&mut rx, |c| is_ready(c, "alpha")).await;
+        assert!(alpha.connects() >= 2, "a new session was opened");
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A handshake answered after the start deadline is adopted, not abandoned: the one attempt in
+/// flight at the deadline is the one that makes the server ready (one connect, no second
+/// handshake started meanwhile), so its session is a session the fleet owns and closes.
+#[tokio::test(start_paused = true)]
+async fn a_handshake_answered_after_the_deadline_is_adopted_not_abandoned() {
+    guarded(async {
+        let beta = StubControl::new(&["b_one"], StubListing::Answer, None);
+        beta.set_connect_delay(Some(DEADLINE * 2));
+        let config = policy(
+            DEADLINE,
+            Duration::from_millis(100),
+            Duration::from_secs(3600),
+        );
+        let fleet = start_controlled(&[("beta", &beta)], &config, StartMode::Degraded)
+            .await
+            .expect("starts");
+        assert!(!is_ready(&fleet.catalog(), "beta"));
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| is_ready(c, "beta")).await;
+        assert_eq!(
+            beta.connects(),
+            1,
+            "no second handshake while the first was in flight"
+        );
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// The retry leak bound (item 3), over real sockets: a server that accepts the handshake and
+/// answers only keep-alives, never `initialize`. Across many retry periods (call timeout 150 ms,
+/// backoff cap 20 ms, 1.5 s) the fleet has ONE handshake in flight — one `initialize` received,
+/// at most one connection held — where abandoning each attempt at a deadline would have stacked
+/// one kept-alive connection per attempt. The healthy server beside it is served meanwhile.
+#[tokio::test]
+async fn retries_never_stack_handshakes_on_a_server_that_never_answers() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        let beta = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["b_one"]).await;
+        beta.set_init_mode(FakeInitMode::PrimedKeepAlive(Duration::from_millis(50)));
+        let config = policy(
+            Duration::from_millis(150),
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+        );
+        let fleet = McpFleet::start(
+            &Topology::for_tests(vec![
+                spec("alpha", &alpha, false),
+                spec("beta", &beta, false),
+            ]),
+            &config,
+            StartMode::Degraded,
+            BTreeSet::new(),
+        )
+        .await
+        .expect("starts");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let catalog = fleet.catalog();
+        assert!(is_ready(&catalog, "alpha"));
+        assert!(!is_ready(&catalog, "beta"));
+        assert_eq!(
+            beta.initializes(),
+            1,
+            "one handshake in flight, never a second"
+        );
+        assert!(beta.hung_open() <= 1, "open: {}", beta.hung_open());
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// Shutdown order: the supervisor stops first, then the sessions are closed, each bounded.
+/// After `shutdown` returns, the ready server has seen its `DELETE`, and the server that was
+/// being retried (every `initialize` answered 500, backoff cap 20 ms) sees no further attempt —
+/// nothing reconnects after the close. A ready server that hangs on `DELETE` bounds the close at
+/// the call timeout.
+#[tokio::test]
+async fn shutdown_stops_the_supervisor_then_closes_each_session_bounded() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        let beta = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["b_one"]).await;
+        beta.set_init_mode(FakeInitMode::Http500);
+        let call = Duration::from_millis(400);
+        let config = policy(call, Duration::from_millis(20), Duration::from_secs(3600));
+        let fleet = McpFleet::start(
+            &Topology::for_tests(vec![
+                spec("alpha", &alpha, false),
+                spec("beta", &beta, false),
+            ]),
+            &config,
+            StartMode::Degraded,
+            BTreeSet::new(),
+        )
+        .await
+        .expect("starts");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(beta.initializes() >= 3, "beta is being retried");
+        alpha.set_stall_deletes(true);
+        let started = std::time::Instant::now();
+        fleet.shutdown().await;
+        let elapsed = started.elapsed();
+        assert_eq!(alpha.deletes(), 1, "the ready session is closed");
+        assert!(elapsed < call * 3, "the close is bounded: {elapsed:?}");
+        let attempts = beta.initializes();
+        let alpha_inits = alpha.initializes();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(beta.initializes(), attempts, "no retry after shutdown");
+        assert_eq!(
+            alpha.initializes(),
+            alpha_inits,
+            "no reconnect after the close"
+        );
+    })
+    .await;
 }

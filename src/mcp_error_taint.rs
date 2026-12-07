@@ -266,10 +266,13 @@ pub(crate) async fn connect_with(fake: &FakeMcpHttp, timeout: Duration) -> McpCl
         BearerToken::for_tests(fake.bearer_marker.clone()),
     );
     let config = timeout_config(timeout);
-    tokio::time::timeout(timeout, McpClient::open(&endpoint, Some(&token), &config))
-        .await
-        .expect("the fake MCP handshake should finish within the call timeout")
-        .expect("the fake MCP handshake should succeed")
+    tokio::time::timeout(
+        timeout,
+        McpClient::open(&endpoint, Some(&token), &config, Default::default()),
+    )
+    .await
+    .expect("the fake MCP handshake should finish within the call timeout")
+    .expect("the fake MCP handshake should succeed")
 }
 
 fn bill_revenue_tool(client: &McpClient) -> McpTool {
@@ -407,8 +410,14 @@ async fn the_registered_line_escapes_the_upstreams_name_and_version() {
     guarded(async {
         let tag = format!("INFO-{}", uuid::Uuid::new_v4().simple());
         let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, DATA_TOOLS).await;
+        // T07 close-out D: the name also carries a credentialed URL and 10 kB of padding, so the
+        // line shows both fields went through `log_field` (URL redacted, length capped).
         fake.set_server_info(
-            &format!("name-{tag}\nlevel=ERROR forged=\"value\""),
+            &format!(
+                "name-{tag}\nlevel=ERROR forged=\"value\" \
+                 https://user:pass@h3host.example/h3path?token=H3TOKEN {}",
+                "N".repeat(10_000)
+            ),
             &format!("version-{tag}\r\nforged=\"value\""),
         );
         let _client = connect(&fake).await;
@@ -439,6 +448,18 @@ async fn the_registered_line_escapes_the_upstreams_name_and_version() {
             !log.lines()
                 .any(|line| line.starts_with("level=ERROR forged")),
             "a forged line"
+        );
+        for secret in ["user:pass", "h3host.example", "h3path", "H3TOKEN"] {
+            assert!(
+                !lines[0].contains(secret),
+                "`{secret}` in the registered line"
+            );
+        }
+        assert!(lines[0].contains("…[cut]"), "the name is capped");
+        assert!(
+            lines[0].len() < 2 * crate::mcp_client::LOG_FIELD_MAX_CHARS + 1_000,
+            "the line is bounded: {} bytes",
+            lines[0].len()
         );
     })
     .await;

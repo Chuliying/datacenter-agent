@@ -345,7 +345,7 @@
 
 ### T07 | stage-toolset-single-render
 
-- Status: in_progress
+- Status: done
 - Depends On: [T06, T04]
 
 #### Intent
@@ -370,9 +370,19 @@
 - bash scripts/check-doc-links.sh
 - 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md#T07-EVIDENCE | cargo fmt -- --check
+- PASS | local:../implement-report.md#T07-EVIDENCE | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md#T07-EVIDENCE | cargo test
+- PASS | local:../implement-report.md#T07-EVIDENCE | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md#T07-EVIDENCE | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md#T07-EVIDENCE | bash scripts/check-doc-links.sh
+- PASS | local:../implement-report.md#T07-EVIDENCE | 兩位全新 reviewer（行為與洩漏路徑／測試是否擋得住）的審查沒有未解的 Critical 或 Important
+
 ### T08 | catalog-refresh-availability-ready
 
-- Status: pending
+- Status: in_progress
 - Depends On: [T07, T03]
 
 #### Intent

@@ -1,9 +1,23 @@
-//! Per-request authorization grant narrowing.
+//! Per-request authorization: grant narrowing, then availability.
+//!
+//! A request has three outcomes ([`AuthzOutcome`], plan 5.5), decided in this order:
+//!
+//! 1. **permission** — Falcon permission codes and config only ([`authorize_pipeline`],
+//!    [`authorize_ss_chat`]); nothing about any upstream's state goes in. Refused →
+//!    `authz.insufficient`.
+//! 2. **availability** — the permitted tools against the request's ONE catalog snapshot
+//!    ([`decide`]). A tool the snapshot lacks (its server unavailable, or no longer advertising
+//!    it) → `upstream.source_unavailable`, HTTP 503.
+//! 3. otherwise allowed.
+//!
+//! The order is the point: availability is looked at only for a caller already permitted, so a
+//! caller without permission never learns that a source is down.
 
 use std::collections::HashSet;
 
 use crate::agent::toolset::dedup_grant;
 use crate::config::AuthzConfig;
+use crate::tool_catalog::{MissingTool, ToolCatalog};
 
 /// The result of intersecting boot, permission, and intent grants.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -185,16 +199,15 @@ pub fn authorize_pipeline(
 
 /// `/ss-chat/stream`'s authorization: permission-set membership instead of intent requirements.
 ///
-/// Holding **any** code in `[authz].ss_chat_permissions` unlocks the full SS grant (intersected
-/// with `advertised`, the request's catalog tool names — never widening); holding
+/// Holding **any** code in `[authz].ss_chat_permissions` unlocks the full SS grant; holding
 /// none — including holding only the `startrade-power` *parent* page, if the config lists only
-/// sub-pages — refuses. `omitted_topics` stays empty: SS has no degraded mode today, the answer
-/// is all-or-nothing.
+/// sub-pages — refuses. Permission only: whether the grant's tools are available right now is
+/// [`decide`]'s question, asked after this one. `omitted_topics` stays empty: SS has no degraded
+/// mode today, the answer is all-or-nothing.
 pub fn authorize_ss_chat(
     config: &AuthzConfig,
     ss_grant: &[String],
     permission_codes: &std::collections::HashSet<String>,
-    advertised: &[String],
     charter_grant: &[String],
 ) -> AuthorizationDecision {
     let allowed = config
@@ -202,11 +215,7 @@ pub fn authorize_ss_chat(
         .iter()
         .any(|code| permission_codes.contains(code));
     let effective_data_grant = if allowed {
-        ss_grant
-            .iter()
-            .filter(|tool| advertised.iter().any(|name| name == *tool))
-            .cloned()
-            .collect()
+        ss_grant.to_vec()
     } else {
         Vec::new()
     };
@@ -219,6 +228,40 @@ pub fn authorize_ss_chat(
         charter_grant: charter_grant.to_vec(),
         composer_grant: Vec::new(),
         report_pipeline: false,
+    }
+}
+
+/// A request's authorization outcome (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthzOutcome {
+    /// Permitted, and every permitted tool is in the snapshot.
+    Allowed(AuthorizationDecision),
+    /// Not permitted (`authz.insufficient`). Decided without looking at the snapshot.
+    Insufficient(AuthorizationDecision),
+    /// Permitted, but these permitted tools are not in the snapshot
+    /// (`upstream.source_unavailable`).
+    SourceUnavailable(Vec<MissingTool>),
+}
+
+/// The availability half: a permission `decision` against the request's `catalog` snapshot.
+/// A refused decision is returned as [`AuthzOutcome::Insufficient`] before the snapshot is read;
+/// a permitted one is [`AuthzOutcome::SourceUnavailable`] when any tool it would hand a stage —
+/// data grant, charter grant, composer grant — is missing from the snapshot.
+pub fn decide(decision: AuthorizationDecision, catalog: &ToolCatalog) -> AuthzOutcome {
+    if !decision.allowed {
+        return AuthzOutcome::Insufficient(decision);
+    }
+    let missing = catalog.missing(
+        decision
+            .effective_data_grant
+            .iter()
+            .chain(&decision.charter_grant)
+            .chain(&decision.composer_grant),
+    );
+    if missing.is_empty() {
+        AuthzOutcome::Allowed(decision)
+    } else {
+        AuthzOutcome::SourceUnavailable(missing)
     }
 }
 
@@ -367,13 +410,10 @@ mod tests {
         .into_iter()
         .map(str::to_string)
         .collect();
-        let advertised = ss_grant.clone();
-
         let decision = authorize_ss_chat(
             &config(),
             &ss_grant,
             &permissions("hdrenewables:elecsvc:startrade-power:finance"),
-            &advertised,
             &["emit_chart".into()],
         );
         assert!(decision.allowed);
@@ -394,7 +434,6 @@ mod tests {
                 &config(),
                 &ss_grant,
                 &permissions(code),
-                &ss_grant.clone(),
                 &["emit_chart".into()],
             );
             assert!(!decision.allowed, "`{code}` must not unlock the SS grant");

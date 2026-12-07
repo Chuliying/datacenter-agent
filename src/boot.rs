@@ -13,65 +13,91 @@
 // limitations under the License.
 
 //! The MCP half of boot, shared by the server binary and the eval CLI: config → static grant
-//! check → topology → fleet → [`ToolCatalog`] → the advertised-grant check.
+//! check → topology → fleet (its supervisor) → the first [`ToolCatalog`] snapshot.
 //!
 //! It takes the whole [`AppConfig`], not an `McpConfig`, so a caller cannot hand the fleet a
 //! policy other than the loaded `[mcp]` table.
+//!
+//! Only config errors stop boot (Q3): a static grant error, an unusable topology. What the
+//! upstreams do does not: [`start_mcp`] serves with the servers ready at the start deadline, and a
+//! granted tool a ready server did not advertise is logged (server and tool) and answered
+//! `upstream.source_unavailable` when a request needs it. [`start_mcp_all_ready`] keeps the
+//! all-or-nothing start for the eval CLI's live mode.
+
+use std::sync::Arc;
 
 use crate::config::AppConfig;
-use crate::mcp_fleet::{FleetError, McpFleet};
+use crate::mcp_fleet::{FleetError, McpFleet, StartMode};
 use crate::mcp_topology::{EnvView, ServerName, Topology, TopologyError};
-use crate::tool_catalog::{check_grants, check_grants_advertised, GrantError, ToolCatalog};
+use crate::tool_catalog::{check_grants, granted_tools, GrantError, ToolCatalog};
 
-/// The started fleet and the catalog built from it.
+/// The started fleet and the snapshot it published at the end of start.
 pub struct BootedMcp {
-    /// Every connected server; shut it down when serving ends.
+    /// The supervisor of every declared server; subscribe to it for
+    /// [`AppState`](crate::appstate::AppState) and shut it down when serving ends.
     pub fleet: McpFleet,
-    /// The tool catalog of every connected server; publish it
-    /// ([`ToolCatalog::publish`]) for [`AppState`](crate::appstate::AppState).
-    pub catalog: ToolCatalog,
+    /// The catalog at the end of start.
+    pub catalog: Arc<ToolCatalog>,
 }
 
 impl BootedMcp {
-    /// The connected servers' names, in name order.
+    /// Every declared server's name, in name order.
     pub fn server_names(&self) -> Vec<&ServerName> {
-        self.fleet.servers().iter().map(|s| s.name()).collect()
+        self.fleet.server_names().iter().collect()
     }
 }
 
 /// Why the MCP half of boot failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
-    /// A grant cannot work: the static check, before anything connects, or a granted tool its
-    /// server did not advertise.
+    /// A grant cannot work (the static check, before anything connects).
     #[error(transparent)]
     Grants(#[from] GrantError),
     /// The declared topology is unusable (config or environment).
     #[error(transparent)]
     Topology(#[from] TopologyError),
-    /// A server failed to start, or not every server was ready by the deadline.
+    /// [`start_mcp_all_ready`] only: a server failed to start, or not every server was ready by
+    /// the deadline.
     #[error(transparent)]
     Fleet(#[from] FleetError),
 }
 
 /// Check `app_config`'s grants ([`check_grants`], no network), resolve its `[mcp.servers]`
-/// against `env`, start the fleet under its `[mcp]` policy, build the [`ToolCatalog`], and check
-/// that every granted tool was advertised ([`check_grants_advertised`]).
+/// against `env`, and start the fleet under its `[mcp]` policy in [`StartMode::Degraded`]: it
+/// returns once every server's first attempt has ended, or at the start deadline, with whatever
+/// is ready; the rest are retried in the background.
 ///
 /// # Errors
 ///
-/// [`BootError`]; when the fleet failed or a granted tool was not advertised, every session that
-/// opened is already closed.
+/// [`BootError::Grants`] or [`BootError::Topology`] — config errors only.
 pub async fn start_mcp(app_config: &AppConfig, env: &EnvView) -> Result<BootedMcp, BootError> {
+    start(app_config, env, StartMode::Degraded).await
+}
+
+/// [`start_mcp`], all-or-nothing ([`StartMode::AllReady`]): the eval CLI's live mode, whose
+/// numbers would silently describe a partial fleet otherwise.
+///
+/// # Errors
+///
+/// As [`start_mcp`], and [`BootError::Fleet`] when a server failed or was not ready by the
+/// deadline; every session that opened is already closed.
+pub async fn start_mcp_all_ready(
+    app_config: &AppConfig,
+    env: &EnvView,
+) -> Result<BootedMcp, BootError> {
+    start(app_config, env, StartMode::AllReady).await
+}
+
+async fn start(
+    app_config: &AppConfig,
+    env: &EnvView,
+    mode: StartMode,
+) -> Result<BootedMcp, BootError> {
     check_grants(app_config)?;
     let topology = Topology::resolve(&app_config.mcp, env)?;
-    let fleet = McpFleet::start(&topology, &app_config.mcp).await?;
-    let catalog = ToolCatalog::from_fleet(&fleet);
-    // Until T08 a granted tool its server did not advertise aborts boot; this is the one place.
-    if let Err(err) = check_grants_advertised(app_config, &catalog) {
-        fleet.shutdown().await;
-        return Err(err.into());
-    }
+    let fleet =
+        McpFleet::start(&topology, &app_config.mcp, mode, granted_tools(app_config)).await?;
+    let catalog = fleet.catalog();
     Ok(BootedMcp { fleet, catalog })
 }
 
@@ -141,7 +167,10 @@ mod tests {
 
             fake.set_stall_tools_list(true);
             let started = Instant::now();
-            let err = tokio::time::timeout(Duration::from_secs(10), start_mcp(&config, &env))
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                start_mcp_all_ready(&config, &env),
+            )
                 .await
                 .expect("boot ends within the guard")
                 .err()
@@ -193,11 +222,12 @@ mod tests {
         .await;
     }
 
-    /// A granted tool its server did not advertise aborts boot, naming the server and the tool,
-    /// and the session that opened is closed (the server saw its `DELETE`).
+    /// A granted tool its server did not advertise no longer aborts boot: boot succeeds, the
+    /// tool is not in the catalog, and the log names the server and the tool.
     #[tokio::test]
-    async fn a_granted_tool_the_server_did_not_advertise_aborts_boot() {
+    async fn a_granted_tool_the_server_did_not_advertise_is_logged_not_fatal() {
         guarded(async {
+            crate::test_support::install_tracing_capture();
             let advertised: Vec<&str> = SHIPPED_TOOLS
                 .iter()
                 .copied()
@@ -206,18 +236,23 @@ mod tests {
             let fake = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &advertised).await;
             let env = EnvView::from_pairs([("DATACENTER_MCP_URL", fake.url.clone())]);
             let config = app_config(2_000, &[("datacenter", "DATACENTER_MCP_URL")]);
-            let err = start_mcp(&config, &env).await.err().expect("boot aborts");
+            let booted = start_mcp(&config, &env).await.expect("boots");
+            assert!(booted
+                .catalog
+                .lookup("datacenter__ss_ftm_projects")
+                .is_none());
+            assert!(booted.catalog.lookup("datacenter__bill_revenue").is_some());
+            let log = crate::mcp_error_taint::captured_log();
             assert!(
-                matches!(&err, BootError::Grants(GrantError::NotAdvertised { server, name, .. })
-                    if server == "datacenter" && name == "datacenter__ss_ftm_projects"),
-                "{err}"
+                log.lines()
+                    .any(|line| line.contains("granted MCP tool unavailable")
+                        && line.contains("server=datacenter")
+                        && line.contains("tool=datacenter__ss_ftm_projects")
+                        && line.contains("not advertised")),
+                "{log}"
             );
-            let text = err.to_string();
-            assert!(
-                text.contains("datacenter") && text.contains("ss_ftm_projects"),
-                "{text}"
-            );
-            assert_eq!(fake.deletes(), 1, "the opened session is closed");
+            booted.fleet.shutdown().await;
+            assert_eq!(fake.deletes(), 1, "the session is closed at shutdown");
         })
         .await;
     }

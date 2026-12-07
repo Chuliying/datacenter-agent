@@ -60,6 +60,9 @@ const FORGED_LOG_PREFIX: &str = "2099-01-01T00:00:00.000000Z ERROR datacenter_ag
 fn golden_sentence(code: &str) -> &'static str {
     match code {
         "upstream.error" => "An upstream service failed while handling this request.",
+        "upstream.source_unavailable" => {
+            "A data source this request needs is temporarily unavailable."
+        }
         "server.unavailable" => "The service is temporarily unavailable.",
         "server.internal" => "The server failed while handling this request.",
         other => panic!("no golden sentence for `{other}` in this test module"),
@@ -654,14 +657,16 @@ struct BuildFailure {
 }
 
 /// Each handler site that builds a pipeline — the four `select_*` selectors and the OpenAI
-/// endpoint's buffered and streaming builds — fails, and the client sees `server.internal`
-/// (`500`) with the sentence and a ref, and audit one `ResponseFailed` with that code.
+/// endpoint's buffered and streaming builds — fails, and the client sees the sentence of its code
+/// and a ref, and audit one `ResponseFailed` with that code.
 ///
-/// Two ways to fail: a charter grant naming an MCP tool the server never advertised (the tool
-/// name, a marker, is in the `anyhow` error), or an LLM client whose `X-Title` header value is
-/// invalid (the chain names the env var and the header).
+/// Two ways to fail: an LLM client whose `X-Title` header value is invalid (the chain names the
+/// env var and the header) → `server.internal` (`500`); or a charter grant naming a tool the
+/// request's snapshot does not have (a marker) → since T08 the pre-run availability check answers
+/// `upstream.source_unavailable` (`503`) before any build — the marker only in the log line under
+/// the client's ref, never on the wire or in audit.
 #[tokio::test]
-async fn every_pipeline_construction_site_fails_as_server_internal_and_leaks_nothing() {
+async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
     guarded(async {
         let sites = [
             BuildFailure {
@@ -731,16 +736,24 @@ async fn every_pipeline_construction_site_fails_as_server_internal_and_leaks_not
                 body,
                 audit: audit.records(),
             };
+            let (status, code) = if site.break_llm {
+                (StatusCode::INTERNAL_SERVER_ERROR, "server.internal")
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream.source_unavailable",
+                )
+            };
             let ref_id = assert_fault_outward(
                 &label,
                 &out,
                 site.surface,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server.internal",
+                status,
+                code,
                 true,
                 &[tool.as_str()],
             );
-            let line = assert_sealed_once(&ref_id, "server.internal", &[tool.as_str()]);
+            let line = assert_sealed_once(&ref_id, code, &[tool.as_str()]);
             if !site.break_llm {
                 assert!(
                     line.contains(&tool),

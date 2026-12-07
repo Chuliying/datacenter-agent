@@ -1369,3 +1369,51 @@ The conventions below come from MCP server `datacenter`. Its tools carry the `da
 - 共用 gate（`gate.sh <worktree> <target> 10`）在未 commit 的 T07 樹上：fmt、clippy、`cargo test --offline`（lib 509）、兩個 eval、doc link、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。
 - 逐行讀過：`agent/toolset.rs` 全檔、`wiring.rs` 的七個 `StageToolset::resolve` 呼叫點、T06 修正輪的 `is_b64token`、`EmptyFetcher`。
 - 觀察：conventions 區塊在渲染時才由這個 toolset 持有的工具決定，沒有工具的 server 不會出現；charter 與 composer 只持有內建工具，prompt 與改動前相同；fetcher 的 conventions 標題多了一段 server 歸屬說明（模型看到的文字有變，列入請使用者確認的項目）。
+
+## T08-EVIDENCE
+
+規則 → 測試（每條都以手改 mutation 確認會失敗，見最後一欄）
+
+| 規則 | 測試 | 怎麼確認會抓到 |
+|---|---|---|
+| 降級開機：到時限即服務、已就緒的可用 | `mcp_fleet::tests::degraded_start_serves_the_ready_server_at_the_deadline_and_recovers_the_other`、`source_availability::a_request_needing_a_down_server_is_source_unavailable_and_recovers_without_restart` | 斷言 elapsed 在 [deadline, 3×deadline) 與 datacenter 被呼叫 |
+| 需要未就緒 server → 503 `upstream.source_unavailable`（兩條路由、audit、log 有 ref/server/tool） | 同上、`a_granted_tool_that_disappears_on_refresh_is_source_unavailable_and_logged` | 斷言 status、body 形狀、audit code ∈ `StableCode::ALL` |
+| 權限先於可用性 | 同上（無 opperf 時 eng 仍 down → `authz.insufficient`） | mutant「先查 intent 工具可用性」→ 503，測試失敗 |
+| 恢復不需重啟 | 同上（eng 改回應後下一個請求成功、eng 被呼叫） | — |
+| 一個請求一份快照 | `source_availability::a_snapshot_published_mid_request_does_not_change_that_request` | mutant：`authorize_agent_route` 或 `select_pipeline` 改讀 `state.tool_catalog()` → 503，失敗 |
+| nudge 合併：十個並發失敗 → 一次 probe | `mcp_fleet::tests::ten_concurrent_failing_calls_trigger_exactly_one_probe` | 拿掉 `ProbeSignal::nudge` 的 generation 檢查 → 10 次 list |
+| backoff 指數到上限 | `retries_back_off_exponentially_up_to_the_configured_cap`（paused time） | 逐點斷言 connects 次數 |
+| list_changed / 定期刷新 / probe 失敗 | `a_list_changed_notification_publishes_the_new_tool_list_and_logs_the_difference`、`the_periodic_refresh_picks_up_a_silent_tool_change`、`a_failed_probe_makes_the_server_unavailable_until_it_lists_again` | — |
+| 重試不堆積握手（item 3，真 socket） | `retries_never_stack_handshakes_on_a_server_that_never_answers`、`a_handshake_answered_after_the_deadline_is_adopted_not_abandoned` | mutant「每次 attempt 在 call timeout 放棄」→ initializes 10，失敗 |
+| 關機順序：先停 supervisor，再逐一有界關 session | `shutdown_stops_the_supervisor_then_closes_each_session_bounded` | 斷言 DELETE==1、關閉有界、之後無重試 |
+| `/ready` 預設與 strict、只用 config 名稱、壞參數 400 | `source_availability::ready_reports_each_server_and_strict_requires_every_granted_tool` | — |
+| 授權拒答不讀快照前即決定；未廣告的 grant 不再中止開機 | `boot::tests::a_granted_tool_the_server_did_not_advertise_is_logged_not_fatal`、`tool_catalog::tests::a_granted_tool_the_snapshot_lacks_is_reported_with_its_server_and_cause` | — |
+| taint：新 code 的固定句子 | `fault_taint` golden sentence、`every_pipeline_construction_site_fails_sealed_and_leaks_nothing` | — |
+
+新 config key：`[mcp].retry_backoff_max_ms`（預設 30000）、`[mcp].refresh_interval_ms`（預設 300000）。開機時限仍是 `tool_call_timeout_ms`。
+
+### Gate（T08 + T07 收尾，lib 528）
+
+```
+### exit=0 :: cargo fmt -- --check
+### exit=0 :: cargo clippy --offline --all-targets --all-features -- -D warnings
+### exit=0 :: cargo test --offline
+### exit=0 :: cargo run --offline --bin eval -- --pipeline-only
+### exit=0 :: cargo run --offline --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+### exit=0 :: bash scripts/check-doc-links.sh
+### exit=0 :: bash .agent/skills/_shared/scripts/work-items.sh check
+### exit=0 :: python3 .agent/skills/_shared/plan-sync/scripts/planctl.py check --plan-dir docs/work/mcp-multi-server-refactor/plan
+### stability :: 10/10 green
+### GATE PASS
+```
+
+### T08 編排者複驗（2026-12-07）
+
+- 共用 gate（`gate.sh <worktree> <target> 10`）在未 commit 的 T08 樹上（含 T07 審查收尾）：fmt、clippy、`cargo test --offline`、兩個 eval、doc link、work-items、planctl 全部 `exit=0`，lib 穩定性 10/10，`### GATE PASS`。
+- 逐行讀過正式程式的差異：`mcp_fleet.rs` 全檔（supervisor）、`mcp_client.rs` 的 `ProbeSignal` 與 `ClientEvents`、`server/authz.rs` 的 `decide`、`server/handler.rs` 的三個授權入口與 `/ready`、`tool_catalog.rs` 的 `missing`／`assemble`／`log_changes`、`boot.rs`、`main.rs`、`fault.rs`、`mcp_topology.rs` 的 token 字元集。`agent/wiring.rs` 只有測試變動。
+- 觀察：
+  - 權限判斷（`authorize_pipeline`、`authorize_ss_chat`）不再接觸目錄；可用性只在 `decide` 裡、而且只對已經允許的請求查。SS 路由原本「缺工具就悄悄把 grant 變窄」的行為消失，改成 503。
+  - 新代碼 `upstream.source_unavailable` 是 `FaultCode` 的第四個值，句子是 `&'static str`；缺的工具與 server 只進 log（`seal` 的 detail，都是 config 名稱）。
+  - supervisor 不放棄握手：每次 connect 是獨立 task、同一台同時只有一個；代價是用 keep-alive 撐住握手的 server 會一直是 unavailable，直到那次嘗試結束（已寫在模組文件與 CHANGELOG）。
+  - 交給 reviewer 特別確認的兩點：probe 失敗後「立刻重連並把 backoff 重設」，加上 `list_changed` 不合併，壞掉或惡意的上游能不能讓 supervisor 連續重連或連續重列（每一輪至少一次網路往返，但沒有下限間隔）；`log_changes` 把新增與移除的工具名整批放進一行（名字已過字元集與 64 字上限，數量沒有上限）。
+  - 本機既有的 `datacenter-mcp` 執行檔只廣告六個 starcharger 工具、沒有 `ss_*`：T08 之前這會讓開機中止，現在開機成功、`/ready?strict=true` 回 503、SS 路由回 `upstream.source_unavailable`。本機端到端驗證會用到這個行為。

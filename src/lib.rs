@@ -42,3 +42,7 @@ mod mcp_error_taint;
 /// Session recovery of the MCP client after the server forgets the session (B3). Test-only.
 #[cfg(test)]
 mod mcp_session_recovery;
+/// The availability half of authorization through the real router: degraded fleet, the
+/// `upstream.source_unavailable` code, `/ready`, one snapshot per request. Test-only.
+#[cfg(test)]
+mod source_availability;

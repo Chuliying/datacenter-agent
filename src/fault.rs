@@ -80,6 +80,8 @@ pub enum StableCode {
     RequestInvalid,
     /// [`codes::UPSTREAM_ERROR`]: the LLM provider, the MCP data server or the model failed.
     UpstreamError,
+    /// [`codes::UPSTREAM_SOURCE_UNAVAILABLE`]: a data source the request needs is unavailable.
+    UpstreamSourceUnavailable,
     /// [`codes::SERVER_UNAVAILABLE`]: this service cannot serve the request right now.
     ServerUnavailable,
     /// [`codes::SERVER_INTERNAL`]: this service failed (configuration, wiring, a panic).
@@ -88,7 +90,7 @@ pub enum StableCode {
 
 impl StableCode {
     /// Every code, in the order of [`crate::server::codes`].
-    pub const ALL: [StableCode; 13] = [
+    pub const ALL: [StableCode; 14] = [
         StableCode::AuthServiceTokenInvalid,
         StableCode::IdentityHeaderMissing,
         StableCode::IdentityTokenRefreshable,
@@ -100,6 +102,7 @@ impl StableCode {
         StableCode::RateLimitActor,
         StableCode::RequestInvalid,
         StableCode::UpstreamError,
+        StableCode::UpstreamSourceUnavailable,
         StableCode::ServerUnavailable,
         StableCode::ServerInternal,
     ];
@@ -118,6 +121,7 @@ impl StableCode {
             StableCode::RateLimitActor => codes::RATE_LIMIT_ACTOR,
             StableCode::RequestInvalid => codes::REQUEST_INVALID,
             StableCode::UpstreamError => codes::UPSTREAM_ERROR,
+            StableCode::UpstreamSourceUnavailable => codes::UPSTREAM_SOURCE_UNAVAILABLE,
             StableCode::ServerUnavailable => codes::SERVER_UNAVAILABLE,
             StableCode::ServerInternal => codes::SERVER_INTERNAL,
         }
@@ -167,6 +171,11 @@ impl serde::Serialize for StableCode {
 pub enum FaultCode {
     /// [`codes::UPSTREAM_ERROR`]: the LLM provider, the MCP data server or the model failed.
     UpstreamError,
+    /// [`codes::UPSTREAM_SOURCE_UNAVAILABLE`]: a tool the caller IS permitted is not in the
+    /// request's catalog snapshot (its server is unavailable, or no longer advertises it). Sealed
+    /// only by the pre-run availability check (`server::authz::decide`), after the permission
+    /// check, so a caller without permission never sees it.
+    SourceUnavailable,
     /// [`codes::SERVER_UNAVAILABLE`]: this service cannot serve the request right now (the
     /// runtime prelude or the authorization audit failed).
     ServerUnavailable,
@@ -176,8 +185,9 @@ pub enum FaultCode {
 
 impl FaultCode {
     /// Every fault code.
-    pub const ALL: [FaultCode; 3] = [
+    pub const ALL: [FaultCode; 4] = [
         FaultCode::UpstreamError,
+        FaultCode::SourceUnavailable,
         FaultCode::ServerUnavailable,
         FaultCode::ServerInternal,
     ];
@@ -191,6 +201,7 @@ impl FaultCode {
     pub const fn stable(self) -> StableCode {
         match self {
             FaultCode::UpstreamError => StableCode::UpstreamError,
+            FaultCode::SourceUnavailable => StableCode::UpstreamSourceUnavailable,
             FaultCode::ServerUnavailable => StableCode::ServerUnavailable,
             FaultCode::ServerInternal => StableCode::ServerInternal,
         }
@@ -201,6 +212,9 @@ impl FaultCode {
     pub const fn sentence(self) -> &'static str {
         match self {
             FaultCode::UpstreamError => "An upstream service failed while handling this request.",
+            FaultCode::SourceUnavailable => {
+                "A data source this request needs is temporarily unavailable."
+            }
             FaultCode::ServerUnavailable => "The service is temporarily unavailable.",
             FaultCode::ServerInternal => "The server failed while handling this request.",
         }
@@ -444,6 +458,7 @@ mod tests {
             "rate_limit.actor",
             "request.invalid",
             "upstream.error",
+            "upstream.source_unavailable",
             "server.unavailable",
             "server.internal",
         ];
@@ -462,7 +477,12 @@ mod tests {
     /// Every fault code converts to the full set without loss: same wire string.
     #[test]
     fn every_fault_code_is_a_stable_code_with_the_same_wire_string() {
-        let golden = ["upstream.error", "server.unavailable", "server.internal"];
+        let golden = [
+            "upstream.error",
+            "upstream.source_unavailable",
+            "server.unavailable",
+            "server.internal",
+        ];
         let actual: Vec<&str> = FaultCode::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(actual, golden);
         for code in FaultCode::ALL {
@@ -480,6 +500,10 @@ mod tests {
             (
                 FaultCode::UpstreamError,
                 "An upstream service failed while handling this request.",
+            ),
+            (
+                FaultCode::SourceUnavailable,
+                "A data source this request needs is temporarily unavailable.",
             ),
             (
                 FaultCode::ServerUnavailable,

@@ -33,25 +33,34 @@
 //! snapshot and returns that server's handle and the wire name. Two servers advertising the same
 //! wire name are two different tools.
 //!
-//! **Publication.** The snapshot is published through a [`tokio::sync::watch`] channel
-//! ([`ToolCatalog::publish`]); [`AppState`](crate::appstate::AppState) holds the receiver. A request
-//! takes ONE snapshot (an `Arc`) at its start and hands it down, so its prompt, tool array,
-//! authorization and routing all come from the same catalog even if a newer one is published
-//! meanwhile.
+//! **Server states.** Every declared server is in every snapshot, [`ServerState::Ready`] (with
+//! its tools and conventions) or [`ServerState::Unavailable`] (no tools). A tool of an unavailable
+//! server is simply not in the catalog.
+//!
+//! **Publication.** The snapshot is published through a [`tokio::sync::watch`] channel whose
+//! sender the fleet's supervisor owns ([`McpFleet`](crate::mcp_fleet::McpFleet)); every change of
+//! a server's state or tool list publishes a new one. [`AppState`](crate::appstate::AppState)
+//! holds the receiver. A request takes ONE snapshot (an `Arc`) at its start and hands it down, so
+//! its authorization, prompt, tool array and routing all come from the same catalog even if a
+//! newer one is published meanwhile.
 //!
 //! **Grant checks.** [`check_grants`] is the static half (config only, no network, the first
-//! thing boot does); [`check_grants_advertised`] is the one place that compares grants with what
-//! the connected servers advertised.
+//! thing boot does). Grants meet what the servers advertised only through
+//! [`ToolCatalog::missing`]: a granted tool that is not in a snapshot does not stop anything at
+//! boot; the supervisor logs it (server and tool) whenever it publishes, and a request that needs
+//! it is answered `upstream.source_unavailable`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tokio::sync::watch;
 
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, AuthzConfig, InsightGrants, ReportGrants, SsChatGrants, SsReportGrants,
+};
 use crate::mcp_client::{log_field, ListedTool, McpHandle};
-use crate::mcp_fleet::McpFleet;
 use crate::mcp_topology::ServerName;
 
 /// The longest model-facing tool name (the function-name limit of the chat-completions API).
@@ -146,11 +155,25 @@ pub enum CatalogTool<'a> {
     Mcp(&'a McpToolEntry),
 }
 
-/// One connected server in the snapshot.
+/// Whether a server can be called in a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    /// Connected and listed: its admitted tools are in the catalog.
+    Ready,
+    /// Not connected, or its last `tools/list` failed, since this time. None of its tools is in
+    /// the catalog; the supervisor keeps retrying.
+    Unavailable {
+        /// When it became unavailable (for a server never ready: when boot started).
+        since: SystemTime,
+    },
+}
+
+/// One declared server in the snapshot.
 #[derive(Clone)]
 pub struct CatalogServer {
     name: ServerName,
-    handle: McpHandle,
+    state: ServerState,
+    handle: Option<McpHandle>,
     conventions: Option<String>,
     tools: Vec<String>,
 }
@@ -161,12 +184,24 @@ impl CatalogServer {
         &self.name
     }
 
-    /// The server's handshake instructions (its tool conventions), if it sent any.
+    /// Ready or unavailable.
+    pub fn state(&self) -> ServerState {
+        self.state
+    }
+
+    /// Whether it is [`ServerState::Ready`].
+    pub fn is_ready(&self) -> bool {
+        self.state == ServerState::Ready
+    }
+
+    /// The server's handshake instructions (its tool conventions), if it sent any; `None` while
+    /// unavailable.
     pub fn conventions(&self) -> Option<&str> {
         self.conventions.as_deref()
     }
 
-    /// Its admitted tools' model-facing names, in the order it listed them.
+    /// Its admitted tools' model-facing names, in the order it listed them; empty while
+    /// unavailable.
     pub fn tools(&self) -> &[String] {
         &self.tools
     }
@@ -176,6 +211,7 @@ impl fmt::Debug for CatalogServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CatalogServer")
             .field("name", &self.name)
+            .field("state", &self.state)
             .field("tools", &self.tools)
             .finish_non_exhaustive()
     }
@@ -190,6 +226,96 @@ pub(crate) struct ServerListing {
     pub(crate) conventions: Option<String>,
 }
 
+/// One ready server after admission: built once per `tools/list`, so a rejected tool is logged
+/// once per listing, not once per published snapshot.
+#[derive(Clone)]
+pub(crate) struct AdmittedServer {
+    server: CatalogServer,
+    tools: Vec<(String, McpToolEntry)>,
+}
+
+impl AdmittedServer {
+    /// Admit every tool of `listing` whose name passes (see the module docs), logging every one
+    /// that does not.
+    pub(crate) fn admit(listing: ServerListing) -> Self {
+        let mut admitted = Vec::new();
+        let mut entries: Vec<(String, McpToolEntry)> = Vec::new();
+        for tool in listing.tools {
+            let prefixed = prefixed_name(&listing.name, &tool.name);
+            let rejected = if tool.name.is_empty() || !tool.name.chars().all(is_function_name_char)
+            {
+                Some("the name is empty or has a character outside [A-Za-z0-9_-]")
+            } else if prefixed.len() > TOOL_NAME_MAX_LEN {
+                Some("the prefixed name is longer than 64 characters")
+            } else if entries.iter().any(|(name, _)| *name == prefixed) {
+                Some("the server listed this name more than once")
+            } else {
+                None
+            };
+            if let Some(reason) = rejected {
+                // `?` quotes the escaped name, so nothing in it can pose as another field.
+                tracing::warn!(
+                    server = %listing.name,
+                    tool = ?log_field(&tool.name),
+                    reason,
+                    "MCP tool not admitted to the tool catalog"
+                );
+                continue;
+            }
+            admitted.push(prefixed.clone());
+            entries.push((
+                prefixed,
+                McpToolEntry {
+                    server: listing.name.clone(),
+                    wire_name: tool.name,
+                    description: tool.description,
+                    parameters: tool.parameters,
+                },
+            ));
+        }
+        Self {
+            server: CatalogServer {
+                name: listing.name,
+                state: ServerState::Ready,
+                handle: Some(listing.handle),
+                conventions: listing.conventions,
+                tools: admitted,
+            },
+            tools: entries,
+        }
+    }
+}
+
+/// A granted tool a snapshot does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingTool {
+    /// The granted (model-facing) name — config text.
+    pub name: String,
+    /// The server its prefix names — config text.
+    pub server: String,
+    /// Why it is missing.
+    pub cause: MissingCause,
+}
+
+/// Why a granted tool is missing from a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingCause {
+    /// Its server is unavailable.
+    ServerUnavailable,
+    /// Its server is ready but did not advertise it.
+    NotAdvertised,
+}
+
+impl MissingCause {
+    /// A fixed phrase for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerUnavailable => "server unavailable",
+            Self::NotAdvertised => "not advertised by its server",
+        }
+    }
+}
+
 /// The immutable snapshot (see the module docs).
 #[derive(Clone, Debug)]
 pub struct ToolCatalog {
@@ -201,79 +327,39 @@ pub struct ToolCatalog {
 pub type CatalogReceiver = watch::Receiver<Arc<ToolCatalog>>;
 
 impl ToolCatalog {
-    /// Build the snapshot from each server's listing, admitting every tool whose name passes (see
-    /// the module docs) and logging every one that does not.
+    /// The snapshot of `listings`, every server ready (admission as in [`AdmittedServer::admit`]).
+    #[cfg(test)]
     pub(crate) fn build(listings: Vec<ServerListing>) -> Self {
+        Self::assemble(
+            listings.into_iter().map(AdmittedServer::admit).collect(),
+            Vec::new(),
+        )
+    }
+
+    /// The snapshot of `ready` servers and `unavailable` ones.
+    pub(crate) fn assemble(
+        ready: Vec<AdmittedServer>,
+        unavailable: Vec<(ServerName, SystemTime)>,
+    ) -> Self {
         let mut servers = BTreeMap::new();
         let mut tools = BTreeMap::new();
-        for listing in listings {
-            let mut admitted = Vec::new();
-            for tool in listing.tools {
-                let prefixed = prefixed_name(&listing.name, &tool.name);
-                let rejected =
-                    if tool.name.is_empty() || !tool.name.chars().all(is_function_name_char) {
-                        Some("the name is empty or has a character outside [A-Za-z0-9_-]")
-                    } else if prefixed.len() > TOOL_NAME_MAX_LEN {
-                        Some("the prefixed name is longer than 64 characters")
-                    } else if tools.contains_key(&prefixed) {
-                        Some("the server listed this name more than once")
-                    } else {
-                        None
-                    };
-                if let Some(reason) = rejected {
-                    // `?` quotes the escaped name, so nothing in it can pose as another field.
-                    tracing::warn!(
-                        server = %listing.name,
-                        tool = ?log_field(&tool.name),
-                        reason,
-                        "MCP tool not admitted to the tool catalog"
-                    );
-                    continue;
-                }
-                admitted.push(prefixed.clone());
-                tools.insert(
-                    prefixed,
-                    McpToolEntry {
-                        server: listing.name.clone(),
-                        wire_name: tool.name,
-                        description: tool.description,
-                        parameters: tool.parameters,
-                    },
-                );
-            }
+        for admitted in ready {
+            tools.extend(admitted.tools);
+            servers.insert(admitted.server.name.clone(), admitted.server);
+        }
+        for (name, since) in unavailable {
             servers.insert(
-                listing.name.clone(),
+                name.clone(),
                 CatalogServer {
-                    name: listing.name,
-                    handle: listing.handle,
-                    conventions: listing.conventions,
-                    tools: admitted,
+                    name,
+                    state: ServerState::Unavailable { since },
+                    handle: None,
+                    conventions: None,
+                    tools: Vec::new(),
                 },
             );
         }
         Self { servers, tools }
-    }
-
-    /// The snapshot of every server `fleet` connected.
-    pub fn from_fleet(fleet: &McpFleet) -> Self {
-        Self::build(
-            fleet
-                .servers()
-                .iter()
-                .map(|server| ServerListing {
-                    name: server.name().clone(),
-                    handle: server.handle(),
-                    tools: server.tools().to_vec(),
-                    conventions: server.instructions().map(str::to_string),
-                })
-                .collect(),
-        )
-    }
-
-    /// Publish this snapshot: the sender is what replaces it later (T08), the receiver is what
-    /// [`AppState`](crate::appstate::AppState) holds.
-    pub fn publish(self) -> (watch::Sender<Arc<ToolCatalog>>, CatalogReceiver) {
-        watch::channel(Arc::new(self))
     }
 
     /// What `name` is: a built-in, an admitted MCP tool, or nothing.
@@ -292,8 +378,8 @@ impl ToolCatalog {
     /// Where a call to `name` goes: its server's handle and the wire name to send.
     pub fn route(&self, name: &str) -> Option<(McpHandle, &str)> {
         let entry = self.tools.get(name)?;
-        let server = self.servers.get(&entry.server)?;
-        Some((server.handle.clone(), entry.wire_name.as_str()))
+        let handle = self.servers.get(&entry.server)?.handle.clone()?;
+        Some((handle, entry.wire_name.as_str()))
     }
 
     /// Every admitted MCP tool's model-facing name, sorted.
@@ -304,6 +390,80 @@ impl ToolCatalog {
     /// Every server, in name order.
     pub fn servers(&self) -> impl Iterator<Item = &CatalogServer> {
         self.servers.values()
+    }
+
+    /// The server called `name`, if declared.
+    pub fn server(&self, name: &str) -> Option<&CatalogServer> {
+        self.servers
+            .values()
+            .find(|server| server.name.as_str() == name)
+    }
+
+    /// The names among `granted` this snapshot cannot serve, de-duplicated, in first-seen order,
+    /// each with its server and why. A built-in is never missing.
+    pub fn missing<'a>(&self, granted: impl IntoIterator<Item = &'a String>) -> Vec<MissingTool> {
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for name in granted {
+            if self.lookup(name).is_some() || !seen.insert(name.as_str()) {
+                continue;
+            }
+            let server = split_prefixed(name).map_or("", |(server, _)| server);
+            let cause = match self.server(server) {
+                Some(found) if found.is_ready() => MissingCause::NotAdvertised,
+                _ => MissingCause::ServerUnavailable,
+            };
+            missing.push(MissingTool {
+                name: name.clone(),
+                server: server.to_string(),
+                cause,
+            });
+        }
+        missing
+    }
+}
+
+/// Log what changed from `old` to `new`: each server whose state changed, and the admitted tool
+/// names each server gained or lost. Every name is a config name or an admitted tool name
+/// (`[A-Za-z0-9_-]`, see the module docs), so nothing here is raw upstream text.
+pub(crate) fn log_changes(old: &ToolCatalog, new: &ToolCatalog) {
+    for server in new.servers() {
+        let before = old.server(server.name.as_str());
+        let was_ready = before.is_some_and(CatalogServer::is_ready);
+        if was_ready != server.is_ready() {
+            if server.is_ready() {
+                tracing::info!(server = %server.name, tools = server.tools.len(), "MCP server ready");
+            } else {
+                tracing::warn!(server = %server.name, "MCP server unavailable");
+            }
+        }
+        let old_tools: BTreeSet<&String> = before
+            .map(|before| before.tools.iter().collect())
+            .unwrap_or_default();
+        let new_tools: BTreeSet<&String> = server.tools.iter().collect();
+        let added: Vec<&String> = new_tools.difference(&old_tools).copied().collect();
+        let removed: Vec<&String> = old_tools.difference(&new_tools).copied().collect();
+        if !added.is_empty() || !removed.is_empty() {
+            tracing::info!(
+                server = %server.name,
+                added = ?added,
+                removed = ?removed,
+                "MCP tool catalog changed"
+            );
+        }
+    }
+}
+
+/// Log every name of `granted` that `catalog` cannot serve, naming its server and why.
+pub(crate) fn log_missing(catalog: &ToolCatalog, granted: &BTreeSet<String>) {
+    for missing in catalog.missing(granted) {
+        tracing::warn!(
+            server = %missing.server,
+            tool = %missing.name,
+            cause = missing.cause.as_str(),
+            "granted MCP tool unavailable; a request that needs it is answered \
+             upstream.source_unavailable"
+        );
     }
 }
 
@@ -361,50 +521,36 @@ pub enum GrantError {
         /// The grant list.
         list: String,
     },
-    /// A granted tool its (connected) server did not advertise.
-    #[error(
-        "config_error: {list} grants `{name}`, but MCP server `{server}` did not advertise a tool \
-         by that name"
-    )]
-    NotAdvertised {
-        /// The grant list.
-        list: String,
-        /// The granted name.
-        name: String,
-        /// The server it names.
-        server: String,
-    },
 }
 
 /// Every grant list in `config`, with the name it is reported under.
 fn grant_lists(config: &AppConfig) -> Vec<(String, &[String])> {
+    grant_lists_of(
+        &config.insight_grants,
+        &config.ss_chat_grants,
+        &config.ss_report_grants,
+        &config.report_grants,
+        config.authz.as_ref(),
+    )
+}
+
+/// [`grant_lists`] over the grant sections themselves (what `AppState` holds).
+fn grant_lists_of<'a>(
+    insight: &'a InsightGrants,
+    ss_chat: &'a SsChatGrants,
+    ss_report: &'a SsReportGrants,
+    report: &'a ReportGrants,
+    authz: Option<&'a AuthzConfig>,
+) -> Vec<(String, &'a [String])> {
     let mut lists: Vec<(String, &[String])> = vec![
-        (
-            "[insight.grants].fetcher".into(),
-            &config.insight_grants.fetcher,
-        ),
-        (
-            "[insight.grants].charter".into(),
-            &config.insight_grants.charter,
-        ),
-        (
-            "[ss_chat.grants].fetcher".into(),
-            &config.ss_chat_grants.fetcher,
-        ),
-        (
-            "[ss_chat.grants].charter".into(),
-            &config.ss_chat_grants.charter,
-        ),
-        (
-            "[ss_report.grants].fetcher".into(),
-            &config.ss_report_grants.fetcher,
-        ),
-        (
-            "[report.grants].fetcher".into(),
-            &config.report_grants.fetcher,
-        ),
+        ("[insight.grants].fetcher".into(), &insight.fetcher),
+        ("[insight.grants].charter".into(), &insight.charter),
+        ("[ss_chat.grants].fetcher".into(), &ss_chat.fetcher),
+        ("[ss_chat.grants].charter".into(), &ss_chat.charter),
+        ("[ss_report.grants].fetcher".into(), &ss_report.fetcher),
+        ("[report.grants].fetcher".into(), &report.fetcher),
     ];
-    if let Some(authz) = &config.authz {
+    if let Some(authz) = authz {
         for (code, tools) in &authz.permission_tools {
             lists.push((format!("[authz.permission_tools].\"{code}\""), tools));
         }
@@ -413,6 +559,38 @@ fn grant_lists(config: &AppConfig) -> Vec<(String, &[String])> {
         }
     }
     lists
+}
+
+/// Every MCP tool name any grant list of `config` names (built-ins left out): what the supervisor
+/// logs as missing and strict `/ready` requires.
+pub fn granted_tools(config: &AppConfig) -> BTreeSet<String> {
+    collect_granted(grant_lists(config))
+}
+
+/// [`granted_tools`] over the grant sections themselves.
+pub fn granted_tools_of(
+    insight: &InsightGrants,
+    ss_chat: &SsChatGrants,
+    ss_report: &SsReportGrants,
+    report: &ReportGrants,
+    authz: &AuthzConfig,
+) -> BTreeSet<String> {
+    collect_granted(grant_lists_of(
+        insight,
+        ss_chat,
+        ss_report,
+        report,
+        Some(authz),
+    ))
+}
+
+fn collect_granted(lists: Vec<(String, &[String])>) -> BTreeSet<String> {
+    lists
+        .into_iter()
+        .flat_map(|(_, names)| names.iter())
+        .filter(|name| BuiltinTool::from_name(name).is_none())
+        .cloned()
+        .collect()
 }
 
 /// The static grant check — config only, no network; boot runs it first. Each rule is a
@@ -469,31 +647,6 @@ pub fn check_grants(config: &AppConfig) -> Result<(), GrantError> {
     ] {
         if grant.is_empty() {
             return Err(GrantError::EmptyFetcher { list: list.into() });
-        }
-    }
-    Ok(())
-}
-
-/// The one place grants meet what the servers advertised: every non-built-in grant name must be
-/// an admitted tool of `catalog`. Until T08 a miss aborts boot.
-///
-/// # Errors
-///
-/// [`GrantError::NotAdvertised`] for the first miss, naming the list, the tool and its server.
-pub fn check_grants_advertised(
-    config: &AppConfig,
-    catalog: &ToolCatalog,
-) -> Result<(), GrantError> {
-    for (list, names) in grant_lists(config) {
-        for name in names {
-            if catalog.lookup(name).is_none() {
-                let server = split_prefixed(name).map_or("", |(server, _)| server);
-                return Err(GrantError::NotAdvertised {
-                    list,
-                    name: name.clone(),
-                    server: server.to_string(),
-                });
-            }
         }
     }
     Ok(())

@@ -51,7 +51,7 @@ use tracing_subscriber::layer::{Layer as _, SubscriberExt};
 
 use crate::appstate::{AppRuntime, AppState, LlmDefaults, PromptBank};
 use crate::config::AppConfig;
-use crate::mcp_client::{McpClient, McpHandle};
+use crate::mcp_client::{ClientEvents, McpClient, McpHandle, ProbeSignal};
 use crate::mcp_topology::ServerName;
 use crate::runtime::audit::{AuditFailurePolicy, NoopAuditSink};
 use crate::runtime::config::RuntimeConfig;
@@ -273,11 +273,16 @@ async fn stub_server(names: &[String]) -> (McpClient, StubRecord) {
             let _ = running.waiting().await;
         }
     });
-    // `()` is rmcp's unit client handler — the one production uses — so the client half is the
-    // shipped path, only over a different transport.
-    let service = ().serve(client_io).await.expect("in-memory MCP handshake should succeed");
+    // `ClientEvents` is the client handler production uses, so the client half is the shipped
+    // path, only over a different transport.
+    let probe = ProbeSignal::default();
+    let service = ClientEvents::new(probe.clone())
+        .serve(client_io)
+        .await
+        .expect("in-memory MCP handshake should succeed");
     (
-        McpClient::from_service_for_tests(service, &crate::config::McpConfig::default()),
+        McpClient::from_service_for_tests(service, &crate::config::McpConfig::default(), probe)
+            .await,
         record,
     )
 }
@@ -349,17 +354,111 @@ pub(crate) enum StubListing {
     Error(&'static str),
 }
 
-/// A stub server whose `tools/list` answers as its [`StubListing`] says.
-#[derive(Clone)]
-struct ListingStub {
-    tools: Arc<Vec<Tool>>,
+/// What a [`StubControl`] stub does and has seen; shared with the test that holds the control.
+struct StubControlState {
+    tools: Vec<String>,
     listing: StubListing,
     instructions: Option<String>,
+    /// `tools/call` answers with rmcp's session-expired notice (→ `SessionLost`).
+    calls_lose_session: bool,
+    /// The n-th `tools/call` (from 0) answers after n × this (tokio time): calls in flight
+    /// together fail one after another, straddling a probe.
+    call_stagger: Duration,
+    /// A connect fails at once (no server is started).
+    refuse_connect: bool,
+    /// A connect waits this long (tokio time) before its handshake.
+    connect_delay: Option<Duration>,
+    connects: usize,
+    lists: usize,
+    calls: usize,
+    /// The live sessions' server peers (for `notifications/tools/list_changed`).
+    peers: Vec<rmcp::Peer<RoleServer>>,
+}
+
+/// A handle onto in-memory stub servers a test can change while they run: their tool list, how
+/// `tools/list` answers, whether `tools/call` loses the session; and that counts `tools/list` and
+/// `tools/call` across every session opened through it ([`in_memory_client_with`]).
+#[derive(Clone)]
+pub(crate) struct StubControl(Arc<StdMutex<StubControlState>>);
+
+impl StubControl {
+    pub(crate) fn new(tools: &[&str], listing: StubListing, instructions: Option<&str>) -> Self {
+        Self(Arc::new(StdMutex::new(StubControlState {
+            tools: tools.iter().map(|t| (*t).to_string()).collect(),
+            listing,
+            instructions: instructions.map(str::to_string),
+            calls_lose_session: false,
+            call_stagger: Duration::ZERO,
+            refuse_connect: false,
+            connect_delay: None,
+            connects: 0,
+            lists: 0,
+            calls: 0,
+            peers: Vec::new(),
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StubControlState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_tools(&self, tools: &[&str]) {
+        self.state().tools = tools.iter().map(|t| (*t).to_string()).collect();
+    }
+
+    pub(crate) fn set_listing(&self, listing: StubListing) {
+        self.state().listing = listing;
+    }
+
+    pub(crate) fn set_calls_lose_session(&self, lose: bool) {
+        self.state().calls_lose_session = lose;
+    }
+
+    pub(crate) fn set_call_stagger(&self, step: Duration) {
+        self.state().call_stagger = step;
+    }
+
+    pub(crate) fn set_refuse_connect(&self, refuse: bool) {
+        self.state().refuse_connect = refuse;
+    }
+
+    pub(crate) fn set_connect_delay(&self, delay: Option<Duration>) {
+        self.state().connect_delay = delay;
+    }
+
+    /// Connect attempts made through this control, refused ones included.
+    pub(crate) fn connects(&self) -> usize {
+        self.state().connects
+    }
+
+    /// `tools/list` requests received, every session together.
+    pub(crate) fn lists(&self) -> usize {
+        self.state().lists
+    }
+
+    /// `tools/call` requests received, every session together.
+    pub(crate) fn calls(&self) -> usize {
+        self.state().calls
+    }
+
+    /// Send `notifications/tools/list_changed` on every live session.
+    pub(crate) async fn notify_list_changed(&self) {
+        let peers = self.state().peers.clone();
+        for peer in peers {
+            let _ = peer.notify_tool_list_changed().await;
+        }
+    }
+}
+
+/// A stub server driven by its [`StubControl`].
+#[derive(Clone)]
+struct ListingStub {
+    control: StubControl,
 }
 
 impl ServerHandler for ListingStub {
     fn get_info(&self) -> ServerConfig {
-        match &self.instructions {
+        match &self.control.state().instructions {
             Some(instructions) => ServerConfig::default().with_instructions(instructions.clone()),
             None => ServerConfig::default(),
         }
@@ -370,7 +469,12 @@ impl ServerHandler for ListingStub {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        match self.listing {
+        let (listing, tools) = {
+            let mut state = self.control.state();
+            state.lists += 1;
+            (state.listing, state.tools.clone())
+        };
+        match listing {
             StubListing::Answer => {}
             StubListing::After(delay) => tokio::time::sleep(delay).await,
             StubListing::Never => std::future::pending::<()>().await,
@@ -378,7 +482,31 @@ impl ServerHandler for ListingStub {
                 return Err(rmcp::ErrorData::invalid_params(message, None));
             }
         }
-        Ok(ListToolsResult::with_all_items(self.tools.as_ref().clone()))
+        Ok(ListToolsResult::with_all_items(
+            tools.into_iter().map(stub_tool).collect(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let (lose, wait) = {
+            let mut state = self.control.state();
+            let wait = state.call_stagger * state.calls as u32;
+            state.calls += 1;
+            (state.calls_lose_session, wait)
+        };
+        tokio::time::sleep(wait).await;
+        if lose {
+            return Err(rmcp::ErrorData::internal_error(
+                "Session expired (HTTP 404)",
+                None,
+            ));
+        }
+        let text = format!("stub data for {}", request.name);
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
     }
 }
 
@@ -390,27 +518,46 @@ pub(crate) async fn in_memory_client(
     listing: StubListing,
     instructions: Option<&str>,
     config: &crate::config::McpConfig,
+    probe: ProbeSignal,
 ) -> anyhow::Result<crate::mcp_client::McpClient> {
+    in_memory_client_with(
+        &StubControl::new(tool_names, listing, instructions),
+        config,
+        probe,
+    )
+    .await
+}
+
+/// A new session onto a fresh in-memory stub server driven by `control`.
+pub(crate) async fn in_memory_client_with(
+    control: &StubControl,
+    config: &crate::config::McpConfig,
+    probe: ProbeSignal,
+) -> anyhow::Result<crate::mcp_client::McpClient> {
+    let (refuse, delay) = {
+        let mut state = control.state();
+        state.connects += 1;
+        (state.refuse_connect, state.connect_delay)
+    };
+    if refuse {
+        anyhow::bail!("stub connect refused");
+    }
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     let stub = ListingStub {
-        tools: Arc::new(
-            tool_names
-                .iter()
-                .map(|n| stub_tool((*n).to_string()))
-                .collect(),
-        ),
-        listing,
-        instructions: instructions.map(str::to_string),
+        control: control.clone(),
     };
     let (server_io, client_io) = tokio::io::duplex(4096);
+    let peers = control.clone();
     tokio::spawn(async move {
         if let Ok(running) = stub.serve(server_io).await {
+            peers.state().peers.push(running.peer().clone());
             let _ = running.waiting().await;
         }
     });
-    let service = ().serve(client_io).await?;
-    Ok(crate::mcp_client::McpClient::from_service_for_tests(
-        service, config,
-    ))
+    let service = ClientEvents::new(probe.clone()).serve(client_io).await?;
+    Ok(crate::mcp_client::McpClient::from_service_for_tests(service, config, probe).await)
 }
 
 // ──── a fake MCP server over real loopback HTTP ────
@@ -1773,7 +1920,8 @@ impl PermissionsProvider for ScriptedPermissionsProvider {
     }
 }
 
-/// A full [`AppState`] backed by the in-memory MCP session.
+/// A full [`AppState`] backed by the in-memory MCP session (both stubs advertising
+/// [`SHIPPED_TOOLS`]).
 ///
 /// `runtime: None` on purpose — the runtime is not wired, so the prompt endpoints answer `503`.
 /// That is enough for route-table assertions (a missing route is a `404` regardless) and keeps the
@@ -1786,7 +1934,8 @@ pub(crate) async fn app_state() -> (AppState, StubMcpSession) {
 pub(crate) async fn app_state_with_provider(
     provider: Arc<dyn PermissionsProvider>,
 ) -> (AppState, StubMcpSession) {
-    let session = stub_mcp().await;
+    // Every shipped grant is in the catalog, so a permitted request passes the availability check.
+    let session = stub_mcp_with_tools(SHIPPED_TOOLS).await;
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
 
     let state = AppState {
@@ -1879,6 +2028,18 @@ pub(crate) async fn runtime_app_state_over_mcp(
     catalog: Arc<ToolCatalog>,
     audit_sink: Arc<dyn crate::runtime::audit::AuditSink>,
 ) -> AppState {
+    runtime_app_state_over_catalog(provider, llm_base_url, publish(&catalog), audit_sink).await
+}
+
+/// [`runtime_app_state_over_mcp`] over a live catalog channel — e.g. a running fleet's
+/// [`subscribe`](crate::mcp_fleet::McpFleet::subscribe), so the supervisor's snapshots reach the
+/// handlers as in production.
+pub(crate) async fn runtime_app_state_over_catalog(
+    provider: Arc<dyn PermissionsProvider>,
+    llm_base_url: impl Into<String>,
+    catalog: crate::tool_catalog::CatalogReceiver,
+    audit_sink: Arc<dyn crate::runtime::audit::AuditSink>,
+) -> AppState {
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
     let refs = config.runtime.as_ref().expect("runtime refs should exist");
     let registry = BuiltinRegistry::default();
@@ -1894,7 +2055,7 @@ pub(crate) async fn runtime_app_state_over_mcp(
         .expect("memory should build");
     let prompts = PromptBank::from_app_config(&config).expect("shipped prompts should load");
     AppState {
-        catalog: publish(&catalog),
+        catalog,
         llm: llm_defaults_with_base_url(llm_base_url),
         prompts: Arc::new(prompts),
         http: Client::new(),

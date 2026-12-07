@@ -252,6 +252,48 @@ async fn the_rendering_for_one_stage_over_two_servers_is_exact() {
     .await;
 }
 
+/// The exact grant section of a REPORT turn (the Chat one is pinned above): the lead naming every
+/// tool, then the sweep directive counting them. T07 close-out B.
+#[tokio::test]
+async fn the_report_grant_sentence_is_exact() {
+    guarded(async {
+        let session = stub_mcp().await;
+        let catalog = catalog_of(&session.handle, &[("datacenter", &["alpha", "beta"], None)]);
+        let toolset =
+            StageToolset::resolve(&catalog, &names(&["datacenter__beta", "datacenter__alpha"]))
+                .expect("resolves");
+        assert_eq!(
+            toolset.fetcher_instruction("BASE", FetchTask::Report),
+            "BASE\n\
+             \n\
+             ## Per-turn tool grant\n\
+             For this turn you may call only these granted data tools: `datacenter__beta`, \
+             `datacenter__alpha`.\n\
+             \n\
+             **This turn is a REPORT request, and the rules above about fetching only what is \
+             needed do NOT apply.** The report is a fixed template whose sections are each fed by \
+             a different tool, so you MUST call **every one of the 2 granted tools** — all of \
+             them, in this turn, over the full requested date range — before you stop. Do not \
+             decide that a topic is irrelevant, redundant or uninteresting; that judgement is not \
+             yours to make here, and a tool you skip becomes an empty chart in the delivered \
+             report.\n\
+             \n\
+             Between them, the granted tools must cover a monthly series for the whole window of:\n\
+             - revenue per month;\n\
+             - energy delivered (kWh) and charging sessions per month;\n\
+             - new, total and active members per month;\n\
+             - live stations and chargers at each month end;\n\
+             - the per-station revenue ranking for the window.\n\
+             \n\
+             Use the same date range and monthly granularity for every call so the series line \
+             up. If a call is rejected or returns no data, retry it once, then move on and call \
+             the remaining tools anyway — never abandon the sweep because one tool failed, and \
+             never substitute a figure you did not fetch. Never call a tool that is not listed."
+        );
+    })
+    .await;
+}
+
 /// No single-server special case: one server gets the same attribution heading, and its text
 /// follows unchanged (whitespace included).
 #[tokio::test]
@@ -304,13 +346,24 @@ async fn servers_without_conventions_and_builtin_only_stages_get_no_block() {
     .await;
 }
 
+/// The words of `text`: maximal runs of `[A-Za-z0-9_]` (a tool name, prefixed or not, is one
+/// word; backticks, commas and spaces split).
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+}
+
 /// The property (exhaustive, not sampled — the crate has no property-test dependency, and a fixed
-/// catalog of five grantable names has only 32 subsets): over a two-server catalog, for EVERY
-/// grant subset, in two orders and with a duplicate, under every combination of which servers
-/// sent conventions, for both fetch tasks —
+/// catalog of six grantable names has only 64 subsets): over a two-server catalog in which both
+/// servers advertise the wire name `alpha`, `eng` advertises `x__y` (a wire name holding the
+/// separator) and `datacenter` advertises `emit_chart` (a built-in's name, so
+/// `datacenter__emit_chart` sits beside the built-in), for EVERY grant subset, in two orders and
+/// with a duplicate, under every combination of which servers sent conventions, for both fetch
+/// tasks —
 ///
-/// - every catalog tool name in the rendered prompt (grant sentence and conventions block) is in
-///   the same toolset's tool array;
+/// - every catalog tool name (prefixed or built-in) the prompt shows as a word is in the same
+///   toolset's tool array; and the text WE generate (the prompt minus the upstream conventions
+///   texts) shows no bare wire name (`alpha`, `beta`, `x__y`) and no built-in it does not hold;
 /// - every tool in the array is named in the grant sentence, and the array is the grant
 ///   de-duplicated;
 /// - a server's heading and text appear iff it sent conventions and holds a tool of the array,
@@ -322,20 +375,24 @@ async fn every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset() {
         let grantable = [
             "datacenter__alpha",
             "datacenter__beta",
-            "eng__gamma",
-            "eng__delta",
+            "datacenter__emit_chart",
+            "eng__alpha",
+            "eng__x__y",
             "emit_chart",
         ];
         // Every name the catalog can resolve, granted or not.
-        let all_names = [
+        let catalog_names = [
             "datacenter__alpha",
             "datacenter__beta",
-            "eng__gamma",
-            "eng__delta",
+            "datacenter__emit_chart",
+            "eng__alpha",
+            "eng__x__y",
             "emit_chart",
             "emit_report",
             "emit_ss_report",
         ];
+        // The servers' own names for their tools (never shown bare in text we generate).
+        let wire_names = ["alpha", "beta", "x__y"];
         let texts = [("datacenter", DC_TEXT), ("eng", ENG_TEXT)];
         let mut cases = 0;
         for conventions_mask in 0..4_u32 {
@@ -344,9 +401,23 @@ async fn every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset() {
             let catalog = catalog_of(
                 &session.handle,
                 &[
-                    ("datacenter", &["alpha", "beta"], conventions(1, DC_TEXT)),
-                    ("eng", &["gamma", "delta"], conventions(2, ENG_TEXT)),
+                    (
+                        "datacenter",
+                        &["alpha", "beta", "emit_chart"],
+                        conventions(1, DC_TEXT),
+                    ),
+                    ("eng", &["alpha", "x__y"], conventions(2, ENG_TEXT)),
                 ],
+            );
+            assert_eq!(
+                catalog.tool_names(),
+                [
+                    "datacenter__alpha",
+                    "datacenter__beta",
+                    "datacenter__emit_chart",
+                    "eng__alpha",
+                    "eng__x__y"
+                ]
             );
             for subset in 0..(1_u32 << grantable.len()) {
                 let picked: Vec<String> = grantable
@@ -366,14 +437,23 @@ async fn every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset() {
                         cases += 1;
                         let sentence = toolset.grant_sentence(task);
                         let prompt = toolset.fetcher_instruction("BASE", task);
-                        for name in all_names {
-                            if prompt.contains(name) {
+                        for word in words(&prompt) {
+                            if catalog_names.contains(&word) {
                                 assert!(
-                                    array.iter().any(|held| held == name),
-                                    "`{name}` is in the prompt but not the array: {grant:?}\n\
+                                    array.iter().any(|held| held == word),
+                                    "`{word}` is in the prompt but not the array: {grant:?}\n\
                                      {prompt}"
                                 );
                             }
+                        }
+                        let generated = texts.iter().fold(prompt.clone(), |text, (_, upstream)| {
+                            text.replace(upstream, "")
+                        });
+                        for word in words(&generated) {
+                            assert!(
+                                !wire_names.contains(&word),
+                                "bare wire name `{word}` in generated text: {grant:?}\n{prompt}"
+                            );
                         }
                         for held in &array {
                             assert!(
@@ -410,7 +490,7 @@ async fn every_name_the_prompt_shows_is_in_the_array_for_every_grant_subset() {
                 }
             }
         }
-        assert_eq!(cases, 4 * 32 * 3 * 2);
+        assert_eq!(cases, 4 * 64 * 3 * 2);
     })
     .await;
 }

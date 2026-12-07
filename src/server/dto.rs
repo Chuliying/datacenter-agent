@@ -206,10 +206,36 @@ pub struct ReadyChecks {
     pub base_url_reachable: bool,
 }
 
+/// The `/ready` body. Every name in it is a config name (server, granted tool): no URL, no
+/// error text.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReadyBody {
     pub ready: bool,
+    /// Whether this answer applied the strict rule (`?strict=true`).
+    pub strict: bool,
     pub checks: ReadyChecks,
+    /// Every declared MCP server, in name order.
+    pub mcp: Vec<ReadyServer>,
+}
+
+/// One MCP server in the `/ready` body.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadyServer {
+    /// The server's config name.
+    pub name: String,
+    /// `"ready"` or `"unavailable"`.
+    pub state: &'static str,
+    /// The granted tools of this server the current catalog lacks, sorted (all of them while it
+    /// is unavailable).
+    pub missing_tools: Vec<String>,
+}
+
+/// `/ready`'s query.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ReadyQuery {
+    /// `true`: 503 unless every server is ready and every granted tool is present.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 #[cfg(test)]

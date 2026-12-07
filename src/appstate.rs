@@ -249,8 +249,8 @@ impl PromptBank {
 
 #[derive(Clone)]
 pub struct AppState {
-    /// The published [`ToolCatalog`]: every connected MCP server's admitted tools, conventions
-    /// and call handle. A request takes ONE snapshot ([`AppState::tool_catalog`]) at its start
+    /// The published [`ToolCatalog`]: every declared MCP server's state, and the ready ones'
+    /// admitted tools, conventions and call handle (the fleet's supervisor publishes new ones). A request takes ONE snapshot ([`AppState::tool_catalog`]) at its start
     /// and hands it down, so its prompt, tool array, authorization and routing agree.
     pub catalog: CatalogReceiver,
     /// LLM defaults loaded from the environment.
@@ -279,11 +279,11 @@ pub struct AppState {
     /// `/health`, `/ready` and `/greeting` serviceable — both prompt endpoints require the
     /// runtime and return `503` — so the flag no longer selects an alternative path.
     pub runtime: Option<Arc<AppRuntime>>,
-    /// Resolved insight-pipeline tool grants (from `[insight.grants]`), checked against the
-    /// catalog at boot ([`crate::tool_catalog::check_grants_advertised`]).
+    /// Resolved insight-pipeline tool grants (from `[insight.grants]`); a request checks the ones
+    /// it needs against its catalog snapshot (`server::authz::decide`).
     pub insight_grants: crate::config::InsightGrants,
-    /// Resolved `/ss-chat` pipeline tool grants (from `[ss_chat.grants]`), checked against the
-    /// catalog at boot like every other grant.
+    /// Resolved `/ss-chat` pipeline tool grants (from `[ss_chat.grants]`), checked per request
+    /// like every other grant.
     pub ss_chat_grants: crate::config::SsChatGrants,
     /// The `/report` HTML template body (from `[report].template`), shared read-only. Its
     /// `__REPORT_DATA_JSON__` placeholder is validated present at boot; the `renderer` fills it.
@@ -337,6 +337,18 @@ impl AppState {
     /// The current tool-catalog snapshot. Take it ONCE per request and hand it down.
     pub fn tool_catalog(&self) -> Arc<ToolCatalog> {
         self.catalog.borrow().clone()
+    }
+
+    /// Every MCP tool any grant list names ([`crate::tool_catalog::granted_tools`]): what strict
+    /// `/ready` requires.
+    pub fn granted_tools(&self) -> std::collections::BTreeSet<String> {
+        crate::tool_catalog::granted_tools_of(
+            &self.insight_grants,
+            &self.ss_chat_grants,
+            &self.ss_report_grants,
+            &self.report_grants,
+            &self.authz,
+        )
     }
 
     pub fn new(
@@ -421,9 +433,9 @@ impl AppState {
             .clone()
             .context("config_error: [authz] section is required")?;
         let report_grants = app_config.report_grants.clone();
-        // Every grant was checked against the config (`check_grants`) and against what the servers
-        // advertised (`check_grants_advertised`) in `boot::start_mcp`; what is left here is the
-        // config's own consistency.
+        // Every grant was checked against the config (`check_grants`) in `boot::start_mcp`; what
+        // the servers advertise is checked per request (`server::authz::decide`). What is left here
+        // is the config's own consistency.
         authz
             .validate(
                 runtime

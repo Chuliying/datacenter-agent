@@ -29,7 +29,7 @@
 //! - `url_env` names an upper-case variable ending in `_MCP_URL`, `token_env` one ending in
 //!   `_MCP_TOKEN`, and no two declarations share a variable;
 //! - a declared server's URL variable is set to an `http://` or `https://` URL;
-//! - a declared `token_env` is set to a token of printable ASCII without spaces;
+//! - a declared `token_env` is set to a token of printable ASCII without spaces, `"` or `\`;
 //! - every variable in the environment whose name ends in `_MCP_URL` or `_MCP_TOKEN` (any case)
 //!   and whose value is not blank is used by some declaration. This is how "an MCP variable no
 //!   declaration uses" is recognised: by the same suffix convention the declarations must follow,
@@ -240,7 +240,7 @@ impl Topology {
                 None => None,
                 Some(token_env) => {
                     let token = env.require(&name, VarRole::Token, token_env)?;
-                    if !is_b64token(&token) {
+                    if !is_token_charset(&token) {
                         return Err(TopologyError::InvalidToken {
                             server: name,
                             variable: token_env.clone(),
@@ -276,15 +276,15 @@ impl Topology {
     }
 }
 
-/// `token` is an RFC 6750 `b64token`: one or more of `[A-Za-z0-9._~+/-]`, then any number of `=`.
-/// Nothing that a log's JSON escaping would rewrite (`"`, `\`, controls) can be in it, so the
-/// start-failure log's token replacement (raw and percent-encoded) always finds it.
-fn is_b64token(token: &str) -> bool {
-    let body = token.trim_end_matches('=');
-    !body.is_empty()
-        && body
+/// `token` is printable ASCII without `"` and `\` (no space, control or non-ASCII character).
+/// That is every real token shape (`id|secret`, `a:b`, JWTs, base64 with `+/=`), and none of the
+/// characters a log's JSON escaping would rewrite, so the start-failure log's token replacement
+/// (raw and percent-encoded) always finds the token.
+fn is_token_charset(token: &str) -> bool {
+    !token.is_empty()
+        && token
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
 }
 
 /// `url` parses as an absolute `http://` or `https://` URL with no userinfo (`user:pass@`).
@@ -515,9 +515,9 @@ pub enum TopologyError {
         /// The variable.
         variable: String,
     },
-    /// A token variable's value is not an RFC 6750 `b64token`.
+    /// A token variable's value holds a space, a control or non-ASCII character, `"` or `\`.
     #[error(
-        "env_error: {variable} (the bearer token of MCP server `{server}`) may only hold ASCII letters, digits and `-._~+/`, optionally followed by `=` padding — give the token alone, without a `Bearer ` prefix"
+        "env_error: {variable} (the bearer token of MCP server `{server}`) may only hold printable ASCII other than `\"` and `\\` (no spaces) — give the token alone, without a `Bearer ` prefix"
     )]
     InvalidToken {
         /// The declaring server.
@@ -747,7 +747,8 @@ mod tests {
             "tok\"en",
             "tok\\en",
             "tok en",
-            "tok=en",
+            "tok\ten",
+            "tok\nen",
         ] {
             let err = resolve(&two_servers(), &env_with("ENG_MCP_TOKEN", bad)).expect_err(bad);
             assert!(
@@ -758,19 +759,29 @@ mod tests {
         }
     }
 
-    /// T06 close-out C: RFC 6750 `b64token` shapes are accepted.
+    /// T07 close-out A: every printable-ASCII token shape but `"` and `\` is accepted, and the
+    /// resolved token is the value, byte for byte.
     #[test]
-    fn a_jwt_or_base64_token_is_accepted() {
+    fn printable_ascii_tokens_are_accepted_as_given() {
         for good in [
+            "id|secret",
+            "a:b",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-_value~",
             "dGVzdCt0b2tlbi8xMjM+/==",
+            "tok=en",
             "eng-secret-tok3n",
         ] {
             let topology = resolve(&two_servers(), &env_with("ENG_MCP_TOKEN", good)).expect(good);
-            assert!(topology
+            let eng = topology
                 .servers()
                 .iter()
-                .any(|server| server.token.is_some()));
+                .find(|server| server.name().as_str() == "eng")
+                .expect("eng is declared");
+            assert_eq!(
+                eng.token().map(BearerToken::expose_secret),
+                Some(good),
+                "{good:?}"
+            );
         }
     }
 

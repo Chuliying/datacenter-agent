@@ -28,8 +28,8 @@ use tracing::{instrument, warn, Instrument};
 use rand::seq::SliceRandom;
 
 use super::dto::{
-    AgentRequest, GreetingResponse, IntentResolvedData, ReadyBody, ReadyChecks, StageData,
-    StagePhase, StreamFrame, ToolArgsData, ToolCallData, UsageData,
+    AgentRequest, GreetingResponse, IntentResolvedData, ReadyBody, ReadyChecks, ReadyQuery,
+    ReadyServer, StageData, StagePhase, StreamFrame, ToolArgsData, ToolCallData, UsageData,
 };
 use super::error::{fault_status, json_rejection_message, AppError};
 use super::identity::IdentityContext;
@@ -55,10 +55,10 @@ use crate::runtime::turn::{
     append_memory_turn_if_enabled, plan_stream_turn, AgentTurnDeps, StreamPlan,
 };
 use crate::server::authz::{
-    authorize_pipeline, authorize_ss_chat, greeting_capabilities, greeting_scope_allows,
-    AuthorizationDecision,
+    authorize_pipeline, authorize_ss_chat, decide, greeting_capabilities, greeting_scope_allows,
+    AuthorizationDecision, AuthzOutcome,
 };
-use crate::tool_catalog::ToolCatalog;
+use crate::tool_catalog::{MissingTool, ToolCatalog};
 
 /// SSE keep-alive interval.
 ///
@@ -76,9 +76,26 @@ pub async fn health() -> StatusCode {
 
 // ──── /ready ───
 
-/// Readiness endpoint.
+/// Readiness endpoint (plan 5.6).
+///
+/// `200` when the LLM settings are complete (an API key, a base URL that answers) and AT LEAST
+/// ONE MCP server is ready: a single-instance deployment must not drop out of traffic because one
+/// source is down (Q3). `?strict=true` (deploy pipelines, smoke checks) answers `503` as well when
+/// any server is unavailable or any granted tool is missing. The body lists every server's state
+/// and its missing granted tools by config name only.
 #[instrument(skip(state))]
-pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn ready(
+    State(state): State<AppState>,
+    query: Result<axum::extract::Query<ReadyQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    let strict = match query {
+        Ok(axum::extract::Query(query)) => query.strict,
+        Err(_) => {
+            return Err(AppError::BadRequest(
+                "invalid query: `strict` must be `true` or `false`",
+            ))
+        }
+    };
     let api_key = !state.llm.api_key.is_empty();
 
     let base_url_reachable = match state.http.head(&state.llm.base_url).send().await {
@@ -89,13 +106,43 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         }
     };
 
-    let ready = api_key && base_url_reachable;
+    let catalog = state.tool_catalog();
+    let missing = catalog.missing(&state.granted_tools());
+    let mcp: Vec<ReadyServer> = catalog
+        .servers()
+        .map(|server| {
+            let mut missing_tools: Vec<String> = missing
+                .iter()
+                .filter(|tool| tool.server == server.name().as_str())
+                .map(|tool| tool.name.clone())
+                .collect();
+            missing_tools.sort();
+            ReadyServer {
+                name: server.name().to_string(),
+                state: if server.is_ready() {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                missing_tools,
+            }
+        })
+        .collect();
+    let any_ready = mcp.iter().any(|server| server.state == "ready");
+    let all_present = mcp
+        .iter()
+        .all(|server| server.state == "ready" && server.missing_tools.is_empty())
+        && missing.is_empty();
+
+    let ready = api_key && base_url_reachable && any_ready && (!strict || all_present);
     let body = ReadyBody {
         ready,
+        strict,
         checks: ReadyChecks {
             api_key,
             base_url_reachable,
         },
+        mcp,
     };
 
     let status = if ready {
@@ -104,7 +151,7 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         StatusCode::SERVICE_UNAVAILABLE
     };
 
-    (status, Json(body))
+    Ok((status, Json(body)))
 }
 
 // ──── /greeting ───
@@ -431,23 +478,24 @@ type PipelineSelector = fn(
 ) -> Result<(Orchestrator, PipelineId), ClientFault>;
 
 /// Per-route authorization gate, run after the prelude resolves the intent and before any
-/// pipeline (and therefore any LLM or MCP call) is built. Both prompt routes carry one; a route
+/// pipeline (and therefore any LLM or MCP call) is built. Every prompt route carries one; a route
 /// without a gate would be an end-user-unauthenticated way into the same pipelines.
 ///
-/// Both take the request's ONE [`ToolCatalog`] snapshot, the one its prompt, tool array and
-/// routing are built from.
-type RouteAuthz =
-    fn(&AppState, &ToolCatalog, &IdentityContext, &NormalizedInput) -> AuthorizationDecision;
+/// Each decides permission first (Falcon codes and config only), then availability against the
+/// request's ONE [`ToolCatalog`] snapshot — the one its prompt, tool array and routing are built
+/// from ([`decide`]).
+type RouteAuthz = fn(&AppState, &ToolCatalog, &IdentityContext, &NormalizedInput) -> AuthzOutcome;
 
-/// `/agent/stream`'s gate: the boot ∩ permission ∩ intent-required three-way intersection,
-/// with the report predicate keyed off [`wants_report_pipeline`] (top **or** candidate intent).
+/// `/agent/stream`'s and `/v1/chat/completions`' gate: the boot ∩ permission ∩ intent-required
+/// three-way intersection, with the report predicate keyed off [`wants_report_pipeline`] (top
+/// **or** candidate intent); then availability.
 fn authorize_agent_route(
     state: &AppState,
-    _catalog: &ToolCatalog,
+    catalog: &ToolCatalog,
     identity: &IdentityContext,
     normalized: &NormalizedInput,
-) -> AuthorizationDecision {
-    authorize_pipeline(
+) -> AuthzOutcome {
+    let decision = authorize_pipeline(
         &state.authz,
         if wants_report_pipeline(normalized) {
             &state.report_grants.fetcher
@@ -459,7 +507,8 @@ fn authorize_agent_route(
         wants_report_pipeline(normalized),
         &state.insight_grants.charter,
         &["emit_report".to_string()],
-    )
+    );
+    decide(decision, catalog)
 }
 
 /// `/ss-chat/stream`'s gate. Intent-based gating cannot apply here — the route deliberately
@@ -473,14 +522,14 @@ fn authorize_ss_chat_route(
     catalog: &ToolCatalog,
     identity: &IdentityContext,
     _normalized: &NormalizedInput,
-) -> AuthorizationDecision {
-    authorize_ss_chat(
+) -> AuthzOutcome {
+    let decision = authorize_ss_chat(
         &state.authz,
         &state.ss_chat_grants.fetcher,
         &identity.permissions.codes,
-        &catalog.tool_names(),
         &state.ss_chat_grants.charter,
-    )
+    );
+    decide(decision, catalog)
 }
 
 /// `/agent/stream`'s selector: the report pipeline when a report was asked for (see
@@ -560,15 +609,37 @@ fn authorize_ss_report_route(
     catalog: &ToolCatalog,
     identity: &IdentityContext,
     _normalized: &NormalizedInput,
-) -> AuthorizationDecision {
-    authorize_ss_chat(
+) -> AuthzOutcome {
+    let decision = authorize_ss_chat(
         &state.authz,
         &state.ss_report_grants.fetcher,
         &identity.permissions.codes,
-        &catalog.tool_names(),
         // No charter stage on this pipeline — the report renders charts from the emitted data, so
         // there is no `emit_chart` grant to authorize.
         &[],
+    );
+    decide(decision, catalog)
+}
+
+/// Seal the `upstream.source_unavailable` fault of a permitted request whose snapshot lacks
+/// `missing`. The log line (under the fault's ref) names each tool and its server — config names
+/// only; the client sees the code's sentence and the ref.
+fn source_unavailable(missing: &[MissingTool]) -> ClientFault {
+    let detail = missing
+        .iter()
+        .map(|tool| {
+            format!(
+                "{} (server {}: {})",
+                tool.name,
+                tool.server,
+                tool.cause.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    seal(
+        FaultCode::SourceUnavailable,
+        &format!("granted tools unavailable: {detail}"),
     )
 }
 
@@ -671,7 +742,6 @@ async fn run_chat_stream(
 
     // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
     let catalog = state.tool_catalog();
-    let advertised = catalog.tool_names();
     let plan = {
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
@@ -682,7 +752,6 @@ async fn run_chat_stream(
             sessions: runtime.sessions.as_deref(),
             audit: &audit,
             authz: Some(&state.authz),
-            advertised_tools: &advertised,
             insight_grant: &state.insight_grants.fetcher,
             ss_grant: &state.ss_chat_grants.fetcher,
             // Both SS front doors are one memory family. `/ss-report` must be in here: the replay
@@ -728,7 +797,27 @@ async fn run_chat_stream(
     };
 
     // ── authorization gate: after intent resolution, before any pipeline/LLM/MCP work ──
-    let decision = route_authz(&state, &catalog, &identity, &normalized);
+    // Permission first, then availability (see `server::authz`).
+    let decision = match route_authz(&state, &catalog, &identity, &normalized) {
+        AuthzOutcome::Allowed(decision) => decision,
+        AuthzOutcome::SourceUnavailable(missing) => {
+            let fault = source_unavailable(&missing);
+            if let Err(err) = audit
+                .write(
+                    &audit_ctx,
+                    AuditEvent::ResponseFailed {
+                        error_code: fault.code().into(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                )
+                .await
+            {
+                warn!(error = %err, %route, "chat stream: audit source unavailable failed");
+            }
+            return Err(AppError::Fault(fault));
+        }
+        AuthzOutcome::Insufficient(decision) => decision,
+    };
     if !decision.allowed {
         let copy = insufficient_permission_copy(&decision);
         if let Err(err) = audit
@@ -1215,7 +1304,6 @@ async fn run_chat_completions(
 
     // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
     let catalog = state.tool_catalog();
-    let advertised = catalog.tool_names();
     let plan = {
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
@@ -1225,7 +1313,6 @@ async fn run_chat_completions(
             sessions: runtime.sessions.as_deref(),
             audit: &audit,
             authz: Some(&state.authz),
-            advertised_tools: &advertised,
             insight_grant: &state.insight_grants.fetcher,
             ss_grant: &state.ss_chat_grants.fetcher,
             ss_route: false,
@@ -1270,19 +1357,27 @@ async fn run_chat_completions(
         } => (started, prefix, *agent_input, *normalized),
     };
 
-    let decision = authorize_pipeline(
-        &state.authz,
-        if wants_report_pipeline(&normalized) {
-            &state.report_grants.fetcher
-        } else {
-            &state.insight_grants.fetcher
-        },
-        &identity.permissions.codes,
-        &normalized.intent,
-        wants_report_pipeline(&normalized),
-        &state.insight_grants.charter,
-        &["emit_report".to_string()],
-    );
+    // The same gate as `/agent/stream`: permission first, then availability.
+    let decision = match authorize_agent_route(&state, &catalog, &identity, &normalized) {
+        AuthzOutcome::Allowed(decision) => decision,
+        AuthzOutcome::SourceUnavailable(missing) => {
+            let fault = source_unavailable(&missing);
+            if let Err(err) = audit
+                .write(
+                    &audit_ctx,
+                    crate::runtime::audit::AuditEvent::ResponseFailed {
+                        error_code: fault.code().into(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                )
+                .await
+            {
+                warn!(error = %err, "chat_completions: audit source unavailable failed");
+            }
+            return openai_fault(&fault);
+        }
+        AuthzOutcome::Insufficient(decision) => decision,
+    };
     if !decision.allowed {
         let copy = insufficient_permission_copy(&decision);
         if let Err(err) = audit
@@ -2784,11 +2879,11 @@ mod tests {
             _: &ToolCatalog,
             _: &IdentityContext,
             _: &NormalizedInput,
-        ) -> AuthorizationDecision {
-            AuthorizationDecision {
+        ) -> AuthzOutcome {
+            AuthzOutcome::Allowed(AuthorizationDecision {
                 allowed: true,
                 ..Default::default()
-            }
+            })
         }
 
         fn identity() -> IdentityContext {

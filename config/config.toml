@@ -99,8 +99,10 @@ file = "prompt_guide/ss_charter_system.md"
 #
 #   * An MCP tool is named `<server>__<tool>`: a server declared under [mcp.servers]
 #     below, two underscores, the tool's name on that server. The prefix must be a
-#     declared server, and the tool must be one that server advertises at boot — a
-#     typo (or a tool the server does not offer) fails boot loudly.
+#     declared server (an undeclared prefix fails boot). A tool the server does not
+#     advertise (a typo, or a server that is down) does NOT fail boot: it is logged as
+#     "granted MCP tool unavailable" naming server and tool, `/ready?strict=true` reports it,
+#     and a request that needs it is answered 503 `upstream.source_unavailable`.
 #   * "emit_chart" is a built-in, code-backed sink (not an MCP tool).
 #   * There is no wildcard: list every tool by name.
 #
@@ -136,8 +138,9 @@ charter = ["emit_chart"]
 #
 # The datacenter MCP server advertises both the EV-charging tools and the `ss_*` ones, so this
 # list names only the `ss_*` ones. Names resolve exactly as `[insight.grants]` does
-# (`<server>__<tool>`, boot-checked against what the server advertises; `emit_chart` is the
-# built-in sink). Required; `fetcher` must not be empty.
+# (`<server>__<tool>`, the prefix boot-checked, the tool checked per request against what the
+# server currently advertises; `emit_chart` is the built-in sink). Required; `fetcher` must not
+# be empty.
 
 [ss_chat.grants]
 fetcher = [
@@ -346,12 +349,23 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # failure and calls run one after another, so on a hung upstream a stage can take up to
 # (granted data tools + 1) x this — 7 x 60 s for the six report-fetcher tools. The legacy
 # eval loop has no per-stage failure cap: up to 16 iterations, each running every tool call
-# the model asks for, each failure costing up to this. The same value is also the ONE boot
-# deadline: every declared server's handshake and whole `tools/list` run concurrently within
-# it (one value on purpose, no separate key), and it bounds each session close at shutdown;
-# a slow but healthy handshake, or a healthy paginated listing longer than this, is cut too.
+# the model asks for, each failure costing up to this. The same value is also the boot
+# deadline (one value on purpose, no separate key): every declared server connects and lists
+# concurrently, and at the deadline serving starts with the servers that are ready — the rest
+# are unavailable and retried in the background (the `eval` binary alone still requires every
+# server). It also bounds each `tools/list` and each session close at shutdown.
+#
+# retry_backoff_max_ms caps the wait between connect attempts to an unavailable server: the
+# first retry waits min(500 ms, this), each later one doubles, up to this. Only ONE attempt per
+# server is ever in flight (a handshake the server never answers is not abandoned and retried
+# beside). Non-zero; 30000 when absent.
+# refresh_interval_ms: every ready server's tool list is re-read this often (also at once on
+# `notifications/tools/list_changed`, and after a call fails on its connection or session).
+# Non-zero; 300000 when absent.
 [mcp]
 tool_call_timeout_ms = 60000
+# retry_backoff_max_ms = 30000
+# refresh_interval_ms = 300000
 
 # ──── MCP servers ───
 # One [mcp.servers.<name>] table per server this deployment connects. <name> is the server's

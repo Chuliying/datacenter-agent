@@ -722,6 +722,16 @@ mod tests {
                     .find(|(system, _)| system.contains("FETCHER"))
                     .expect("a fetcher request");
                 assert_eq!(fetcher.1, fetcher_grant, "the fetcher's tool array");
+                assert_eq!(granted_list(&fetcher.0), fetcher.1, "{}", fetcher.0);
+                for server in ["datacenter", "eng"] {
+                    let own: Vec<String> = fetcher
+                        .1
+                        .iter()
+                        .filter(|name| name.starts_with(&format!("{server}__")))
+                        .cloned()
+                        .collect();
+                    assert_eq!(heading_list(&fetcher.0, server), own, "{}", fetcher.0);
+                }
                 assert!(
                     fetcher.0.contains("## Server `datacenter`"),
                     "{}",
@@ -752,6 +762,217 @@ mod tests {
                 );
                 assert!(!charter.0.contains("CONVENTIONS"), "{}", charter.0);
             }
+        })
+        .await;
+    }
+
+    /// The backticked names of a grant sentence (`… granted data tools: `a`, `b`.`), in order.
+    fn granted_list(system: &str) -> Vec<String> {
+        system
+            .split("granted data tools: ")
+            .nth(1)
+            .and_then(|rest| rest.split(".\n").next())
+            .and_then(|rest| rest.split(". ").next())
+            .map(backticked_names)
+            .unwrap_or_default()
+    }
+
+    /// The names `server`'s conventions heading lists (empty when there is no heading).
+    fn heading_list(system: &str, server: &str) -> Vec<String> {
+        system
+            .split(&format!("## Server `{server}`"))
+            .nth(1)
+            .and_then(|rest| rest.split("hold this turn: ").nth(1))
+            .and_then(|rest| rest.split(".\n").next())
+            .map(backticked_names)
+            .unwrap_or_default()
+    }
+
+    fn backticked_names(list: &str) -> Vec<String> {
+        list.split(", ")
+            .map(|name| name.trim_matches('`').to_string())
+            .collect()
+    }
+
+    fn initial(prompt: &str) -> AgentPayload {
+        AgentPayload::Initial(InitialPrompt {
+            prompt: prompt.into(),
+            history: Vec::new(),
+            now: chrono::DateTime::parse_from_rfc3339("2026-12-07T09:00:00+08:00")
+                .expect("a valid instant"),
+        })
+    }
+
+    /// The request whose system prompt carries `marker`.
+    fn stage<'a>(requests: &'a [(String, Vec<String>)], marker: &str) -> &'a (String, Vec<String>) {
+        requests
+            .iter()
+            .find(|(system, _)| system.contains(marker))
+            .unwrap_or_else(|| panic!("no request for {marker}"))
+    }
+
+    /// A fetcher request: its tool array is `grant`, its grant sentence names exactly that array,
+    /// and it carries the REPORT sweep directive (counting the grant) iff `report`, the chat
+    /// sentence otherwise.
+    fn assert_fetcher(fetcher: &(String, Vec<String>), grant: &[String], report: bool) {
+        let (system, tools) = fetcher;
+        assert_eq!(tools, grant, "the fetcher's tool array");
+        assert_eq!(&granted_list(system), tools, "{system}");
+        let sweep = format!("every one of the {} granted tools", grant.len());
+        assert_eq!(system.contains(&sweep), report, "{system}");
+        assert_eq!(
+            system.contains("This turn is a REPORT request"),
+            report,
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("Fetch only what the question needs"),
+            !report,
+            "{system}"
+        );
+    }
+
+    async fn two_server_session() -> crate::test_support::StubMcpSession {
+        stub_mcp_with_conventions(
+            ["bill_revenue", "member_analysis", "ss_sunshine_hours"],
+            [Some("DC-CONVENTIONS"), Some("ENG-CONVENTIONS")],
+        )
+        .await
+    }
+
+    /// T07 close-out B: the real `/report` pipeline's fetcher is sent the REPORT sweep directive
+    /// counting its grant, and its tool array is the grant (building it with `FetchTask::Chat`
+    /// fails this test).
+    #[tokio::test]
+    async fn the_report_fetcher_is_sent_the_sweep_directive_and_its_grant() {
+        guarded(async {
+            let session = two_server_session().await;
+            let llm = ScriptedChatCompletions::start();
+            let grant = names(&["datacenter__bill_revenue", "datacenter__member_analysis"]);
+            let orchestrator = build_report_pipeline(
+                &session.catalog,
+                "FETCHER",
+                "ANALYST",
+                "COMPOSER",
+                &grant,
+                &resolved_at(&llm.base_url),
+                Arc::new("__REPORT_DATA_JSON__".to_string()),
+                None,
+            )
+            .expect("the pipeline builds");
+            let _ = orchestrator
+                .run(
+                    &crate::agent::pipeline::report_pipeline_id(),
+                    initial("report"),
+                )
+                .await;
+            let requests = stage_requests(&llm);
+            assert_fetcher(stage(&requests, "FETCHER"), &grant, true);
+        })
+        .await;
+    }
+
+    /// T07 close-out B: the `/ss-report` fetcher's directive follows `sweep_all_tools` — the sweep
+    /// when true, the chat sentence when false (a builder that ignores the flag fails one side).
+    #[tokio::test]
+    async fn the_ss_report_fetcher_directive_follows_sweep_all_tools() {
+        guarded(async {
+            let session = two_server_session().await;
+            let grant = names(&["datacenter__ss_sunshine_hours", "eng__ss_sunshine_hours"]);
+            for sweep in [true, false] {
+                let llm = ScriptedChatCompletions::start();
+                let orchestrator = build_ss_report_pipeline(
+                    &session.catalog,
+                    "FETCHER",
+                    "ANALYST",
+                    "COMPOSER",
+                    &grant,
+                    sweep,
+                    &resolved_at(&llm.base_url),
+                    Arc::new("__REPORT_DATA_JSON__".to_string()),
+                    None,
+                )
+                .expect("the pipeline builds");
+                let _ = orchestrator
+                    .run(
+                        &crate::agent::pipeline::ss_report_pipeline_id(),
+                        initial("report"),
+                    )
+                    .await;
+                let requests = stage_requests(&llm);
+                let fetcher = stage(&requests, "FETCHER");
+                assert_fetcher(fetcher, &grant, sweep);
+                assert_eq!(
+                    heading_list(&fetcher.0, "eng"),
+                    names(&["eng__ss_sunshine_hours"])
+                );
+            }
+        })
+        .await;
+    }
+
+    /// T07 close-out B: the greeting fetcher is sent the chat sentence (not the sweep) and its
+    /// grant.
+    #[tokio::test]
+    async fn the_greeting_fetcher_is_sent_the_chat_sentence_and_its_grant() {
+        guarded(async {
+            let session = two_server_session().await;
+            let llm = ScriptedChatCompletions::start();
+            let grant = names(&["datacenter__bill_revenue"]);
+            let orchestrator = build_greeting_pipeline(
+                &session.catalog,
+                &grant,
+                "FETCHER",
+                "ANALYST",
+                &resolved_at(&llm.base_url),
+            )
+            .expect("the pipeline builds");
+            let _ = orchestrator
+                .run(&greeting_pipeline_id(), initial("hello"))
+                .await;
+            let requests = stage_requests(&llm);
+            let fetcher = stage(&requests, "FETCHER");
+            assert_fetcher(fetcher, &grant, false);
+            assert!(fetcher.0.contains("DC-CONVENTIONS"), "{}", fetcher.0);
+        })
+        .await;
+    }
+
+    /// T07 close-out B: a charter whose grant holds an MCP tool is shown that server's conventions
+    /// (and only that server's); one holding built-ins only is shown none (the insight test above).
+    /// Building the charter without `stage_instruction` fails this test.
+    #[tokio::test]
+    async fn a_charter_granted_an_mcp_tool_is_shown_that_servers_conventions() {
+        guarded(async {
+            let session = two_server_session().await;
+            let llm = ScriptedChatCompletions::start();
+            let charter_grant = names(&["emit_chart", "eng__member_analysis"]);
+            let orchestrator = build_insight_pipeline(
+                &session.catalog,
+                "FETCHER",
+                "ANALYST",
+                "CHARTER",
+                &names(&["datacenter__bill_revenue"]),
+                &charter_grant,
+                &resolved_at(&llm.base_url),
+                Some(Arc::new(CollectingSink::new())),
+            )
+            .expect("the pipeline builds");
+            let _ = orchestrator
+                .run(
+                    &crate::agent::pipeline::agent_pipeline_id(),
+                    initial("revenue?"),
+                )
+                .await;
+            let requests = stage_requests(&llm);
+            let charter = stage(&requests, "CHARTER");
+            assert_eq!(charter.1, charter_grant);
+            assert!(charter.0.contains("ENG-CONVENTIONS"), "{}", charter.0);
+            assert_eq!(
+                heading_list(&charter.0, "eng"),
+                names(&["eng__member_analysis"])
+            );
+            assert!(!charter.0.contains("DC-CONVENTIONS"), "{}", charter.0);
         })
         .await;
     }

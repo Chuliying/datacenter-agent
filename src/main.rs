@@ -119,15 +119,21 @@ async fn main() -> Result<()> {
     let token = load_global_token()?;
 
     // ──── connect every declared MCP server and discover its tools ───
+    // Only config errors stop here; a server not ready at the start deadline is served without
+    // and retried by the fleet's supervisor.
     let mcp = start_mcp(&app_config, &EnvView::from_process()).await?;
-    info!(count = mcp.catalog.tool_names().len(), "tool catalog built");
+    info!(
+        count = mcp.catalog.tool_names().len(),
+        ready = mcp.catalog.servers().filter(|s| s.is_ready()).count(),
+        declared = mcp.catalog.servers().count(),
+        "tool catalog built"
+    );
 
     // Output the visual application startup banner to stdout.
     print_banner(&cli, &llm, &mcp.server_names());
 
-    // Publish the catalog; every request reads one snapshot of it. The sender is
-    // held for the life of the process.
-    let (_catalog_tx, catalog_rx) = mcp.catalog.publish();
+    // Every request reads one snapshot of the catalog the supervisor publishes.
+    let catalog_rx = mcp.fleet.subscribe();
 
     // Construct the global shared application state with all dependencies.
     let state = AppState::new(&app_config, catalog_rx, llm, prompts, token)?;
@@ -155,7 +161,8 @@ async fn main() -> Result<()> {
         .await
         .context("server error");
 
-    // Close every MCP session (each close bounded) regardless of how serving ended.
+    // Stop the supervisor, then close every MCP session (each close bounded), regardless of how
+    // serving ended.
     mcp.fleet.shutdown().await;
     serve_result?;
 

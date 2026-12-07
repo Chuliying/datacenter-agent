@@ -162,12 +162,12 @@ pub struct McpConfig {
     /// How long one `tools/call` may take, in milliseconds, before it fails as a timeout. Non-zero;
     /// default `60000`.
     ///
-    /// The same value is the one overall boot deadline of `McpFleet::start` (every declared server's
-    /// handshake and whole `tools/list`, all pages, run concurrently within it), bounds each
-    /// server's close in `McpFleet::shutdown` (rmcp also bounds its session `DELETE` at 5 s), and
-    /// the MCP HTTP client's read timeout is it plus 5 s. One value on purpose: no separate key.
-    /// It cuts total time, healthy or not: a slow but healthy handshake, or a healthy paginated
-    /// listing that takes longer, fails too.
+    /// The same value is the boot deadline of `McpFleet::start` (every declared server's handshake
+    /// and whole `tools/list`, all pages, run concurrently within it; at the deadline the service
+    /// starts with the servers that are ready), bounds every `tools/list` (boot, retry, probe) and
+    /// each server's close in `McpFleet::shutdown` (rmcp also bounds its session `DELETE` at 5 s),
+    /// and the MCP HTTP client's read timeout is it plus 5 s. A slow but healthy paginated listing
+    /// that takes longer fails too.
     ///
     /// It bounds one call, not a stage. Each `McpTool` absorbs its own first failure and tool calls
     /// run one after another, so on a hung upstream a stage can take up to (granted data tools + 1)
@@ -175,6 +175,16 @@ pub struct McpConfig {
     /// `mcp_error_taint::a_hung_upstream_fails_a_six_tool_stage_after_seven_timed_out_calls`).
     #[serde(default = "default_tool_call_timeout_ms")]
     pub tool_call_timeout_ms: std::num::NonZeroU64,
+    /// The longest wait between two connect attempts to an unavailable server, in milliseconds.
+    /// Non-zero; default `30000`. The first retry waits `min(500, this)` ms and each failure
+    /// doubles the wait up to this. A server whose probe fails is retried at once.
+    #[serde(default = "default_retry_backoff_max_ms")]
+    pub retry_backoff_max_ms: std::num::NonZeroU64,
+    /// How often a ready server's tools are re-listed, in milliseconds. Non-zero; default
+    /// `300000` (5 min). A `notifications/tools/list_changed`, or a tool call failing on the
+    /// connection or the session, re-lists at once.
+    #[serde(default = "default_refresh_interval_ms")]
+    pub refresh_interval_ms: std::num::NonZeroU64,
     /// `[mcp.servers.<name>]`: the MCP servers this deployment connects, keyed by server name.
     /// Only the names of the environment variables holding the URL and token live here; their
     /// rules are in [`crate::mcp_topology`]. Empty when absent, which boot rejects.
@@ -197,11 +207,21 @@ fn default_tool_call_timeout_ms() -> std::num::NonZeroU64 {
     std::num::NonZeroU64::new(60_000).expect("60000 is non-zero")
 }
 
+fn default_retry_backoff_max_ms() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(30_000).expect("30000 is non-zero")
+}
+
+fn default_refresh_interval_ms() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(300_000).expect("300000 is non-zero")
+}
+
 impl Default for McpConfig {
     /// The absent-section shape: the default timeout, no server.
     fn default() -> Self {
         Self {
             tool_call_timeout_ms: default_tool_call_timeout_ms(),
+            retry_backoff_max_ms: default_retry_backoff_max_ms(),
+            refresh_interval_ms: default_refresh_interval_ms(),
             servers: BTreeMap::new(),
         }
     }
@@ -211,6 +231,16 @@ impl McpConfig {
     /// [`tool_call_timeout_ms`](Self::tool_call_timeout_ms) as a [`std::time::Duration`].
     pub fn tool_call_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.tool_call_timeout_ms.get())
+    }
+
+    /// [`retry_backoff_max_ms`](Self::retry_backoff_max_ms) as a [`std::time::Duration`].
+    pub fn retry_backoff_max(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.retry_backoff_max_ms.get())
+    }
+
+    /// [`refresh_interval_ms`](Self::refresh_interval_ms) as a [`std::time::Duration`].
+    pub fn refresh_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.refresh_interval_ms.get())
     }
 }
 
@@ -247,7 +277,7 @@ impl AuthzConfig {
     /// # Errors
     ///
     /// Returns `Err` when the intent allowlist is not fully covered. (That both tables name only
-    /// advertised tools is [`crate::tool_catalog::check_grants_advertised`]'s job.)
+    /// advertised tools is not checked at boot: see [`crate::tool_catalog::ToolCatalog::missing`].)
     pub fn validate(&self, intent_allowlist: &[String]) -> Result<()> {
         for intent in intent_allowlist {
             if !self.intent_tools.contains_key(intent) {
@@ -670,8 +700,8 @@ pub struct AppConfig {
 /// Resolved `/insight` pipeline tool grants — which tools each sub-agent exposes to its LLM.
 ///
 /// Every name is a built-in (e.g. `emit_chart`) or `<server>__<tool>`; there is no wildcard.
-/// Boot checks them against the config ([`crate::tool_catalog::check_grants`]) and against
-/// what the servers advertised ([`crate::tool_catalog::check_grants_advertised`]).
+/// Boot checks them against the config ([`crate::tool_catalog::check_grants`]); a request checks
+/// the ones it needs against its catalog snapshot (`server::authz::decide`).
 #[derive(Debug, Clone)]
 pub struct InsightGrants {
     /// The fetcher's granted data tools.

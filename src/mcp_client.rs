@@ -36,6 +36,8 @@
 //! as an [`UpstreamMessage`] that only [`ToolCallError::model_text`] renders.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -44,12 +46,12 @@ use crate::mcp_topology::{BearerToken, Endpoint};
 use anyhow::{Context, Result};
 use rmcp::{
     model::{CallToolRequestParams, ProtocolVersion},
-    service::{ClientLifecycleMode, RunningService},
+    service::{ClientCacheConfig, ClientLifecycleMode, NotificationContext, RunningService},
     transport::{
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
         StreamableHttpClientTransport,
     },
-    ClientServiceExt, Peer, RoleClient, ServiceError,
+    ClientHandler, ClientServiceExt, Peer, RoleClient, ServiceError,
 };
 
 /// One tool a server listed, under the server's own (wire) name. Nothing about it is checked
@@ -117,10 +119,113 @@ impl std::error::Error for ListToolsError {}
 /// The most characters of an upstream JSON-RPC error `message` that reach the model.
 pub const UPSTREAM_MESSAGE_MAX_CHARS: usize = 500;
 
+/// Asks one server's supervisor ([`McpFleet`](crate::mcp_fleet::McpFleet)) to probe it — re-list
+/// its tools now instead of at the next periodic refresh. Shared by every session of that server
+/// (each connect attempt gets a clone), so a request survives a reconnect.
+///
+/// Two kinds of request, coalesced differently:
+///
+/// - a **failure nudge** ([`McpHandle::call_tool_text`] failing as
+///   [`ToolFailureKind::Unreachable`] or [`ToolFailureKind::SessionLost`]) is dropped while a
+///   probe is already requested or running, and also when a probe has *finished* since the failed
+///   call started — that probe already saw the state the call failed on. So any number of calls
+///   failing together trigger exactly one probe;
+/// - a **list change** (`notifications/tools/list_changed`) is never dropped: one that arrives
+///   during a probe causes one more probe after it, since that probe may have listed before the
+///   change.
+#[derive(Clone, Default)]
+pub struct ProbeSignal(Arc<ProbeState>);
+
+#[derive(Default)]
+struct ProbeState {
+    /// A probe is requested or running; cleared when it finishes.
+    pending: AtomicBool,
+    /// A list change arrived since the last probe started.
+    relist: AtomicBool,
+    /// How many probes have finished.
+    generation: AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl ProbeSignal {
+    /// The number of probes finished so far — what a call records when it starts.
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    /// A call that started at `generation` failed on the connection or the session: request a
+    /// probe unless one is pending, running, or finished after the call started.
+    pub(crate) fn nudge(&self, generation: u64) {
+        if self.generation() != generation {
+            return;
+        }
+        if !self.0.pending.swap(true, Ordering::AcqRel) {
+            self.0.wake.notify_one();
+        }
+    }
+
+    /// The server's tool list changed: request a probe, even if one is running.
+    pub(crate) fn list_changed(&self) {
+        self.0.relist.store(true, Ordering::Release);
+        self.0.pending.store(true, Ordering::Release);
+        self.0.wake.notify_one();
+    }
+
+    /// Wait until a probe is requested. Cancel-safe.
+    pub(crate) async fn requested(&self) {
+        loop {
+            if self.0.pending.load(Ordering::Acquire) {
+                return;
+            }
+            self.0.wake.notified().await;
+        }
+    }
+
+    /// A probe starts now: a list change that arrives from here on asks for another one.
+    pub(crate) fn begin(&self) {
+        self.0.pending.store(true, Ordering::Release);
+        self.0.relist.store(false, Ordering::Release);
+    }
+
+    /// The probe that [`begin`](Self::begin) started has finished.
+    pub(crate) fn finish(&self) {
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
+        let again = self.0.relist.load(Ordering::Acquire);
+        self.0.pending.store(again, Ordering::Release);
+    }
+}
+
+/// The client half's handler: rmcp's do-nothing handler, except that
+/// `notifications/tools/list_changed` asks the server's supervisor to re-list
+/// ([`ProbeSignal::list_changed`]).
+#[derive(Clone, Default)]
+pub(crate) struct ClientEvents {
+    probe: ProbeSignal,
+}
+
+impl ClientEvents {
+    /// The handler of a session of the server `probe` belongs to.
+    pub(crate) fn new(probe: ProbeSignal) -> Self {
+        Self { probe }
+    }
+}
+
+impl ClientHandler for ClientEvents {
+    fn on_tool_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        tracing::debug!("MCP server announced a tool list change");
+        self.probe.list_changed();
+        std::future::ready(())
+    }
+}
+
 /// Owns the running MCP connection.
 pub struct McpClient {
-    service: RunningService<RoleClient, ()>,
+    service: RunningService<RoleClient, ClientEvents>,
     tool_call_timeout: Duration,
+    probe: ProbeSignal,
 }
 
 /// Cloneable call handle, wrapping an rmcp [`Peer`].
@@ -128,6 +233,7 @@ pub struct McpClient {
 pub struct McpHandle {
     peer: Peer<RoleClient>,
     tool_call_timeout: Duration,
+    probe: ProbeSignal,
 }
 
 impl McpClient {
@@ -148,7 +254,9 @@ impl McpClient {
     #[cfg(test)]
     pub(crate) async fn connect_http(url: &str, config: &McpConfig) -> Result<Self> {
         let timeout = config.tool_call_timeout();
-        match tokio::time::timeout(timeout, Self::open(&Endpoint::new(url), None, config)).await {
+        let endpoint = Endpoint::new(url);
+        let open = Self::open(&endpoint, None, config, ProbeSignal::default());
+        match tokio::time::timeout(timeout, open).await {
             Ok(client) => client,
             Err(_) => anyhow::bail!(
                 "MCP initialize handshake did not finish within {} ms",
@@ -159,7 +267,9 @@ impl McpClient {
 
     /// Connect to `endpoint`, sending `token` (if any) as `Authorization: Bearer …` on every
     /// request to it, and run the handshake — **unbounded**: the caller bounds it
-    /// ([`connect_http`](Self::connect_http), or the fleet's one deadline).
+    /// ([`connect_http`](Self::connect_http)), or, as the fleet does, never gives up on it (see
+    /// below). `probe` is the server's [`ProbeSignal`]: the session's list-change notifications
+    /// and its handles' connection failures go to it.
     ///
     /// The token goes only to `endpoint`'s origin: the HTTP client follows same-origin `307`/`308`
     /// redirects only ([`same_origin_redirect_policy`]), so no request carrying it leaves for
@@ -186,13 +296,15 @@ impl McpClient {
     /// If such a late fallback `initialize` answer does arrive, the server's session is never
     /// deleted: `send_to_handler(..).await?` (1718) fails with the handler gone and returns
     /// from `run` before the session cleanup (1987–2005). Every caller today exits the process
-    /// when a handshake is given up (boot through the fleet, the eval CLI), which closes
-    /// everything; a caller that retries handshakes in the background must not rely on giving up
-    /// to free anything.
+    /// when a handshake is given up ([`connect_http`](Self::connect_http)'s tests), which closes
+    /// everything; a caller that retries handshakes must not rely on giving up to free anything.
+    /// The fleet does not give up: it runs each attempt to its end and starts no other one for
+    /// that server meanwhile ([`McpFleet`](crate::mcp_fleet::McpFleet)).
     pub(crate) async fn open(
         endpoint: &Endpoint,
         token: Option<&BearerToken>,
         config: &McpConfig,
+        probe: ProbeSignal,
     ) -> Result<Self> {
         let mut transport_config = transport_config(endpoint.expose_url());
         if let Some(token) = token {
@@ -201,13 +313,13 @@ impl McpClient {
         let transport =
             StreamableHttpClientTransport::with_client(http_client(config)?, transport_config);
 
-        // `()` is the unit client handler (we don't service server-initiated
-        // requests). The lifecycle runs the handshake: `server/discover` first, the legacy
+        // `ClientEvents` services no server-initiated request; it only turns a tool-list change
+        // into a probe. The lifecycle runs the handshake: `server/discover` first, the legacy
         // `initialize` handshake when the server is older than `2026-07-28`.
-        let service =
-            ().serve_with_lifecycle(transport, lifecycle())
-                .await
-                .context("MCP initialize handshake failed")?;
+        let service = ClientEvents::new(probe.clone())
+            .serve_with_lifecycle(transport, lifecycle())
+            .await
+            .context("MCP initialize handshake failed")?;
 
         // Only logs a subset of fiends, avoid display full instruction.
         let (server, version) = service
@@ -229,23 +341,38 @@ impl McpClient {
             version = ?log_field(&version),
             "registered as MCP client"
         );
-        Ok(Self::from_service(service, config))
+        Ok(Self::from_service(service, config, probe).await)
     }
 
-    fn from_service(service: RunningService<RoleClient, ()>, config: &McpConfig) -> Self {
+    /// Wrap a connected service. rmcp 3.12.1's client caches `tools/list` answers and, by default,
+    /// serves an expired one when a re-fetch fails on the transport (`ClientCacheConfig`'s
+    /// `serve_stale_on_error`): a probe of a server that went away would then "succeed" with the
+    /// old list. The cache is turned off, so every `tools/list` asks the server.
+    async fn from_service(
+        service: RunningService<RoleClient, ClientEvents>,
+        config: &McpConfig,
+        probe: ProbeSignal,
+    ) -> Self {
+        service
+            .peer()
+            .set_response_cache_config(ClientCacheConfig::disabled())
+            .await;
         Self {
             service,
             tool_call_timeout: config.tool_call_timeout(),
+            probe,
         }
     }
 
-    /// Wrap a service a test connected over an in-memory transport, with `config`'s call timeout.
+    /// Wrap a service a test connected over an in-memory transport, with `config`'s call timeout;
+    /// `probe` must be the signal the service's [`ClientEvents`] holds.
     #[cfg(test)]
-    pub(crate) fn from_service_for_tests(
-        service: RunningService<RoleClient, ()>,
+    pub(crate) async fn from_service_for_tests(
+        service: RunningService<RoleClient, ClientEvents>,
         config: &McpConfig,
+        probe: ProbeSignal,
     ) -> Self {
-        Self::from_service(service, config)
+        Self::from_service(service, config, probe).await
     }
 
     /// A cloneable handle for issuing tool calls. Crate-private: outside the crate a server is
@@ -255,6 +382,7 @@ impl McpClient {
         McpHandle {
             peer: self.service.peer().clone(),
             tool_call_timeout: self.tool_call_timeout,
+            probe: self.probe.clone(),
         }
     }
 
@@ -439,6 +567,7 @@ impl McpHandle {
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolCallError> {
         let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
+        let probes_seen = self.probe.generation();
         // Dropping `call_tool`'s future when the timeout fires is what frees the handle: rmcp's
         // `call_tool` sends `notifications/cancelled` for an abandoned request, and the
         // streamable-HTTP worker then closes that request's POST at once if it is still waiting
@@ -450,7 +579,18 @@ impl McpHandle {
         let result =
             match tokio::time::timeout(self.tool_call_timeout, self.peer.call_tool(params)).await {
                 Ok(Ok(result)) => result,
-                Ok(Err(err)) => return Err(classify(name, &err)),
+                Ok(Err(err)) => {
+                    let error = classify(name, &err);
+                    // The connection or the session failed: ask the supervisor to probe the server
+                    // now (coalesced: see `ProbeSignal`).
+                    if matches!(
+                        error.kind(),
+                        ToolFailureKind::Unreachable | ToolFailureKind::SessionLost
+                    ) {
+                        self.probe.nudge(probes_seen);
+                    }
+                    return Err(error);
+                }
                 Err(_elapsed) => {
                     let detail = format!(
                         "tools/call did not complete within {} ms",
@@ -1248,7 +1388,7 @@ fn append_sources(line: &mut String, err: &(dyn std::error::Error + 'static)) {
 const LOG_DETAIL_MAX_CHARS: usize = 2000;
 
 /// The most characters of any other runtime string field (a tool name) written to a log line.
-const LOG_FIELD_MAX_CHARS: usize = 200;
+pub(crate) const LOG_FIELD_MAX_CHARS: usize = 200;
 
 /// Characters that can break a log line, make text read differently from what it is, or hide
 /// text — an explicit list of ranges, so what is covered is reviewable:

@@ -7,7 +7,7 @@ use std::time::Instant;
 use axum::response::IntoResponse;
 
 use crate::appstate::{AppState, LlmDefaults, PromptBank};
-use crate::boot::{start_mcp, BootError};
+use crate::boot::{start_mcp_all_ready, BootError};
 use crate::config::AppConfig;
 use crate::fault::{seal, FaultCode};
 use crate::mcp_topology::EnvView;
@@ -251,12 +251,16 @@ pub(crate) async fn run_response_live_with(
     }
     let prompts = PromptBank::from_app_config(app_config)
         .map_err(|err| RuntimeError::Config(err.to_string()))?;
-    let mcp = start_mcp(app_config, env).await.map_err(|err| match err {
-        BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
-        config => RuntimeError::Config(config.to_string()),
-    })?;
+    // All-or-nothing: a live measurement over a partial fleet would fail cases for a reason the
+    // report would not name.
+    let mcp = start_mcp_all_ready(app_config, env)
+        .await
+        .map_err(|err| match err {
+            BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
+            config => RuntimeError::Config(config.to_string()),
+        })?;
+    let catalog_rx = mcp.fleet.subscribe();
     let fleet = mcp.fleet;
-    let (_catalog_tx, catalog_rx) = mcp.catalog.publish();
     let result = async {
         let state = AppState::without_identity(app_config, catalog_rx, llm, Arc::new(prompts))
             .map_err(|err| RuntimeError::Config(format!("{err:#}")))?;
