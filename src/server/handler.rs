@@ -249,6 +249,16 @@ pub async fn greeting(
             scope: scope.as_str(),
             capabilities,
         })),
+        None if capabilities
+            .iter()
+            .any(|intent| intent == crate::starcharger_engineering::INTENT) =>
+        {
+            Ok(Json(GreetingResponse {
+                greeting: NEUTRAL_GREETING.to_string(),
+                scope: GreetingScope::Neutral.as_str(),
+                capabilities,
+            }))
+        }
         None => Err(AppError::ServiceUnavailable(
             "greeting not ready, retry shortly",
         )),

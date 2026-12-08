@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 use crate::appstate::AppState;
 use crate::boot::{start_mcp, BootedMcp};
@@ -31,6 +32,74 @@ const FOLLOW_UP: &str = "那它最近的待協助事項跟週報呢？";
 const PROGRESS: &str = "外線請電測試中";
 const ASSISTANCE: &str = "等待設備交期確認";
 const CUTOFF: &str = "2026-12-01";
+
+#[tokio::test]
+async fn engineering_greeting_advertises_the_grant_before_the_shared_summary_is_ready() {
+    guarded(async {
+        let ops = "hdrenewables:elecsvc:starcharger:opperf";
+        let bizdev = "hdrenewables:elecsvc:starcharger:bizdev";
+        for (permissions, expected_status) in [
+            (
+                vec![STARCHARGER_FINANCE, ops, bizdev, ENGINEERING],
+                StatusCode::OK,
+            ),
+            (
+                vec![STARCHARGER_FINANCE, ops, bizdev],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let fixture = Fixture::start(&permissions).await;
+            let request = axum::http::Request::builder()
+                .uri("/greeting")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", fixture.state.auth_token),
+                )
+                .header("x-falcon-authorization", "Bearer delegated-local-token")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = crate::server::route::build_router(fixture.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+            if expected_status == StatusCode::OK {
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["scope"], "neutral");
+                assert!(body["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("engineering")));
+            }
+            fixture.mcp.fleet.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn engineering_suggestion_routes_the_prd_text_to_engineering() {
+    guarded(async {
+        let fixture = Fixture::start(&[ENGINEERING]).await;
+        let (status, sse) = drive(
+            fixture.state.clone(),
+            "/agent/stream",
+            json!({
+                "session_id":"engineering-suggestion",
+                "option_id":"eng-online",
+                "prompt":"目前有哪些站點預計近期上線、或已進入外線請電與驗收測試階段？各站型的平均建置週期超標多少天？"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sse}");
+        assert!(sse.contains(r#""intent":"engineering""#), "{sse}");
+        assert!(!sse.contains("authz.insufficient"), "{sse}");
+        fixture.mcp.fleet.shutdown().await;
+    }).await;
+}
 
 #[derive(Default)]
 struct CountingNormalizer(AtomicUsize);
