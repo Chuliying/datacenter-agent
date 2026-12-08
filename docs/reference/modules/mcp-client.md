@@ -73,6 +73,12 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
 啟動失敗的 log 是一行 `MCP server failed to start`（`server`、`stage`、`error_ref`、`detail`）；`detail` 先走與 `tools/call` 失敗相同的允許清單，
 再把 URL 遮掉、把 token 的原文與 percent-encoded 形式換掉（`failure_detail`）。
 
+## 星舟工程試接
+
+使用既有 `--config` 指定試接用設定檔，在保留 `[mcp.servers.datacenter]` 的同時加上 `[mcp.servers.starcharger_eng]`，其 `url_env` 使用 `STARCHARGER_ENGINEERING_MCP_URL`。只有端點需要 bearer 時才宣告 `token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN"`。兩個變數如有宣告，一律在 Agent 執行期注入。
+
+啟用後，Agent 將固定七支唯讀工具加到 Insight，並只授權星舟工程 `hdrenewables:elecsvc:starcharger:engproj`。營運 HTML、SS 與共用 greeting 都不取得工程工具。第一階段驗收範圍是以 `SC` 加四位數查單站、同一 session 的指稱式追問，以及無工程權限時的零工具、零模型呼叫。曖昧追問只重用同一使用者最近一輪經授權的站點編號，每輪都重新驗權。
+
 ## Fleet：每台 server 一個 supervisor
 
 `McpFleet` 為每台宣告的 server 跑一個 task，在 `ready` 與 `unavailable` 之間切換；每次變化（以及每次成功的重列）都發布一份新的

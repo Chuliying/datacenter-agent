@@ -712,6 +712,17 @@ pub struct InsightGrants {
     pub charter: Vec<String>,
 }
 
+impl InsightGrants {
+    /// Tools for the shared operational greeting, independent of the engineering pilot.
+    pub(crate) fn greeting_fetcher(&self) -> Vec<String> {
+        self.fetcher
+            .iter()
+            .filter(|tool| !crate::starcharger_engineering::is_tool(tool))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Resolved `/ss-chat` pipeline tool grants — which tools each 星星電力 sub-agent exposes to its
 /// LLM. Named and checked exactly like [`InsightGrants`].
 #[derive(Debug, Clone)]
@@ -805,10 +816,13 @@ impl AppConfig {
         // Read the app config TOML file
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read app config {}", path.display()))?;
+        Self::parse(path, &text)
+    }
 
+    pub(crate) fn parse(path: &Path, text: &str) -> Result<Self> {
         // Parse the app config TOML file
-        let manifest: Manifest = toml::from_str(&text)
-            .with_context(|| format!("parse app config {}", path.display()))?;
+        let manifest: Manifest =
+            toml::from_str(text).with_context(|| format!("parse app config {}", path.display()))?;
 
         // Check the version
         if manifest.version != SUPPORTED_VERSION {
@@ -886,7 +900,7 @@ impl AppConfig {
             "app config loaded"
         );
 
-        Ok(Self {
+        let mut config = Self {
             root,
             prompts,
             runtime,
@@ -900,7 +914,9 @@ impl AppConfig {
             ss_report_template,
             ss_report_grants,
             mcp,
-        })
+        };
+        crate::starcharger_engineering::configure(&mut config)?;
+        Ok(config)
     }
 
     /// Look up a loaded prompt body by id.

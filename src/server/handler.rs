@@ -217,7 +217,7 @@ async fn resolve_greeting_scope(
     let scope = if greeting_scope_allows(
         &state.authz,
         &permissions.codes,
-        &state.insight_grants.fetcher,
+        &state.insight_grants.greeting_fetcher(),
     ) {
         GreetingScope::Full
     } else {
@@ -269,11 +269,12 @@ const REPORT_INTENT: &str = "report";
 /// prompt like `營收報告` still routes to the report while its topic intent
 /// (`revenue`) keeps driving answer policy + memory.
 fn wants_report_pipeline(normalized: &NormalizedInput) -> bool {
-    normalized.intent == REPORT_INTENT
-        || normalized
-            .candidate_intents
-            .iter()
-            .any(|candidate| candidate == REPORT_INTENT)
+    normalized.intent != crate::starcharger_engineering::INTENT
+        && (normalized.intent == REPORT_INTENT
+            || normalized
+                .candidate_intents
+                .iter()
+                .any(|candidate| candidate == REPORT_INTENT))
 }
 
 /// Whether `route` is one of the 星星電力 front doors.
@@ -525,8 +526,11 @@ fn authorize_ss_chat_route(
     state: &AppState,
     catalog: &ToolCatalog,
     identity: &IdentityContext,
-    _normalized: &NormalizedInput,
+    normalized: &NormalizedInput,
 ) -> AuthzOutcome {
+    if let Some(refusal) = refuse_starcharger_on_ss_route(normalized) {
+        return refusal;
+    }
     let decision = authorize_ss_chat(
         &state.authz,
         &state.ss_chat_grants.fetcher,
@@ -586,8 +590,11 @@ fn authorize_ss_report_route(
     state: &AppState,
     catalog: &ToolCatalog,
     identity: &IdentityContext,
-    _normalized: &NormalizedInput,
+    normalized: &NormalizedInput,
 ) -> AuthzOutcome {
+    if let Some(refusal) = refuse_starcharger_on_ss_route(normalized) {
+        return refusal;
+    }
     let decision = authorize_ss_chat(
         &state.authz,
         &state.ss_report_grants.fetcher,
@@ -597,6 +604,15 @@ fn authorize_ss_report_route(
         &[],
     );
     decide(decision, catalog)
+}
+
+fn refuse_starcharger_on_ss_route(normalized: &NormalizedInput) -> Option<AuthzOutcome> {
+    crate::starcharger_engineering::names_starcharger(&normalized.prompt).then(|| {
+        AuthzOutcome::Insufficient(AuthorizationDecision {
+            omitted_topics: vec!["星舟工程專案".into()],
+            ..AuthorizationDecision::default()
+        })
+    })
 }
 
 /// Seal the `upstream.source_unavailable` fault of a permitted request whose snapshot lacks
@@ -1143,10 +1159,33 @@ fn build_authorized_agent_pipeline(
         )?;
         Ok((orch, report_pipeline_id()))
     } else {
+        let (fetcher_prompt, analyst_prompt) = if decision
+            .effective_data_grant
+            .iter()
+            .any(|tool| crate::starcharger_engineering::is_tool(tool))
+        {
+            (
+                state
+                    .prompts
+                    .engineering_fetcher_system
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("engineering fetcher prompt missing"))?,
+                state
+                    .prompts
+                    .engineering_analyst_system
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("engineering analyst prompt missing"))?,
+            )
+        } else {
+            (
+                state.prompts.fetcher_system.as_str(),
+                state.prompts.analyst_system.as_str(),
+            )
+        };
         let orch = build_insight_pipeline(
             catalog,
-            &state.prompts.fetcher_system,
-            &state.prompts.analyst_system,
+            fetcher_prompt,
+            analyst_prompt,
             &state.prompts.charter_system,
             &decision.effective_data_grant,
             &decision.charter_grant,

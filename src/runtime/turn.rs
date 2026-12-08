@@ -16,7 +16,8 @@ use super::input::pipeline::InputPipeline;
 use super::llm_normalizer::LlmInputNormalizer;
 use super::memory::context::build_filtered_session_memory_context;
 use super::memory::store::{SessionMemoryScope, SessionMemoryStore, SessionMemoryTurn};
-use super::schema::{AgentTurnInput, NormalizedInput};
+use super::schema::{AgentTurnInput, IntentSource, NormalizedInput};
+use crate::starcharger_engineering as engineering;
 
 /// Result of the synchronous prelude of a turn, before any token is streamed.
 ///
@@ -87,7 +88,7 @@ pub struct AgentTurnDeps<'a> {
 /// The host acts on the returned [`StreamPlan`]: it emits `intent.resolved`, runs the sub-agent
 /// pipeline and writes the post-stream audit and memory append itself.
 pub async fn plan_stream_turn(
-    input: AgentTurnInput,
+    mut input: AgentTurnInput,
     audit_ctx: &AuditCtx,
     deps: AgentTurnDeps<'_>,
 ) -> RuntimeResult<StreamPlan> {
@@ -124,10 +125,16 @@ pub async fn plan_stream_turn(
         &input.prompt,
         input.option_id.as_deref(),
     )?;
+    resolve_engineering_turn(&input, &mut normalized, &deps).await;
     if normalized.confidence < deps.runtime_config.thresholds.confidence.answer_normal {
         if let Some(normalizer) = deps.llm_normalizer {
             normalized = normalizer.normalize(normalized).await?;
         }
+    }
+    if let Some(site) = normalized.slots.asset.as_deref().filter(|_| {
+        normalized.intent == engineering::INTENT && !deps.ss_route && engineering_permission(&input)
+    }) {
+        input.prompt = format!("工程站點編號：{site}\n{}", input.prompt);
     }
     deps.audit
         .write(
@@ -185,7 +192,7 @@ pub async fn plan_stream_turn(
         }
         AnswerDecision::Disclaimer(disclaimer) => {
             let prefix = disclaimer_copy(&disclaimer);
-            let agent_input = apply_memory_context(input, audit_ctx, deps).await?;
+            let agent_input = apply_memory_context(input, &normalized, audit_ctx, deps).await?;
             Ok(StreamPlan::Proceed {
                 started,
                 prefix,
@@ -194,7 +201,7 @@ pub async fn plan_stream_turn(
             })
         }
         AnswerDecision::Answer => {
-            let agent_input = apply_memory_context(input, audit_ctx, deps).await?;
+            let agent_input = apply_memory_context(input, &normalized, audit_ctx, deps).await?;
             Ok(StreamPlan::Proceed {
                 started,
                 prefix: String::new(),
@@ -205,23 +212,107 @@ pub async fn plan_stream_turn(
     }
 }
 
-async fn apply_memory_context(
-    mut input: AgentTurnInput,
-    audit_ctx: &AuditCtx,
-    deps: AgentTurnDeps<'_>,
-) -> RuntimeResult<AgentTurnInput> {
-    let Some(session_id) = input.session_id.clone() else {
-        return Ok(input);
-    };
-    let Some(sessions) = deps.sessions else {
-        return Ok(input);
-    };
-    let scope = SessionMemoryScope {
-        session_id,
+fn engineering_permission(input: &AgentTurnInput) -> bool {
+    input
+        .identity
+        .as_ref()
+        .is_some_and(|identity| identity.permissions.codes.contains(engineering::PERMISSION))
+}
+
+fn memory_scope(input: &AgentTurnInput) -> Option<SessionMemoryScope> {
+    Some(SessionMemoryScope {
+        session_id: input.session_id.clone()?,
         actor_id: input
             .identity
             .as_ref()
             .map(|identity| identity.actor_key.as_str().to_string()),
+    })
+}
+
+/// Resolve a station or a narrowly scoped same-site follow-up before model normalization.
+async fn resolve_engineering_turn(
+    input: &AgentTurnInput,
+    normalized: &mut NormalizedInput,
+    deps: &AgentTurnDeps<'_>,
+) {
+    if input.identity.is_none() {
+        return;
+    }
+    if deps.ss_route {
+        if engineering::names_starcharger(&normalized.prompt) {
+            mark_engineering_intent(normalized, None);
+        }
+        return;
+    }
+    let mut site = engineering::station_code(&normalized.prompt);
+    let explicit = site.is_some()
+        || normalized.intent == engineering::INTENT
+        || (normalized.intent_source != Some(IntentSource::TextOverride)
+            && normalized
+                .candidate_intents
+                .iter()
+                .any(|intent| intent == engineering::INTENT));
+    let follow_up = site.is_none()
+        && (explicit || normalized.intent == "unknown")
+        && ["那它", "它", "該站", "同一站", "這站", "那一站"]
+            .iter()
+            .any(|lead| normalized.prompt.starts_with(lead));
+    let prior_site = if follow_up {
+        previous_engineering_site(input, deps).await
+    } else {
+        None
+    };
+    if !explicit && prior_site.is_none() {
+        return;
+    }
+    // On revocation, use the domain for refusal, without replaying the station.
+    if engineering_permission(input) && site.is_none() {
+        site = prior_site;
+    }
+    mark_engineering_intent(normalized, site);
+}
+
+fn mark_engineering_intent(normalized: &mut NormalizedInput, site: Option<String>) {
+    normalized.intent = engineering::INTENT.into();
+    normalized.candidate_intents = vec![engineering::INTENT.into()];
+    normalized.confidence = 1.0;
+    normalized.slots.asset = site;
+}
+
+async fn previous_engineering_site(
+    input: &AgentTurnInput,
+    deps: &AgentTurnDeps<'_>,
+) -> Option<String> {
+    let memory = deps.sessions?.get(&memory_scope(input)?).await?;
+    let previous = memory.recent_turns.last()?;
+    if previous.intent.as_deref() != Some(engineering::INTENT)
+        || previous.ss_pipeline
+        || previous.report_pipeline
+    {
+        return None;
+    }
+    previous
+        .asset
+        .as_deref()
+        .and_then(engineering::station_code)
+}
+
+async fn apply_memory_context(
+    mut input: AgentTurnInput,
+    normalized: &NormalizedInput,
+    audit_ctx: &AuditCtx,
+    deps: AgentTurnDeps<'_>,
+) -> RuntimeResult<AgentTurnInput> {
+    // Engineering replays only its structured, reauthorized site hint added above.
+    if !deps.ss_route && normalized.intent == engineering::INTENT {
+        input.history.clear();
+        return Ok(input);
+    }
+    let Some(scope) = memory_scope(&input) else {
+        return Ok(input);
+    };
+    let Some(sessions) = deps.sessions else {
+        return Ok(input);
     };
     let Some(memory) = sessions.get(&scope).await else {
         deps.audit
@@ -244,7 +335,10 @@ async fn apply_memory_context(
             .memory
             .max_memory_context_chars,
         &deps.runtime_config.injection_detector,
-        |turn| memory_turn_is_allowed(turn, input.identity.as_ref(), &deps),
+        |turn| {
+            (turn.ss_pipeline || turn.intent.as_deref() != Some(engineering::INTENT))
+                && memory_turn_is_allowed(turn, input.identity.as_ref(), &deps)
+        },
     );
     match filtered.context {
         Some(context) => {
@@ -321,7 +415,11 @@ pub(crate) async fn append_memory_turn_if_enabled(
             SessionMemoryTurn {
                 turn_id: input.request_id.to_string(),
                 user_summary: input.raw_input.clone(),
-                answer_summary: response.to_string(),
+                answer_summary: if normalized.intent == engineering::INTENT && !ss_pipeline {
+                    String::new()
+                } else {
+                    response.to_string()
+                },
                 intent: Some(normalized.intent.clone()),
                 report_pipeline,
                 ss_pipeline,

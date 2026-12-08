@@ -26,12 +26,15 @@ pub mod mcp_topology;
 pub mod model;
 pub mod runtime;
 pub mod server;
+mod starcharger_engineering;
 pub mod tool_catalog;
 
 /// Fixtures for tests that need a served router. Test-only; see the module docs.
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+mod engineering_acceptance;
 /// Taint tests for the outward error boundary (`fault`): LLM, pipeline-construction and prelude
 /// failures through the real handlers. Test-only.
 #[cfg(test)]

@@ -6,6 +6,7 @@ intent_allowlist = [
   "charging",
   "site-build",
   "member",
+  "engineering",
   "report",
 ]
 
@@ -15,6 +16,7 @@ charging = "charging"
 site = "site-build"
 member = "member"
 report = "report"
+eng = "engineering"
 
 [[intents]]
 id = "unknown"
@@ -38,6 +40,10 @@ keywords = ["建置", "站點", "場站", "site"]
 [[intents]]
 id = "member"
 keywords = ["會員", "會員數", "會員成長", "註冊", "留存", "活躍會員", "用戶", "充電用戶", "新用戶", "membership", "member"]
+
+[[intents]]
+id = "engineering"
+keywords = ["星舟工程", "工程專案", "工程週報", "工程進度", "延遲案件", "延遲原因", "工程初勘", "投審預計上線", "專管預計上線"]
 
 # Full HTML report — a routing intent, orthogonal to the topic above. When the
 # user asks for a "報告" the `/agent/stream` front door runs the `/report`

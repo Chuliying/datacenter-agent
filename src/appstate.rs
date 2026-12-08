@@ -195,6 +195,10 @@ pub struct PromptBank {
     pub fetcher_system: String,
     /// `/insight` pipeline — the analyst stage's system prompt (writes the markdown report).
     pub analyst_system: String,
+    /// Insight fetcher prompt for the optional engineering source.
+    pub engineering_fetcher_system: Option<String>,
+    /// Insight analyst prompt for the optional engineering source.
+    pub engineering_analyst_system: Option<String>,
     /// `/insight` pipeline — the charter stage's system prompt (decides 0–2 charts).
     pub charter_system: String,
     /// `/report` pipeline — the analyst stage's system prompt (writes the insight narrative).
@@ -231,6 +235,14 @@ impl PromptBank {
             greeting_user: cfg.get_prompt_by_id("greeting_user")?.to_string(),
             fetcher_system: cfg.get_prompt_by_id("fetcher_system")?.to_string(),
             analyst_system: cfg.get_prompt_by_id("analyst_system")?.to_string(),
+            engineering_fetcher_system: cfg
+                .prompts
+                .get(crate::starcharger_engineering::FETCHER_PROMPT)
+                .cloned(),
+            engineering_analyst_system: cfg
+                .prompts
+                .get(crate::starcharger_engineering::ANALYST_PROMPT)
+                .cloned(),
             charter_system: cfg.get_prompt_by_id("charter_system")?.to_string(),
             report_analyst_system: cfg.get_prompt_by_id("report_analyst_system")?.to_string(),
             report_composer_system: cfg.get_prompt_by_id("report_composer_system")?.to_string(),

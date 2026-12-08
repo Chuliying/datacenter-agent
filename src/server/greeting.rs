@@ -39,13 +39,13 @@ use crate::tool_catalog::ToolCatalog;
 /// Build one greeting by running the two-stage greeting pipeline (fetcher → analyst).
 ///
 /// The fetcher pulls a broad datacenter snapshot with its granted tools (the insight pipeline
-/// fetcher's grant, `[insight.grants].fetcher`); the **terminal** analyst turns that material into one short executive greeting — its
+/// fetcher's operational grant); the **terminal** analyst turns that material into one short executive greeting — its
 /// model message is the `Final` answer. Buffered: greetings are collected at boot, not streamed.
 /// Built over `catalog`, the attempt's one snapshot.
 pub async fn build_one_greeting(state: &AppState, catalog: &ToolCatalog) -> Result<String> {
     let orchestrator = build_greeting_pipeline(
         catalog,
-        &state.insight_grants.fetcher,
+        &state.insight_grants.greeting_fetcher(),
         &state.prompts.greeting_fetcher_system,
         &state.prompts.greeting_analyst_system,
         &state.llm.resolved(),
@@ -88,12 +88,13 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
     for i in 0..count {
         let s = state.clone();
         tokio::spawn(async move {
+            let grant = s.insight_grants.greeting_fetcher();
             let mut catalog_rx = s.catalog.clone();
             let mut deferred = false;
             loop {
                 // ONE snapshot per attempt: checked, then built over.
                 let catalog = catalog_rx.borrow_and_update().clone();
-                let missing = catalog.missing(&s.insight_grants.fetcher);
+                let missing = catalog.missing(&grant);
                 if !missing.is_empty() {
                     if !deferred {
                         let tools: Vec<&str> = missing.iter().map(|m| m.name.as_str()).collect();

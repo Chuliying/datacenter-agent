@@ -602,6 +602,8 @@ pub(crate) async fn in_memory_client_with(
 pub(crate) enum FakeMcpMode {
     /// A normal `CallToolResult` with one text block.
     Healthy,
+    /// A successful tool call carrying this fixture text.
+    ToolText(String),
     /// `500 Internal Server Error`, `text/plain` body (carrying the path marker).
     Http500,
     /// `500 Internal Server Error`, `application/json` body that is not JSON-RPC
@@ -786,8 +788,8 @@ struct FakeMcpState {
     tools_list_ttl_ms: StdMutex<Option<u64>>,
     /// The `serverInfo` `(name, version)` the handshake answers with.
     server_info: StdMutex<(String, String)>,
-    /// The tool name of every `tools/call` that reached the server, in order.
-    called: StdMutex<Vec<String>>,
+    /// The parameters of every `tools/call` that reached the server, in order.
+    called: StdMutex<Vec<serde_json::Value>>,
     /// Session `DELETE`s that reached the server.
     deletes: AtomicUsize,
     /// When set, a `DELETE` is read and never answered.
@@ -1003,6 +1005,14 @@ impl FakeMcpHttp {
 
     /// The tool name of every `tools/call` that reached the server so far, in order.
     pub(crate) fn called_tools(&self) -> Vec<String> {
+        self.called_tool_params()
+            .iter()
+            .filter_map(|params| params["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The names and arguments observed on the MCP wire.
+    pub(crate) fn called_tool_params(&self) -> Vec<serde_json::Value> {
         self.state.called.lock().expect("fake MCP lock").clone()
     }
 
@@ -1484,13 +1494,11 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
     }
     if method == "tools/call" {
         state.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(name) = body["params"]["name"].as_str() {
-            state
-                .called
-                .lock()
-                .expect("fake MCP lock")
-                .push(name.to_string());
-        }
+        state
+            .called
+            .lock()
+            .expect("fake MCP lock")
+            .push(body["params"].clone());
     }
     if !known {
         respond(
@@ -1547,10 +1555,14 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
         "tools/call" => {
             let current = state.mode.lock().expect("fake MCP mode lock").clone();
             match current {
-                FakeMcpMode::Healthy => {
+                FakeMcpMode::Healthy | FakeMcpMode::ToolText(_) => {
+                    let text = match current {
+                        FakeMcpMode::ToolText(text) => text,
+                        _ => "fake data".to_string(),
+                    };
                     let result = serde_json::json!({
                         "jsonrpc": "2.0", "id": id,
-                        "result": {"content": [{"type": "text", "text": "fake data"}]}
+                        "result": {"content": [{"type": "text", "text": text}]}
                     });
                     respond(
                         &mut socket,
@@ -1828,6 +1840,8 @@ fn llm_defaults() -> LlmDefaults {
 /// — only that the field is populated.
 fn prompt_bank() -> PromptBank {
     PromptBank {
+        engineering_fetcher_system: None,
+        engineering_analyst_system: None,
         greeting_fetcher_system: String::new(),
         greeting_analyst_system: String::new(),
         greeting_user: String::new(),
@@ -2172,6 +2186,19 @@ impl ScriptedChatCompletions {
     }
 
     fn start_scripted(rounds: usize, rotate: bool) -> Self {
+        Self::start_responding(move |request| {
+            let (kind, name, arguments, text) = scripted_reply(request, rounds, rotate);
+            match kind {
+                ScriptedReply::Tool => tool_call_stream(&name, &arguments),
+                ScriptedReply::Message => message_stream(&text),
+            }
+        })
+    }
+
+    /// Serve a per-request streaming fixture while retaining real model HTTP request accounting.
+    pub(crate) fn start_responding(
+        reply: impl Fn(&serde_json::Value) -> String + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind scripted LLM listener");
         listener
             .set_nonblocking(true)
@@ -2191,8 +2218,7 @@ impl ScriptedChatCompletions {
                         stream
                             .set_nonblocking(false)
                             .expect("scripted connection should be blocking");
-                        if let Err(err) =
-                            serve_scripted_completion(stream, &thread_bodies, rounds, rotate)
+                        if let Err(err) = serve_scripted_completion(stream, &thread_bodies, &reply)
                         {
                             eprintln!("scripted LLM listener failed: {err}");
                             break;
@@ -2244,8 +2270,7 @@ impl Drop for ScriptedChatCompletions {
 fn serve_scripted_completion(
     mut stream: TcpStream,
     bodies: &StdMutex<Vec<serde_json::Value>>,
-    data_tool_rounds: usize,
-    rotate: bool,
+    reply: &impl Fn(&serde_json::Value) -> String,
 ) -> std::io::Result<()> {
     let body = read_http_body(&mut stream)?;
     let request: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
@@ -2258,11 +2283,7 @@ fn serve_scripted_completion(
         .lock()
         .expect("scripted LLM body lock should not be poisoned")
         .push(request.clone());
-    let (kind, name, arguments, text) = scripted_reply(&request, data_tool_rounds, rotate);
-    let payload = match kind {
-        ScriptedReply::Tool => tool_call_stream(&name, &arguments),
-        ScriptedReply::Message => message_stream(&text),
-    };
+    let payload = reply(&request);
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
@@ -2418,7 +2439,7 @@ fn sample_report_data() -> serde_json::Value {
     })
 }
 
-fn tool_call_stream(name: &str, arguments: &str) -> String {
+pub(crate) fn tool_call_stream(name: &str, arguments: &str) -> String {
     let chunk = serde_json::json!({
         "id": "chatcmpl-scripted",
         "object": "chat.completion.chunk",
@@ -2444,7 +2465,7 @@ fn tool_call_stream(name: &str, arguments: &str) -> String {
     format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
 }
 
-fn message_stream(text: &str) -> String {
+pub(crate) fn message_stream(text: &str) -> String {
     let chunk = serde_json::json!({
         "id": "chatcmpl-scripted",
         "object": "chat.completion.chunk",

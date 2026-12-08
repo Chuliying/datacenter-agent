@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use crate::agent::toolset::dedup_grant;
 use crate::config::AuthzConfig;
+use crate::starcharger_engineering as engineering;
 use crate::tool_catalog::{BuiltinTool, MissingTool, ToolCatalog};
 
 /// The result of intersecting boot, permission, and intent grants.
@@ -94,6 +95,12 @@ pub fn greeting_capabilities(
         .intent_tools
         .iter()
         .filter(|(intent, _)| !NON_CAPABILITY_INTENTS.contains(&intent.as_str()))
+        .filter(|(intent, required)| {
+            intent.as_str() != engineering::INTENT
+                || (!required.is_empty()
+                    && permission_codes
+                        .is_some_and(|codes| codes.contains(engineering::PERMISSION)))
+        })
         .filter(|(_, required)| match &granted {
             None => true,
             Some(granted) => required.iter().all(|tool| granted.contains(tool)),
@@ -149,6 +156,9 @@ pub fn authorize_pipeline(
     let effective_data_grant = boot_grant
         .into_iter()
         .filter(|tool| permission_set.contains(tool) && required_set.contains(tool))
+        .filter(|tool| {
+            engineering::is_tool(tool) == (intent == engineering::INTENT && !wants_report_pipeline)
+        })
         .collect::<Vec<_>>();
     let effective_set: HashSet<String> = effective_data_grant.iter().cloned().collect();
     let omitted_tools = required_tools
@@ -156,7 +166,14 @@ pub fn authorize_pipeline(
         .filter(|tool| !effective_set.contains(*tool))
         .cloned()
         .collect::<Vec<_>>();
-    let omitted_topics = if wants_report_pipeline {
+    let omitted_topics = if intent == engineering::INTENT
+        && !wants_report_pipeline
+        && (required_tools.is_empty()
+            || !omitted_tools.is_empty()
+            || !permission_codes.contains(engineering::PERMISSION))
+    {
+        vec!["星舟工程專案".into()]
+    } else if wants_report_pipeline {
         ["revenue", "charging", "member"]
             .into_iter()
             .filter(|topic| {
@@ -177,7 +194,11 @@ pub fn authorize_pipeline(
     } else {
         Vec::new()
     };
-    let allowed = if required_tools.is_empty() {
+    let allowed = if required_tools.is_empty()
+        || (intent == engineering::INTENT
+            && !wants_report_pipeline
+            && !permission_codes.contains(engineering::PERMISSION))
+    {
         false
     } else if wants_report_pipeline {
         !effective_data_grant.is_empty()
@@ -224,7 +245,11 @@ pub fn authorize_ss_chat(
         .iter()
         .any(|code| permission_codes.contains(code));
     let effective_data_grant = if allowed {
-        ss_grant.to_vec()
+        ss_grant
+            .iter()
+            .filter(|tool| !engineering::is_tool(tool))
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
