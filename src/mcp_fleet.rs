@@ -541,14 +541,20 @@ impl ServerTask {
                         let ready_at = tokio::time::Instant::now();
                         match self.serve(client).await {
                             Ok(client) => return Some((self.name, client)),
-                            Err(failure) => {
+                            Err((client, stage, ref_id)) => {
                                 // A failed probe is a failure like any other. Only a session that
                                 // stayed ready for at least the backoff cap earns a fresh backoff,
                                 // so a flapping server is retried exponentially slower.
                                 if ready_at.elapsed() >= self.policy.backoff_max {
                                     backoff = self.policy.initial_backoff();
                                 }
-                                failure
+                                self.shared.update(
+                                    &self.name,
+                                    Slot::Unavailable(SystemTime::now()),
+                                    FirstOutcome::Failed(stage, ref_id.clone()),
+                                );
+                                self.close(client).await;
+                                (stage, ref_id)
                             }
                         }
                     }
@@ -591,9 +597,12 @@ impl ServerTask {
     /// Serve a ready session: probe on request or when the refresh interval passes, each probe
     /// starting no sooner than [`Policy::initial_backoff`] after the previous listing ended (a
     /// request arriving earlier stays pending and runs after the gap). `Ok` with the session when
-    /// the fleet stops; `Err` with the failure when a probe failed (the session is then closed;
-    /// the caller publishes the server unavailable and backs off).
-    async fn serve(&mut self, client: McpClient) -> Result<McpClient, (FleetStage, ErrorRef)> {
+    /// the fleet stops; `Err` with the session and probe failure so the caller can measure its
+    /// ready uptime and publish unavailable before waiting for close.
+    async fn serve(
+        &mut self,
+        client: McpClient,
+    ) -> Result<McpClient, (McpClient, FleetStage, ErrorRef)> {
         let mut listed_at = tokio::time::Instant::now();
         loop {
             tokio::select! {
@@ -612,16 +621,7 @@ impl ServerTask {
             match listed {
                 Listed::Tools(tools) => self.set_ready(&client, tools),
                 Listed::Stopped => return Ok(client),
-                Listed::Failed(stage, ref_id) => {
-                    // Unavailable before the (bounded) close; `run` then backs off.
-                    self.shared.update(
-                        &self.name,
-                        Slot::Unavailable(SystemTime::now()),
-                        FirstOutcome::Failed(stage, ref_id.clone()),
-                    );
-                    self.close(client).await;
-                    return Err((stage, ref_id));
-                }
+                Listed::Failed(stage, ref_id) => return Err((client, stage, ref_id)),
             }
         }
     }
@@ -724,13 +724,10 @@ fn log_close_failure(server: &ServerName, err: &anyhow::Error) {
     );
 }
 
-/// What a start failure logs. Two layers: `detail` is already built through the allow-list a
-/// `tools/call` failure uses ([`connect_log_detail`], or the `tools/list` error's own detail), so
-/// no text the server wrote is in it — no echoed path, query or header, and none of rmcp's or
-/// reqwest's type names; then the server's own token, raw or percent-encoded, is replaced in
-/// case anything left carries it. [`log_detail`] (at the log line) redacts `scheme://…` URLs and
-/// escapes control characters. Not covered: a token that only part of is present (a cut
-/// preview) — which is why the allow-list, not this replace, is what keeps server text out.
+/// Redact the server's configured token in the allow-listed failure detail. Connect errors
+/// omit upstream response text, while list errors can retain JSON-RPC message and data.
+/// [`log_detail`] then redacts URLs, escapes control characters and caps the final field.
+/// Exact token replacement does not cover a token fragment or an arbitrary bare path.
 fn failure_detail(detail: &str, token: Option<&BearerToken>) -> String {
     let Some(token) = token else {
         return detail.to_string();

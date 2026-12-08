@@ -1527,3 +1527,35 @@ stages:
   - CHANGELOG 與文件的改正，逐項對著程式核對。
 - 我的驗證：讀過 `src/` 的全部差異與 CHANGELOG 的改寫；核對 gate log：各步 `exit=0`、lib 549、穩定性 10/10、`### GATE PASS`。
 - 沒有處理、列為後續的項目在 `plan/journal.md` 同日的 `scope_change`。
+
+### 第二次獨立複審修正（2026-12-08）
+
+- 修前本機快照 `bd3b57b` 已提交，worktree 無未提交變更。複審以此 SHA 為基線，提出 4 項 Important、3 項 Minor。
+- 授權與選路：報表只檢查該 pipeline 的工具。Insight／SS chat 的 charter 只取本次有效資料 grant 內的 MCP 工具及已設定的 `emit_chart`。Agent SSE、OpenAI 與 SS chat 構建 pipeline 時均使用授權產物。驗證涵蓋兩種 report 入口的自訂 charter 工具離線，及兩種 chat charter 的 grant 收窄。
+- Fleet 與目錄：測量就緒時間後才等待關閉。列舉總數上限 1,024 筆（含重複與錯誤名稱），超限時整台 server 進入 unavailable 並可重試；名稱以集合去重，每次列舉最多八筆個別拒收警告及一筆摘要。
+- 次要項目：測試同時驗證原始 TOML 明載 60000 和載入後的值。CHANGELOG、設定註解及 reference 同步實際探測間隔與兩種啟動入口。JSON-RPC 日誌註解說明可保留 message/data；日誌的資料契約維持原樣。
+
+```text
+Skill: systematic-debugging / implement
+Executed At: 2026-12-08 10:32 Asia/Taipei
+
+Steps:
+PASS Phase 0: 查詢除錯履歷
+  Evidence: 既有 Falcon SSE routing 記錄與本次授權及 fleet 根因無關
+PASS Phase 1: 追蹤授權 grant、session 關閉順序、名稱收錄及 TOML 預設值
+  Graph Context: source=search state=missing coverage=unknown fallback=rg
+  Evidence: src/server/{authz,handler}.rs、src/{mcp_fleet,mcp_client,tool_catalog,config}.rs
+PASS Step 2: RED／GREEN
+  Evidence: 六個定向案例在修前均因各自的目標斷言失敗；修正後同六個案例與明列逾時設定測試全部通過
+  Evidence: 真實 router 的 unused_charter_tools_cannot_block_agent_or_openai_requests 通過
+PASS Step 3: 受影響的建構錯誤測試繼續驗證六個入口／pipeline 組合的 sealed 500
+  Evidence: every_pipeline_construction_site_fails_sealed_and_leaks_nothing 改用真正的無效 LLM header；
+  已授權工具缺席的 sealed 503 與 audit 仍由 source_availability 測試驗證
+
+Result: PASS
+Notes: 授權邊界由本輪在 bd3b57b 的 diff 中人工查核；身份 middleware、Falcon 權限對照和依賴未變更。
+```
+
+- 完整驗證：`cargo fmt -- --check`、`cargo clippy --offline --all-targets --all-features -- -D warnings`、`cargo test --offline --quiet` 皆通過（657 通過，含 555 個 lib 測試，7 個略過）。
+- 離線 eval：pipeline-only 3/3，response replay 2/2。錯誤格式自測 15/15，掃描 0 命中，文件連結 92 份通過。Secret preflight 命中的既有 URL 是測試 fixture，改為保留網域 `example.invalid` 與明確標示的假 token 後通過。
+- 使用本機 fixtures 與 replay，未使用線上 LLM 或 MCP，未執行真實高負載測試。

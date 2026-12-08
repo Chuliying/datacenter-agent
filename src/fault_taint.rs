@@ -651,20 +651,11 @@ struct BuildFailure {
     surface: Surface,
     tools: &'static [&'static str],
     permission: &'static str,
-    /// Break the LLM client (an attribution header that is not a valid header value) instead of
-    /// the charter grant.
-    break_llm: bool,
 }
 
-/// Each handler site that builds a pipeline — the four `select_*` selectors and the OpenAI
-/// endpoint's buffered and streaming builds — fails, and the client sees the sentence of its code
-/// and a ref, and audit one `ResponseFailed` with that code.
-///
-/// Two ways to fail: an LLM client whose `X-Title` header value is invalid (the chain names the
-/// env var and the header) → `server.internal` (`500`); or a charter grant naming a tool the
-/// request's snapshot does not have (a marker) → since T08 the pre-run availability check answers
-/// `upstream.source_unavailable` (`503`) before any build — the marker only in the log line under
-/// the client's ref, never on the wire or in audit.
+/// Drive a genuine build failure for every handler shape using an invalid LLM attribution
+/// header. The returned 500 and audit record are sealed. The source-availability tests
+/// separately cover 503 before construction when an authorized tool is missing.
 #[tokio::test]
 async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
     guarded(async {
@@ -675,7 +666,6 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::JsonEnvelope,
                 tools: DATA_TOOLS,
                 permission: STARCHARGER_FINANCE,
-                break_llm: true,
             },
             BuildFailure {
                 uri: "/agent/stream",
@@ -683,7 +673,6 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::JsonEnvelope,
                 tools: DATA_TOOLS,
                 permission: STARCHARGER_FINANCE,
-                break_llm: false,
             },
             BuildFailure {
                 uri: "/ss-chat/stream",
@@ -691,7 +680,6 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::JsonEnvelope,
                 tools: SS_TOOLS,
                 permission: STARTRADE_FINANCE,
-                break_llm: false,
             },
             BuildFailure {
                 uri: "/ss-report",
@@ -699,7 +687,6 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::JsonEnvelope,
                 tools: SS_TOOLS,
                 permission: STARTRADE_FINANCE,
-                break_llm: true,
             },
             BuildFailure {
                 uri: "/v1/chat/completions",
@@ -707,7 +694,6 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::OpenAiObject,
                 tools: DATA_TOOLS,
                 permission: STARCHARGER_FINANCE,
-                break_llm: false,
             },
             BuildFailure {
                 uri: "/v1/chat/completions",
@@ -715,51 +701,31 @@ async fn every_pipeline_construction_site_fails_sealed_and_leaks_nothing() {
                 surface: Surface::OpenAiObject,
                 tools: DATA_TOOLS,
                 permission: STARCHARGER_FINANCE,
-                break_llm: true,
             },
         ];
         for site in sites {
             let llm = ScriptedChatCompletions::start();
             let (mut state, _mcp, audit) =
                 state_with(&llm.base_url, site.tools, &[site.permission]).await;
-            let tool = marker("ghosttool");
-            if site.break_llm {
-                state.llm.app_title = Some(format!("title\n{tool}"));
-            } else {
-                state.insight_grants.charter = vec!["emit_chart".to_string(), tool.clone()];
-                state.ss_chat_grants.charter = vec!["emit_chart".to_string(), tool.clone()];
-            }
+            let title_marker = marker("invalidtitle");
+            state.llm.app_title = Some(format!("title\n{title_marker}"));
             let (status, body) = drive(state, site.uri, site.body.clone()).await;
-            let label = format!("{} {} (break_llm={})", site.uri, site.body, site.break_llm);
+            let label = format!("{} {}", site.uri, site.body);
             let out = Outward {
                 status,
                 body,
                 audit: audit.records(),
             };
-            let (status, code) = if site.break_llm {
-                (StatusCode::INTERNAL_SERVER_ERROR, "server.internal")
-            } else {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "upstream.source_unavailable",
-                )
-            };
             let ref_id = assert_fault_outward(
                 &label,
                 &out,
                 site.surface,
-                status,
-                code,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server.internal",
                 true,
-                &[tool.as_str()],
+                &[title_marker.as_str()],
             );
-            let line = assert_sealed_once(&ref_id, code, &[tool.as_str()]);
-            if !site.break_llm {
-                assert!(
-                    line.contains(&tool),
-                    "{label}: the detail is logged: {line}"
-                );
-            }
+            assert_sealed_once(&ref_id, "server.internal", &[title_marker.as_str()]);
             assert_eq!(llm.requests(), 0, "{label}: no LLM call without a pipeline");
         }
     })

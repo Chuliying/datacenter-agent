@@ -498,16 +498,17 @@ fn authorize_agent_route(
     identity: &IdentityContext,
     normalized: &NormalizedInput,
 ) -> AuthzOutcome {
+    let report = wants_report_pipeline(normalized);
     let decision = authorize_pipeline(
         &state.authz,
-        if wants_report_pipeline(normalized) {
+        if report {
             &state.report_grants.fetcher
         } else {
             &state.insight_grants.fetcher
         },
         &identity.permissions.codes,
         &normalized.intent,
-        wants_report_pipeline(normalized),
+        report,
         &state.insight_grants.charter,
         &["emit_report".to_string()],
     );
@@ -540,38 +541,12 @@ fn authorize_ss_chat_route(
 fn select_agent_pipeline(
     state: &AppState,
     catalog: &ToolCatalog,
-    normalized: &NormalizedInput,
+    _normalized: &NormalizedInput,
     decision: &AuthorizationDecision,
     sink: Arc<dyn EventSink>,
 ) -> Result<(Orchestrator, PipelineId), ClientFault> {
-    let resolved = state.llm.resolved();
-    if wants_report_pipeline(normalized) {
-        let orch = build_report_pipeline(
-            catalog,
-            &state.prompts.fetcher_system,
-            &state.prompts.report_analyst_system,
-            &state.prompts.report_composer_system,
-            &decision.effective_data_grant,
-            &resolved,
-            state.report_template.clone(),
-            Some(sink),
-        )
-        .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
-        Ok((orch, report_pipeline_id()))
-    } else {
-        let orch = build_insight_pipeline(
-            catalog,
-            &state.prompts.fetcher_system,
-            &state.prompts.analyst_system,
-            &state.prompts.charter_system,
-            &decision.effective_data_grant,
-            &state.insight_grants.charter,
-            &resolved,
-            Some(sink),
-        )
-        .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))?;
-        Ok((orch, agent_pipeline_id()))
-    }
+    build_authorized_agent_pipeline(state, catalog, decision, Some(sink))
+        .map_err(|e| seal(FaultCode::ServerInternal, &format!("{e:#}")))
 }
 
 /// `/ss-chat/stream`'s selector: always the SS chat pipeline.
@@ -592,7 +567,7 @@ fn select_ss_chat_pipeline(
         &state.prompts.ss_analyst_system,
         &state.prompts.ss_charter_system,
         &decision.effective_data_grant,
-        &state.ss_chat_grants.charter,
+        &decision.charter_grant,
         &state.llm.resolved(),
         Some(sink),
     )
@@ -1147,25 +1122,21 @@ fn resolve_outcome(outcome: Result<AgentPayload, ClientFault>) -> Result<String,
     }
 }
 
-/// Build the intent-selected sub-agent pipeline for the OpenAI endpoint (spec Data Flow): the
-/// report pipeline when a report was asked for (see [`wants_report_pipeline`]), else the insight
-/// pipeline.
-/// `sink = Some(_)` selects the streaming shape; `None` is buffered (spec D1/D2).
-fn build_openai_pipeline(
+/// Build the pipeline authorized for the turn, shared by agent SSE and OpenAI.
+fn build_authorized_agent_pipeline(
     state: &AppState,
     catalog: &ToolCatalog,
-    report: bool,
-    effective_data_grant: &[String],
+    decision: &AuthorizationDecision,
     sink: Option<Arc<dyn EventSink>>,
 ) -> anyhow::Result<(Orchestrator, PipelineId)> {
     let resolved = state.llm.resolved();
-    if report {
+    if decision.report_pipeline {
         let orch = build_report_pipeline(
             catalog,
             &state.prompts.fetcher_system,
             &state.prompts.report_analyst_system,
             &state.prompts.report_composer_system,
-            effective_data_grant,
+            &decision.effective_data_grant,
             &resolved,
             state.report_template.clone(),
             sink,
@@ -1177,8 +1148,8 @@ fn build_openai_pipeline(
             &state.prompts.fetcher_system,
             &state.prompts.analyst_system,
             &state.prompts.charter_system,
-            effective_data_grant,
-            &state.insight_grants.charter,
+            &decision.effective_data_grant,
+            &decision.charter_grant,
             &resolved,
             sink,
         )?;
@@ -1210,16 +1181,15 @@ pub async fn chat_completions(
     Extension(identity): Extension<IdentityContext>,
     req: Result<Json<openai::ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    run_chat_completions(state, identity, req, build_openai_pipeline).await
+    run_chat_completions(state, identity, req, build_authorized_agent_pipeline).await
 }
 
-/// Builds `/v1`'s pipeline: [`build_openai_pipeline`] in production. A parameter only so a test can
+/// Builds `/v1`'s pipeline: [`build_authorized_agent_pipeline`] in production. A parameter only so a test can
 /// drive the real handler body over a pipeline that panics or ends without a `Final` payload.
 type OpenAiPipelineBuilder = fn(
     &AppState,
     &ToolCatalog,
-    bool,
-    &[String],
+    &AuthorizationDecision,
     Option<Arc<dyn EventSink>>,
 ) -> anyhow::Result<(Orchestrator, PipelineId)>;
 
@@ -1431,18 +1401,15 @@ async fn run_chat_completions(
         history: Vec::new(),
         now: SystemClock::default().now(),
     });
-    let report = wants_report_pipeline(&normalized);
-
     if stream {
         openai_stream_response(
             &state,
             &catalog,
             build,
-            report,
+            &decision,
             initial,
             prefix,
             degradation_prefix,
-            &decision.effective_data_grant,
             id,
             model,
             created,
@@ -1457,11 +1424,10 @@ async fn run_chat_completions(
             &state,
             &catalog,
             build,
-            report,
+            &decision,
             initial,
             &prefix,
             &degradation_prefix,
-            &decision.effective_data_grant,
             &id,
             &model,
             created,
@@ -1530,11 +1496,10 @@ async fn openai_buffered_response(
     state: &AppState,
     catalog: &ToolCatalog,
     build: OpenAiPipelineBuilder,
-    report: bool,
+    decision: &AuthorizationDecision,
     initial: AgentPayload,
     prefix: &str,
     degradation_prefix: &str,
-    effective_data_grant: &[String],
     id: &str,
     model: &str,
     created: i64,
@@ -1545,17 +1510,11 @@ async fn openai_buffered_response(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(INSIGHT_STREAM_BUFFER);
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
 
-    let (orchestrator, pipeline_id) = match build(
-        state,
-        catalog,
-        report,
-        effective_data_grant,
-        Some(sink.clone()),
-    ) {
+    let (orchestrator, pipeline_id) = match build(state, catalog, decision, Some(sink.clone())) {
         Ok(pair) => pair,
         Err(e) => {
             // Finding #6: a pipeline-construction failure is a ResponseFailed too — audit it before
-            // the 502, so this early return has the same audit trail as a stage failure below
+            // the 500, so this early return has the same audit trail as a stage failure below
             // (warn-only, parity with the success/failure paths).
             let fault = seal(FaultCode::ServerInternal, &format!("{e:#}"));
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -1669,11 +1628,10 @@ async fn openai_stream_response(
     state: &AppState,
     catalog: &ToolCatalog,
     build: OpenAiPipelineBuilder,
-    report: bool,
+    decision: &AuthorizationDecision,
     initial: AgentPayload,
     prefix: String,
     degradation_prefix: String,
-    effective_data_grant: &[String],
     id: String,
     model: String,
     created: i64,
@@ -1685,16 +1643,10 @@ async fn openai_stream_response(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(INSIGHT_STREAM_BUFFER);
     let sink: Arc<dyn EventSink> = Arc::new(ChannelSink(tx));
 
-    let (orchestrator, pipeline_id) = match build(
-        state,
-        catalog,
-        report,
-        effective_data_grant,
-        Some(sink.clone()),
-    ) {
+    let (orchestrator, pipeline_id) = match build(state, catalog, decision, Some(sink.clone())) {
         Ok(pair) => pair,
         Err(e) => {
-            // Finding #6: audit the pipeline-construction failure before the 502, matching the
+            // Finding #6: audit the pipeline-construction failure before the 500, matching the
             // buffered path and the stage-failure audit at the stream's tail (warn-only).
             let fault = seal(FaultCode::ServerInternal, &format!("{e:#}"));
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -2694,7 +2646,7 @@ mod tests {
         /// The drop-bomb panic's markers: a plain one to find the log line, and a URL with a token.
         const DROP_SECRET: &str = "sealedexitdropbomb4c81e2";
         const DROP_URL: &str =
-            "http://10.9.8.7/sealedexitdroppath7d20/probe?token=sealedexittok91f3";
+            "http://example.invalid/sealedexitdroppath7d20/probe?token=test-sealedexittok91f3";
 
         /// Panics when dropped. Held by a stage, it goes off when the pipeline task drops its
         /// orchestrator — after the run returned its `Final` and `Finished` went out — so the task
@@ -2860,8 +2812,7 @@ mod tests {
         fn build_panics(
             _: &AppState,
             _: &ToolCatalog,
-            _: bool,
-            _: &[String],
+            _: &AuthorizationDecision,
             sink: Option<Arc<dyn EventSink>>,
         ) -> Built {
             Ok(pipeline_of(
@@ -2872,8 +2823,7 @@ mod tests {
         fn build_not_final(
             _: &AppState,
             _: &ToolCatalog,
-            _: bool,
-            _: &[String],
+            _: &AuthorizationDecision,
             sink: Option<Arc<dyn EventSink>>,
         ) -> Built {
             Ok(pipeline_of(Behavior::PassThrough, sink.expect("a sink")))

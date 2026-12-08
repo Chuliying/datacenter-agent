@@ -49,6 +49,8 @@ handler 層的 `validate_prompt` 與 `USER_PROMPT_LENGTH_CAP`。
 | `Allowed` | 其餘 | 跑 pipeline |
 
 可用性是全有或全無：一支缺就整個 503，不會縮成部分答案；只有權限會讓報表降級成允許的主題。
+Insight 與 SS chat 的 charter 取得已設定的 `emit_chart`，以及與本次有效資料 grant 取交集後的 MCP 工具。
+授權、可用性檢查、工具陣列與伺服器慣例共用收窄後的 grant。報表沒有 charter 階段，因此不檢查 insight 的 charter grant。
 測試：`source_availability`（經真的 router：一台 server 掛了、需要它的請求 503、其他請求照常、server 回來後恢復；
 refresh 時消失的工具；中途發布的快照不影響進行中的 request）。
 

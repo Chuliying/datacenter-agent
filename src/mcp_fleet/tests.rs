@@ -93,6 +93,27 @@ fn assert_one_deadline(elapsed: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_listing_over_the_tool_limit_is_rejected_and_a_smaller_list_recovers() {
+    guarded(async {
+        let names: Vec<String> = (0..1025).map(|i| format!("tool_{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let alpha = StubControl::new(&names, StubListing::Answer, None);
+        let config = policy(DEADLINE, Duration::from_secs(2), Duration::from_secs(3600));
+        let fleet = start_controlled(&[("alpha", &alpha)], &config, StartMode::Degraded)
+            .await
+            .expect("degraded start");
+        assert!(!is_ready(&fleet.catalog(), "alpha"));
+        assert!(fleet.catalog().tool_names().is_empty());
+        alpha.set_tools(&names[..1024]);
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |catalog| is_ready(catalog, "alpha")).await;
+        assert_eq!(fleet.catalog().tool_names().len(), 1024);
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_servers_start_with_their_own_tools_and_instructions() {
     guarded(async {
         let fleet = start_in_memory(&[
@@ -1320,6 +1341,48 @@ async fn a_session_given_up_after_a_failed_probe_is_closed() {
                 && line.contains("server=probeclose")),
             "the close was awaited and bounded"
         );
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
+/// A probe whose `tools/list` fails on the transport is a failure, never answered from a cached
+#[tokio::test]
+async fn a_slow_close_does_not_count_toward_ready_uptime() {
+    guarded(async {
+        let alpha = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &["a_one"]).await;
+        alpha.set_init_mode(FakeInitMode::Http500);
+        let call = Duration::from_secs(2);
+        let config = policy(call, Duration::from_secs(1), Duration::from_millis(550));
+        let fleet = McpFleet::start(
+            &Topology::for_tests(vec![spec("slowclose", &alpha, false)]),
+            &config,
+            StartMode::Degraded,
+            BTreeSet::new(),
+        )
+        .await
+        .expect("degraded start");
+        assert!(!is_ready(&fleet.catalog(), "slowclose"));
+        alpha.set_init_mode(FakeInitMode::Healthy);
+        let mut rx = fleet.subscribe();
+        wait_for(&mut rx, |c| is_ready(c, "slowclose")).await;
+        let attempts = alpha.discovers();
+        alpha.set_stall_deletes(true);
+        alpha.set_echo_tools_list(true);
+        wait_for(&mut rx, |c| !is_ready(c, "slowclose")).await;
+        alpha.set_echo_tools_list(false);
+        // Close takes the full 2 s. A wrongly reset backoff reconnects after another
+        // 500 ms. The grown 1 s backoff must still be in effect at 750 ms.
+        tokio::time::sleep(call + Duration::from_millis(750)).await;
+        assert_eq!(alpha.deletes(), 1);
+        assert_eq!(
+            alpha.discovers(),
+            attempts,
+            "close time must not reset backoff"
+        );
+        alpha.set_stall_deletes(false);
+        wait_for(&mut rx, |c| is_ready(c, "slowclose")).await;
+        assert_eq!(alpha.discovers(), attempts + 1);
         fleet.shutdown().await;
     })
     .await;

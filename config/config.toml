@@ -128,6 +128,7 @@ fetcher = [
     "datacenter__station_revenue_ranking",
     "datacenter__bill_member_analysis",
 ]
+# The request can offer the charter only emit_chart and MCP tools in its effective fetcher grant.
 charter = ["emit_chart"]
 
 
@@ -151,6 +152,7 @@ fetcher = [
     "datacenter__ss_btm_projects",
     "datacenter__ss_ftm_projects",
 ]
+# The charter can reuse the SS fetcher's granted MCP tools and the built-in emit_chart sink.
 charter = ["emit_chart"]
 
 
@@ -351,7 +353,8 @@ max_tracked_actors = 4096  # bucket cardinality bound; least-recently-used is ev
 # deadline (one value on purpose, no separate key): every declared server connects and lists
 # concurrently, and at the deadline serving starts with the servers that are ready — the rest
 # are unavailable and retried in the background (the `eval` binary alone still requires every
-# server). It also bounds each `tools/list` and each session close at shutdown.
+# server). It also bounds each `tools/list` and each session close at shutdown. A single
+# listing may contain at most 1024 entries across all pages, including invalid names.
 #
 # retry_backoff_max_ms caps the wait between connect attempts to an unavailable server: the
 # first retry waits min(500 ms, this), each later one doubles, up to this (a failed re-list

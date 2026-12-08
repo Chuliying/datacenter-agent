@@ -25,7 +25,7 @@
 //! advertises `emit_chart` gets `{server}__emit_chart`, and `emit_chart` is always the built-in.
 //!
 //! **Admission.** [`ToolCatalog`] is built from what each server listed. A tool is left out, and
-//! a warning is logged naming the server and the (escaped) wire name, when its wire name is empty
+//! a warning is logged (up to eight entries and one summary per listing) when its wire name is empty
 //! or has a character outside the function-name charset `[A-Za-z0-9_-]`, when its prefixed name
 //! is longer than [`TOOL_NAME_MAX_LEN`], or when the server listed the name twice.
 //!
@@ -50,7 +50,7 @@
 //! boot; the supervisor logs it (server and tool) whenever it publishes, and a request that needs
 //! it is answered `upstream.source_unavailable`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -65,6 +65,8 @@ use crate::mcp_topology::ServerName;
 
 /// The longest model-facing tool name (the function-name limit of the chat-completions API).
 pub const TOOL_NAME_MAX_LEN: usize = 64;
+
+const REJECTION_WARNING_LIMIT: usize = 8;
 
 /// What separates the server from the wire name in a model-facing name.
 pub const PREFIX_SEPARATOR: &str = "__";
@@ -235,33 +237,38 @@ pub(crate) struct AdmittedServer {
 }
 
 impl AdmittedServer {
-    /// Admit every tool of `listing` whose name passes (see the module docs), logging every one
-    /// that does not.
+    /// Admit tools with valid, unique names, keeping the first entry and bounding rejection logs.
     pub(crate) fn admit(listing: ServerListing) -> Self {
         let mut admitted = Vec::new();
         let mut entries: Vec<(String, McpToolEntry)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut rejected_count = 0;
         for tool in listing.tools {
-            let prefixed = prefixed_name(&listing.name, &tool.name);
-            let rejected = if tool.name.is_empty() || !tool.name.chars().all(is_function_name_char)
+            let rejected = if listing.name.as_str().len() + PREFIX_SEPARATOR.len() + tool.name.len()
+                > TOOL_NAME_MAX_LEN
             {
-                Some("the name is empty or has a character outside [A-Za-z0-9_-]")
-            } else if prefixed.len() > TOOL_NAME_MAX_LEN {
                 Some("the prefixed name is longer than 64 characters")
-            } else if entries.iter().any(|(name, _)| *name == prefixed) {
+            } else if tool.name.is_empty() || !tool.name.chars().all(is_function_name_char) {
+                Some("the name is empty or has a character outside [A-Za-z0-9_-]")
+            } else if !seen.insert(tool.name.clone()) {
                 Some("the server listed this name more than once")
             } else {
                 None
             };
             if let Some(reason) = rejected {
-                // `?` quotes the escaped name, so nothing in it can pose as another field.
-                tracing::warn!(
-                    server = %listing.name,
-                    tool = ?log_field(&tool.name),
-                    reason,
-                    "MCP tool not admitted to the tool catalog"
-                );
+                rejected_count += 1;
+                if rejected_count <= REJECTION_WARNING_LIMIT {
+                    // `?` quotes the escaped name, so nothing can pose as another field.
+                    tracing::warn!(
+                        server = %listing.name,
+                        tool = ?log_field(&tool.name),
+                        reason,
+                        "MCP tool not admitted to the tool catalog"
+                    );
+                }
                 continue;
             }
+            let prefixed = prefixed_name(&listing.name, &tool.name);
             admitted.push(prefixed.clone());
             entries.push((
                 prefixed,
@@ -272,6 +279,13 @@ impl AdmittedServer {
                     parameters: tool.parameters,
                 },
             ));
+        }
+        if rejected_count > REJECTION_WARNING_LIMIT {
+            tracing::warn!(
+                server = %listing.name,
+                suppressed = rejected_count - REJECTION_WARNING_LIMIT,
+                "additional MCP tool admission warnings suppressed"
+            );
         }
         Self {
             server: CatalogServer {

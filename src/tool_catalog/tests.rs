@@ -207,6 +207,26 @@ async fn a_name_listed_twice_by_one_server_is_admitted_once() {
     .await;
 }
 
+#[tokio::test]
+async fn invalid_entries_have_a_per_listing_warning_budget() {
+    guarded(async {
+        install_tracing_capture();
+        let session = stub_mcp_with_tools(std::iter::empty::<String>()).await;
+        let marker = uuid::Uuid::new_v4().simple().to_string();
+        let invalid = format!("{marker}.invalid");
+        let mut names = vec![invalid.as_str(); 20];
+        names.push("valid");
+        let catalog = catalog_of(&session.handle, &[("warningbudget", &names, None)]);
+        assert_eq!(catalog.tool_names(), ["warningbudget__valid"]);
+        let log = captured_log();
+        assert_eq!(log.lines().filter(|line| line.contains(&marker)).count(), 8);
+        assert!(log
+            .lines()
+            .any(|line| line.contains("server=warningbudget") && line.contains("suppressed=12")));
+    })
+    .await;
+}
+
 /// D10: an upstream advertising `emit_chart` gets `datacenter__emit_chart`; `emit_chart` itself
 /// is always the built-in.
 #[tokio::test]

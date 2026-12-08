@@ -45,7 +45,9 @@ use crate::config::McpConfig;
 use crate::mcp_topology::{BearerToken, Endpoint};
 use anyhow::{Context, Result};
 use rmcp::{
-    model::{CallToolRequestParams, ProtocolVersion},
+    model::{
+        CallToolRequestParams, PaginatedRequestParams, ProtocolVersion, DEFAULT_LIST_ALL_MAX_PAGES,
+    },
     service::{ClientCacheConfig, ClientLifecycleMode, NotificationContext, RunningService},
     transport::{
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
@@ -97,8 +99,8 @@ impl ListToolsError {
         &self.ref_id
     }
 
-    /// What to log: allow-listed (no text the server wrote), not yet escaped or capped — the
-    /// caller passes it through [`log_detail`].
+    /// Allow-listed detail, which can retain JSON-RPC message and data. The caller
+    /// passes it through [`log_detail`] before logging.
     pub(crate) fn detail(&self) -> &str {
         &self.detail
     }
@@ -531,6 +533,9 @@ fn lifecycle() -> ClientLifecycleMode {
     }
 }
 
+/// Maximum number of entries (valid or invalid) per server across a whole tool listing.
+const MAX_LISTED_TOOLS: usize = 1024;
+
 impl McpHandle {
     /// List the server's tools (`tools/list`, every page) as [`ListedTool`]s, by the server's own
     /// names — **unbounded**: the caller bounds it (the fleet's one deadline). Dropping the future
@@ -540,8 +545,8 @@ impl McpHandle {
     /// alive with keep-alives is not ended by the read timeout, so the caller's bound is the only
     /// one.
     ///
-    /// Nothing here checks the names: the [`ToolCatalog`](crate::tool_catalog::ToolCatalog)
-    /// admits or rejects each one when it is built.
+    /// Listings over [`MAX_LISTED_TOOLS`] entries fail as a whole before catalog admission.
+    /// The [`ToolCatalog`](crate::tool_catalog::ToolCatalog) checks individual names.
     ///
     /// # Errors
     ///
@@ -549,17 +554,41 @@ impl McpHandle {
     /// what may be logged of it is the error's [`detail`](ListToolsError::detail), which the caller
     /// logs once under the error's ref (the fleet does, with the server's token redacted).
     pub async fn list_tools_unbounded(&self) -> Result<Vec<ListedTool>, ListToolsError> {
-        let tools = match self.peer.list_all_tools().await {
-            Ok(tools) => tools,
-            Err(err) => {
+        let mut tools = Vec::new();
+        let mut cursor = None;
+        for _ in 0..DEFAULT_LIST_ALL_MAX_PAGES {
+            let params = PaginatedRequestParams::default().with_cursor(cursor);
+            let page = self.peer.list_tools(Some(params)).await.map_err(|err| {
                 let (kind, _) = kind_of(&err);
-                return Err(ListToolsError {
+                ListToolsError {
                     kind,
                     ref_id: ErrorRef::generate(),
                     detail: log_detail_of(&err),
+                }
+            })?;
+            if page.tools.len() > MAX_LISTED_TOOLS - tools.len() {
+                return Err(ListToolsError {
+                    kind: ToolFailureKind::Unclassified,
+                    ref_id: ErrorRef::generate(),
+                    detail: format!("tools/list exceeded the {MAX_LISTED_TOOLS}-entry limit"),
                 });
             }
-        };
+            cursor = page.next_cursor;
+            tools.extend(page.tools);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if cursor.is_some() {
+            let err = ServiceError::ListPaginationExceeded {
+                max_pages: DEFAULT_LIST_ALL_MAX_PAGES,
+            };
+            return Err(ListToolsError {
+                kind: ToolFailureKind::Unclassified,
+                ref_id: ErrorRef::generate(),
+                detail: log_detail_of(&err),
+            });
+        }
         Ok(tools
             .into_iter()
             .map(|tool| ListedTool {

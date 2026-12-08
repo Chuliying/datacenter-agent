@@ -1108,6 +1108,14 @@ request_timeout_ms = 5000
     /// The shipped config states the Q6 value explicitly, and `AppConfig::load` resolves it.
     #[test]
     fn shipped_config_declares_the_mcp_tool_call_timeout() {
+        let shipped: toml::Value =
+            toml::from_str(include_str!("../config/config.toml")).expect("shipped config parses");
+        assert_eq!(
+            shipped["mcp"]
+                .get("tool_call_timeout_ms")
+                .and_then(toml::Value::as_integer),
+            Some(60_000)
+        );
         let cfg = AppConfig::load("config/config.toml").expect("config should load");
         assert_eq!(cfg.mcp.tool_call_timeout_ms.get(), 60_000);
     }

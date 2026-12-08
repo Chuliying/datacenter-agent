@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use crate::agent::toolset::dedup_grant;
 use crate::config::AuthzConfig;
-use crate::tool_catalog::{MissingTool, ToolCatalog};
+use crate::tool_catalog::{BuiltinTool, MissingTool, ToolCatalog};
 
 /// The result of intersecting boot, permission, and intent grants.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,9 +32,9 @@ pub struct AuthorizationDecision {
     pub omitted_tools: Vec<String>,
     /// User-facing topic labels omitted from a degraded report.
     pub omitted_topics: Vec<String>,
-    /// Code-backed chart output grant, deliberately not narrowed.
+    /// Tools safe to hand the selected charter, empty when no charter runs.
     pub charter_grant: Vec<String>,
-    /// Code-backed report output grant, deliberately not narrowed.
+    /// Code-backed output grant for the selected report composer.
     pub composer_grant: Vec<String>,
     /// Whether the report-pipeline predicate selected report semantics.
     pub report_pipeline: bool,
@@ -185,14 +185,23 @@ pub fn authorize_pipeline(
         omitted_tools.is_empty()
     };
 
+    let charter_grant = if allowed && !wants_report_pipeline {
+        narrow_charter(charter_grant, &effective_data_grant)
+    } else {
+        Vec::new()
+    };
     AuthorizationDecision {
         allowed,
         effective_data_grant,
         required_tools,
         omitted_tools,
         omitted_topics,
-        charter_grant: charter_grant.to_vec(),
-        composer_grant: composer_grant.to_vec(),
+        charter_grant,
+        composer_grant: if allowed && wants_report_pipeline {
+            composer_grant.to_vec()
+        } else {
+            Vec::new()
+        },
         report_pipeline: wants_report_pipeline,
     }
 }
@@ -219,16 +228,29 @@ pub fn authorize_ss_chat(
     } else {
         Vec::new()
     };
+    let charter_grant = if allowed {
+        narrow_charter(charter_grant, &effective_data_grant)
+    } else {
+        Vec::new()
+    };
     AuthorizationDecision {
         allowed,
         required_tools: ss_grant.to_vec(),
         omitted_tools: Vec::new(),
         omitted_topics: Vec::new(),
         effective_data_grant,
-        charter_grant: charter_grant.to_vec(),
+        charter_grant,
         composer_grant: Vec::new(),
         report_pipeline: false,
     }
+}
+
+/// A charter may emit charts and reuse the data tools granted to this turn.
+fn narrow_charter(configured: &[String], data_grant: &[String]) -> Vec<String> {
+    dedup_grant(configured)
+        .into_iter()
+        .filter(|tool| tool == BuiltinTool::EmitChart.name() || data_grant.contains(tool))
+        .collect()
 }
 
 /// A request's authorization outcome (see the module docs).
@@ -537,7 +559,7 @@ mod tests {
 
     #[test]
     /// S-RUNTIME-SEC-02 AC-007
-    fn the_boot_grant_is_intersected_and_output_grants_are_preserved() {
+    fn the_boot_grant_is_intersected_and_only_the_selected_output_grant_is_used() {
         let decision = authorize_pipeline(
             &config(),
             &all_data_tools(),
@@ -557,7 +579,7 @@ mod tests {
         );
         assert!(decision.allowed);
         assert_eq!(decision.charter_grant, ["emit_chart"]);
-        assert_eq!(decision.composer_grant, ["emit_report"]);
+        assert!(decision.composer_grant.is_empty());
     }
 
     #[test]
@@ -585,6 +607,49 @@ mod tests {
             ]
         );
         assert_eq!(decision.omitted_tools.len(), 4);
+        assert!(decision.charter_grant.is_empty(), "reports have no charter");
+        assert_eq!(decision.composer_grant, ["emit_report"]);
+    }
+
+    #[test]
+    fn insight_charter_uses_the_effective_data_grant_and_keeps_its_builtin() {
+        let decision = authorize_pipeline(
+            &config(),
+            &all_data_tools(),
+            &permissions(FINANCE),
+            "revenue",
+            false,
+            &[
+                "emit_chart".into(),
+                "datacenter__member_analysis".into(),
+                "datacenter__bill_revenue".into(),
+            ],
+            &["emit_report".into()],
+        );
+        assert!(decision.allowed);
+        assert_eq!(
+            decision.charter_grant,
+            ["emit_chart", "datacenter__bill_revenue"]
+        );
+    }
+
+    #[test]
+    fn ss_charter_uses_its_route_data_grant_and_keeps_its_builtin() {
+        let decision = authorize_ss_chat(
+            &config(),
+            &["datacenter__ss_sunshine_hours".into()],
+            &permissions("hdrenewables:elecsvc:startrade-power:finance"),
+            &[
+                "emit_chart".into(),
+                "datacenter__ss_sunshine_hours".into(),
+                "datacenter__member_analysis".into(),
+            ],
+        );
+        assert!(decision.allowed);
+        assert_eq!(
+            decision.charter_grant,
+            ["emit_chart", "datacenter__ss_sunshine_hours"]
+        );
     }
 
     #[test]

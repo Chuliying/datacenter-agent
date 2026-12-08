@@ -315,6 +315,39 @@ async fn a_request_needing_a_down_server_is_source_unavailable_and_recovers_with
     .await;
 }
 
+#[tokio::test]
+async fn unused_charter_tools_cannot_block_agent_or_openai_requests() {
+    guarded(async {
+        let llm = ScriptedChatCompletions::start();
+        let (datacenter, eng) = controls(StubListing::Never);
+        let fleet = start_fleet(&datacenter, &eng).await;
+        assert!(!is_ready(&fleet.catalog(), "eng"));
+        assert!(fleet.catalog().lookup(ENG_TOOL).is_none());
+        let mut state = state_over(
+            &llm,
+            fleet.subscribe(),
+            Arc::new(CapturingAuditSink::default()),
+        )
+        .await;
+        state.insight_grants.charter.push(ENG_TOOL.into());
+
+        for uri in ROUTES {
+            // Reports have no charter, even if this caller holds its tool's permission.
+            let report = as_user(&state, &[STARCHARGER_FINANCE, OPPERF]);
+            let (status, text) = drive(report, uri, body_for(uri, "給我一份完整的報告")).await;
+            assert_answered(uri, status, &text);
+            assert!(text.contains("falcon-report"), "{uri}: {text}");
+
+            // The insight charter is built with the caller's narrowed grant.
+            let insight = as_user(&state, &[STARCHARGER_FINANCE]);
+            let (status, text) = drive(insight, uri, body_for(uri, INSIGHT_PROMPT)).await;
+            assert_answered(uri, status, &text);
+        }
+        fleet.shutdown().await;
+    })
+    .await;
+}
+
 /// A granted tool the server stops advertising (here on `notifications/tools/list_changed`; the
 /// periodic refresh takes the same path) leaves the published snapshot: the supervisor logs the
 /// server and the tool, and a request that needs it is `503 upstream.source_unavailable` on both

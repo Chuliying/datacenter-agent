@@ -81,13 +81,13 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
 | 觸發 | 動作 |
 |---|---|
 | 開機 | 連線並 `tools/list`，各台並行 |
-| 連線或 `tools/list` 失敗 | unavailable；等 backoff 後重試（500 ms 起，每次失敗加倍，上限 `retry_backoff_max_ms`） |
+| 連線或 `tools/list` 失敗 | unavailable；等 backoff 後重試（從 `min(500 ms, retry_backoff_max_ms)` 起，每次失敗加倍，上限 `retry_backoff_max_ms`） |
 | `tools/call` 以 `Unreachable`／`SessionLost` 失敗 | 探測（重列一次）；同時的多次失敗合併成一次探測 |
 | `notifications/tools/list_changed`，或 `refresh_interval_ms` 到了 | 探測 |
 | 探測失敗 | unavailable；**先等目前的 backoff** 再重新連線 |
 
-backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後才回到初始值 `min(500 ms, retry_backoff_max_ms)`，所以一台時好時壞的 server 不會每次都從 500 ms 重來；
-同一台 server 的兩次探測至少間隔初始 backoff（500 ms）。
+backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後才回到初始值 `min(500 ms, retry_backoff_max_ms)`。Session 關閉時間不算在 ready 期間。
+同一台 server 要等前次列舉結束至少 `min(500 ms, retry_backoff_max_ms)`，才會開始下一次探測。
 
 - **握手不放棄。** rmcp 3.12.1 丟掉握手 future 時不會結束 worker inline 等待的握手請求（見下方「連線設定」），所以每次連線嘗試以自己的 task
   跑到結束，同一台一次只有一個嘗試，下一次在上一次結束後才開始：重試再多次，每台最多留一條握手連線
@@ -105,8 +105,10 @@ backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後�
 
 - 名稱：MCP 工具一律 `{server}__{tool}`（`prefixed_name`），在第一個 `__` 切開（`split_prefixed`）。內建工具
   （`emit_chart`、`emit_report`、`emit_ss_report`）永遠是 Rust 的 sink，即使某台 server 也列出同名工具；那支上游工具只能用前綴名叫到。
-- 收錄：工具名只能是 `[A-Za-z0-9_-]`、加上前綴後不超過 64 字元、同一台不能列兩次；不收的記一筆
-  `MCP tool not admitted to the tool catalog`（工具名經跳脫）。
+- 單台 server 一次完整的列舉最多 1,024 筆，跨分頁合計，包含不合法與重複的項目。超過上限時整份列舉失敗，
+  server 進入 unavailable，依原本的退避規則重試。
+- 收錄：工具名只能是 `[A-Za-z0-9_-]`、加上前綴後不超過 64 字元、同名只收第一筆。每次列舉最多記八筆
+  `MCP tool not admitted to the tool catalog`（工具名經跳脫），剩餘拒收項目合記一筆數量摘要。
 - 送給 LLM 的工具定義帶的是上游自己的 description 與參數 schema，原樣（`agent::toolset::tests::the_tool_array_carries_each_upstream_description_and_schema`）。
 - 每個 request 開始時取**一份**快照（`AppState::tool_catalog()`），授權判斷、pipeline 建構都用同一份；中途發布的新快照不影響進行中的 request
   （`source_availability::a_snapshot_published_mid_request_does_not_change_that_request`）。
@@ -152,7 +154,7 @@ backoff 只在一個 session 連續 ready 至少 `retry_backoff_max_ms` 之後�
     （`a_cross_origin_redirect_is_not_followed_and_leaks_nothing`、`a_redirect_that_drops_the_body_is_not_followed`、
     `a_same_origin_redirect_that_keeps_the_body_is_followed`、`a_same_origin_redirect_loop_ends_after_ten_redirects_and_leaks_nothing`；帶 token 時另有
     `mcp_fleet::tests::a_cross_origin_redirect_does_not_carry_the_token`）。`pool_max_idle_per_host(0)` **沒有測試釘住**。
-- eval CLI 的 live 模式與 server binary 走同一條 boot 路徑（`boot::start_mcp_all_ready`），沒有另外一條連線程式。
+- eval CLI 的 live 模式從 `boot::start_mcp_all_ready` 進入，server binary 從可降級啟動的 `boot::start_mcp` 進入，兩者共用同一套 fleet。
 
 ## Tool result semantics
 

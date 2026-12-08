@@ -135,14 +135,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Boot no longer waits for every MCP server** (breaking for deploy checks). Static config errors
   still abort boot. At the deadline (`[mcp].tool_call_timeout_ms`) serving starts with the servers
   that are ready; the others are `unavailable` and retried in the background (exponential backoff
-  from 500 ms up to `[mcp].retry_backoff_max_ms`, one attempt per server at a time). A ready
+  from `min(500 ms, retry_backoff_max_ms)` up to `[mcp].retry_backoff_max_ms`, one attempt per server at a time). A ready
   server's tool list is re-read on `notifications/tools/list_changed`, after a call fails on its
   connection or session (concurrent failures trigger one re-read), and every
-  `[mcp].refresh_interval_ms`, re-reads of one server at least 500 ms apart; a failed re-read
+  `[mcp].refresh_interval_ms`. A re-read starts at least `min(500 ms, retry_backoff_max_ms)`
+  after the previous listing ended. A failed re-read
   makes it unavailable and it is retried with the same backoff (reset only after a session stayed
-  ready for `[mcp].retry_backoff_max_ms`). A
+  ready for `[mcp].retry_backoff_max_ms`, excluding time spent closing). A
   granted tool no server advertises no longer fails boot; it is logged (`granted MCP tool
   unavailable`, server and tool). The `eval` binary still requires every server at start.
+- **MCP tool listings over 1,024 entries are rejected.** The count includes invalid or
+  duplicate entries and covers all pages of one server listing. The supervisor treats an
+  oversized listing as unavailable and retries normally. For an accepted listing, admission logs
+  at most eight individual name rejections and one summary.
 - **New stable code `upstream.source_unavailable` (HTTP 503).** Authorization now has three
   outcomes, in order: no permission → `authz.insufficient` (unchanged); permitted but a tool the
   request needs is on an unavailable server or not advertised → `503 upstream.source_unavailable`,
@@ -182,8 +187,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and which of its tools the stage holds, then a blank line and the server's instructions
   unchanged. A one-server deployment gets the same heading. A stage holding no tool of a server
   is not shown that server's instructions (the fetcher with an empty grant now gets none); a
-  charter or composer granted an MCP tool now gets that server's block. The grant sentence and the
-  tool array are unchanged.
+  charter granted an MCP tool gets that server's block. Insight and SS chat charters receive
+  `emit_chart` when configured, plus only MCP tools in that turn's effective data grant.
+  Reports never check the insight charter grant.
 - **Boot fails when `[ss_report.grants].fetcher` is empty**, as it already did for
   `[ss_chat.grants].fetcher` (an empty grant built a report with no data tools).
 - **An MCP bearer token (`token_env`) must be printable ASCII other than `"` and `\`**: no space,
