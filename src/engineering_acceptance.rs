@@ -169,6 +169,12 @@ const SURVEY: &str = "starcharger_search_survey_cases";
 const COMPARE: &str = "starcharger_compare_snapshots";
 const NEWER: &str = "2026-12-07";
 const WARNING: &str = "有 2 個站點未填分類";
+const SPACED_YEAR: &str = "請查星舟工程看板 2024 年六類上線站數。";
+const ACTUAL_CUTOFF: &str = "2026-11-04";
+const ANNUAL_CUTOFF: &str = "2026-11-29";
+const FORECAST_CODE: &str = "no_same_cutoff_data";
+const FORECAST_REASON: &str = "無同截止日資料";
+const REPEAT_SITES: &str = "請查星舟工程站點，先依狀態分組再列一筆樣本。";
 
 struct Question {
     prompt: &'static str,
@@ -192,10 +198,13 @@ fn question_set() -> Vec<Question> {
         Question {
             prompt: "請整理目前星舟工程整體進度重點",
             tool: DASHBOARD,
-            model_args: json!({"week":"2099-W01", "as_of_date":"2099-01-01"}),
+            model_args: json!({"year":2099, "month":1, "quarter":1, "week":1, "as_of_date":"2099-01-01"}),
             wire_args: json!({}),
-            result: json!({"source":{"snapshot_data_cutoff_date": CUTOFF,"warnings":[WARNING]},
-                "online_count":12,"average_days":null,"forecast_unavailable_reason":"投審資料尚未更新"}),
+            result: json!({"source":{"data_as_of":ACTUAL_CUTOFF,"snapshot_data_cutoff_date":CUTOFF,
+                "year_snapshot_data_cutoff_date":ANNUAL_CUTOFF,"warnings":[WARNING]},
+                "online_count":12,"average_days":null,
+                "blocks":{"online_stations_chart":{"forecast_unavailable_reason":FORECAST_CODE}},
+                "field_notes":{"forecast_unavailable_reason":"no_same_cutoff_data 表示無同截止日資料"}}),
             answer: "已上線 12 站，平均建置週期尚無資料",
         },
         Question {
@@ -236,7 +245,7 @@ fn question_set() -> Vec<Question> {
             tool: COMPARE,
             model_args: json!({"from_date":"2026-11-24","to_date":CUTOFF}),
             wire_args: json!({"from_date":"2026-11-24","to_date":CUTOFF}),
-            result: json!({"from_data_as_of":"2026-11-24","to_data_as_of":CUTOFF,
+            result: json!({"source":{"data_as_of":ACTUAL_CUTOFF},"from_data_as_of":"2026-11-24","to_data_as_of":CUTOFF,
                 "change_counts":{"newly_delayed":2}}),
             answer: "新增延遲 2 站",
         },
@@ -269,6 +278,13 @@ fn phase_two_model(request: &Value) -> String {
             ))
         } else if subject.contains("最新") && subject.contains("看板") {
             Some((PERIODS, json!({})))
+        } else if subject.contains(SPACED_YEAR) {
+            Some((
+                DASHBOARD,
+                json!({"year":2024,"blocks":["online_stations_chart"]}),
+            ))
+        } else if subject.contains(REPEAT_SITES) {
+            Some((SITES, json!({"group_by":"status"})))
         } else {
             question_set()
                 .into_iter()
@@ -281,6 +297,15 @@ fn phase_two_model(request: &Value) -> String {
                 return tool_call_stream(&advertised, &args.to_string());
             }
         }
+    }
+    if subject.contains(REPEAT_SITES)
+        && tool_names.contains(&"starcharger_eng__starcharger_search_sites")
+        && messages.iter().filter(|msg| msg["role"] == "tool").count() == 1
+    {
+        return tool_call_stream(
+            "starcharger_eng__starcharger_search_sites",
+            r#"{"limit":1}"#,
+        );
     }
     if tool_result.is_some()
         && subject.contains("最新")
@@ -372,10 +397,9 @@ async fn phase_two_seven_questions_use_expected_tools_arguments_and_source_remin
             assert!(text.contains("資料截止日"), "{}: {text}", case.tool);
             match case.tool {
                 DASHBOARD => {
-                    assert!(
-                        text.contains(WARNING) && text.contains("投審資料尚未更新"),
-                        "{text}"
-                    );
+                    assert!(text.contains(WARNING), "{text}");
+                    assert!(text.contains("預估未提供：無同截止日資料"), "{text}");
+                    assert!(!text.contains(FORECAST_CODE), "{text}");
                     assert!(!text.contains("2099"), "{text}");
                 }
                 SITES => {
@@ -384,17 +408,106 @@ async fn phase_two_seven_questions_use_expected_tools_arguments_and_source_remin
                         "{text}"
                     );
                 }
-                COMPARE => {
-                    assert!(
-                        text.contains("2026-11-24") && text.contains(CUTOFF),
-                        "{text}"
-                    );
-                }
                 _ => {}
             }
             println!("{} args={}", case.tool, calls[before]["arguments"]);
         }
         assert_eq!(fixture.operations.tool_calls(), 0);
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_year_with_whitespace_is_kept_on_the_wire() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        fixture.turn(SPACED_YEAR).await;
+        let calls = fixture.engineering.called_tool_params();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], DASHBOARD);
+        assert_eq!(
+            calls[0]["arguments"],
+            json!({"year":2024,"blocks":["online_stations_chart"]})
+        );
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_forecast_reason_is_localized_before_the_model_sees_it() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        let answer = terminal_answer(&fixture.turn(SPACED_YEAR).await);
+        let requests = fixture.model.request_bodies();
+        assert!(requests
+            .iter()
+            .any(|request| request.contains(FORECAST_REASON)));
+        assert!(requests
+            .iter()
+            .all(|request| !request.contains(FORECAST_CODE)));
+        assert!(answer.contains("預估未提供：無同截止日資料"), "{answer}");
+        assert!(!answer.contains(FORECAST_CODE), "{answer}");
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_dashboard_and_comparison_name_each_cutoff() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        let dashboard = terminal_answer(&fixture.turn(SPACED_YEAR).await);
+        let compare = question_set()
+            .into_iter()
+            .find(|case| case.tool == COMPARE)
+            .unwrap();
+        let comparison = terminal_answer(&fixture.turn(compare.prompt).await);
+        for (answer, expected) in [
+            (&dashboard, format!("**實績資料截止日：** {ACTUAL_CUTOFF}")),
+            (&dashboard, format!("**本期快照資料截止日：** {CUTOFF}")),
+            (
+                &dashboard,
+                format!("**年度指標資料截止日：** {ANNUAL_CUTOFF}"),
+            ),
+            (&comparison, "**起點快照資料截止日：** 2026-11-24".into()),
+            (&comparison, format!("**迄點快照資料截止日：** {CUTOFF}")),
+            (
+                &comparison,
+                format!("**實際上線資料截止日：** {ACTUAL_CUTOFF}"),
+            ),
+        ] {
+            assert!(
+                answer.contains(&expected),
+                "missing {expected:?} from {answer}"
+            );
+            assert!(!answer.contains("**資料截止日：**"), "{answer}");
+        }
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_repeated_tool_keeps_the_first_sources_reminders() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        fixture.engineering.respond_to_tools(|params| {
+            let body = if params["arguments"]["group_by"] == "status" {
+                json!({"source":{"data_as_of":"2026-11-29","warnings":[WARNING]},
+                    "total":9,"returned":2,"truncated":true,
+                    "groups":[{"count":2},{"count":1}],"group_by":"status"})
+            } else {
+                json!({"source":{"data_as_of":CUTOFF},"total":1,"returned":1,"truncated":false,"items":[{}]})
+            };
+            json!({"structuredContent":body})
+        });
+        let answer = terminal_answer(&fixture.turn(REPEAT_SITES).await);
+        assert_eq!(fixture.engineering.tool_calls(),2);
+        assert!(answer.contains(WARNING), "{answer}");
+        assert!(answer.contains("2026-11-29") && answer.contains(CUTOFF), "{answer}");
+        assert!(answer.contains("共 9 筆，未列筆數無法從來源確認"), "{answer}");
         fixture.mcp.fleet.shutdown().await;
     })
     .await;

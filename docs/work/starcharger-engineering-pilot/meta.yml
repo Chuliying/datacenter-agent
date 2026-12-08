@@ -2,7 +2,7 @@ schema_version: work-item/v3
 slug: starcharger-engineering-pilot
 title: 星舟工程第一、二階段－單站、同站追問與七支工具
 created_at: 2026-12-08T10:58:14+08:00
-updated_at: 2026-12-08T11:42:23+08:00
+updated_at: 2026-12-08T13:36:43+08:00
 execution_mode: personal-feature
 work_status: completed
 delivery_status: not_requested
@@ -15,3 +15,6 @@ inputs:
   - commit:f82a60e
   - commit:786b8d1
   - user:starcharger-engineering-second-slice-go-2026-12-08
+  - commit:0b7776e
+  - user:starcharger-engineering-live-acceptance-fixes-2026-12-08
+  - user:falcon-browser-e2e-and-dev-rollout-2026-12-08

@@ -201,7 +201,10 @@ impl ConfiguredAgent {
     ///
     /// Returns the rendered block, one `[key] value` line per artifact in key order.
     fn render_material(artifacts: &HashMap<ArtifactKey, ArtifactValue>) -> String {
-        let mut entries: Vec<(&ArtifactKey, &ArtifactValue)> = artifacts.iter().collect();
+        let mut entries: Vec<(&ArtifactKey, &ArtifactValue)> = artifacts
+            .iter()
+            .filter(|(key, _)| key.agent() != crate::starcharger_engineering::SOURCE_HISTORY_AGENT)
+            .collect();
         entries.sort_by_key(|(a, _)| *a); // ArtifactKey: Ord (no longer Copy)
         entries
             .iter()

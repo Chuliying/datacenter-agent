@@ -634,7 +634,14 @@ pub async fn run_llm_loop<L: LlmCapability>(
                                 artifact = %tool.target(),
                                 "run_llm_loop: tool PRODUCED artifact"
                             );
-                            produced.insert(tool.target(), value.clone());
+                            let target = tool.target();
+                            if let Some(previous) = produced.insert(target.clone(), value.clone()) {
+                                crate::starcharger_engineering::archive_source(
+                                    &mut produced,
+                                    &target,
+                                    previous,
+                                );
+                            }
                             value.to_string()
                         }
                         // Do NOT record an artifact: the model must correct and call again.

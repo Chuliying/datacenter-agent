@@ -786,6 +786,11 @@ impl Tool for McpTool {
             ))),
             Ok((text, false)) => {
                 self.transport_failures.store(0, Ordering::Relaxed);
+                let text = if self.engineering_timing.is_some() {
+                    engineering::localize_forecast_reasons(text)
+                } else {
+                    text
+                };
                 Ok(ToolOutcome::Produced(ArtifactValue::Text(text)))
             }
             // A failed call is recoverable ONCE: the model is told, in words it can act on, that
