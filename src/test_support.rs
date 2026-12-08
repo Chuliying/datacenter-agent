@@ -748,6 +748,8 @@ pub(crate) enum FakeInitMode {
 }
 
 /// Everything the accept loop and the connection tasks share.
+type FakeToolResponder = dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync;
+
 struct FakeMcpState {
     mode: StdMutex<FakeMcpMode>,
     init_mode: StdMutex<FakeInitMode>,
@@ -790,6 +792,7 @@ struct FakeMcpState {
     server_info: StdMutex<(String, String)>,
     /// The parameters of every `tools/call` that reached the server, in order.
     called: StdMutex<Vec<serde_json::Value>>,
+    tool_responder: StdMutex<Option<Arc<FakeToolResponder>>>,
     /// Session `DELETE`s that reached the server.
     deletes: AtomicUsize,
     /// When set, a `DELETE` is read and never answered.
@@ -855,6 +858,7 @@ impl FakeMcpHttp {
             tools_list_ttl_ms: StdMutex::new(None),
             server_info: StdMutex::new(("fake-mcp".into(), "0".into())),
             called: StdMutex::new(Vec::new()),
+            tool_responder: StdMutex::new(None),
             deletes: AtomicUsize::new(0),
             stall_deletes: Default::default(),
             authorizations: StdMutex::new(Vec::new()),
@@ -1014,6 +1018,14 @@ impl FakeMcpHttp {
     /// The names and arguments observed on the MCP wire.
     pub(crate) fn called_tool_params(&self) -> Vec<serde_json::Value> {
         self.state.called.lock().expect("fake MCP lock").clone()
+    }
+
+    /// Provide a call result based on the raw MCP tool name and arguments.
+    pub(crate) fn respond_to_tools(
+        &self,
+        responder: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    ) {
+        *self.state.tool_responder.lock().expect("fake MCP lock") = Some(Arc::new(responder));
     }
 
     /// How many session `DELETE`s reached the server.
@@ -1553,6 +1565,21 @@ async fn serve_fake_mcp_connection(mut socket: tokio::net::TcpStream, state: Arc
             .await;
         }
         "tools/call" => {
+            let fixture = state.tool_responder.lock().expect("fake MCP lock").clone();
+            if let Some(fixture) = fixture {
+                let result = serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "result": fixture(&body["params"])
+                });
+                respond(
+                    &mut socket,
+                    "200 OK",
+                    "",
+                    Some("application/json"),
+                    &result.to_string(),
+                )
+                .await;
+                return;
+            }
             let current = state.mode.lock().expect("fake MCP mode lock").clone();
             match current {
                 FakeMcpMode::Healthy | FakeMcpMode::ToolText(_) => {

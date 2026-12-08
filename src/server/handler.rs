@@ -45,7 +45,7 @@ use crate::agent::pipeline::{
     agent_pipeline_id, report_pipeline_id, ss_chat_pipeline_id, ss_report_pipeline_id,
 };
 use crate::agent::wiring::{
-    build_insight_pipeline, build_report_pipeline, build_ss_chat_pipeline, build_ss_report_pipeline,
+    build_report_pipeline, build_ss_chat_pipeline, build_ss_report_pipeline,
 };
 use crate::fault::{seal, ClientFault, FaultCode, StableCode};
 use crate::runtime::audit::{hash_identifier, AuditCtx, AuditEvent, AuditWriter};
@@ -500,7 +500,7 @@ fn authorize_agent_route(
     normalized: &NormalizedInput,
 ) -> AuthzOutcome {
     let report = wants_report_pipeline(normalized);
-    let decision = authorize_pipeline(
+    let mut decision = authorize_pipeline(
         &state.authz,
         if report {
             &state.report_grants.fetcher
@@ -513,6 +513,11 @@ fn authorize_agent_route(
         &state.insight_grants.charter,
         &["emit_report".to_string()],
     );
+    if decision.allowed && !report && normalized.intent == crate::starcharger_engineering::INTENT {
+        decision.engineering_timing = Some(crate::starcharger_engineering::Timing::from_question(
+            &normalized.prompt,
+        ));
+    }
     decide(decision, catalog)
 }
 
@@ -1182,7 +1187,7 @@ fn build_authorized_agent_pipeline(
                 state.prompts.analyst_system.as_str(),
             )
         };
-        let orch = build_insight_pipeline(
+        let orch = crate::agent::wiring::build_insight_with_engineering_timing(
             catalog,
             fetcher_prompt,
             analyst_prompt,
@@ -1191,6 +1196,7 @@ fn build_authorized_agent_pipeline(
             &decision.charter_grant,
             &resolved,
             sink,
+            decision.engineering_timing,
         )?;
         Ok((orch, agent_pipeline_id()))
     }

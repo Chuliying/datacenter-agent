@@ -39,6 +39,8 @@ pub struct AuthorizationDecision {
     pub composer_grant: Vec<String>,
     /// Whether the report-pipeline predicate selected report semantics.
     pub report_pipeline: bool,
+    /// Engineering period behavior, derived from validated request input after classification.
+    pub(crate) engineering_timing: Option<engineering::Timing>,
 }
 
 /// Whether a caller may see the **data-aware** greeting.
@@ -224,6 +226,7 @@ pub fn authorize_pipeline(
             Vec::new()
         },
         report_pipeline: wants_report_pipeline,
+        engineering_timing: None,
     }
 }
 
@@ -267,6 +270,7 @@ pub fn authorize_ss_chat(
         charter_grant,
         composer_grant: Vec::new(),
         report_pipeline: false,
+        engineering_timing: None,
     }
 }
 

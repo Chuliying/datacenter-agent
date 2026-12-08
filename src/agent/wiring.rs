@@ -141,6 +141,31 @@ pub fn build_insight_pipeline(
     resolved: &ResolvedLlm,
     sink: Option<Arc<dyn EventSink>>,
 ) -> Result<Orchestrator> {
+    build_insight_with_engineering_timing(
+        catalog,
+        fetcher_instruction,
+        analyst_instruction,
+        charter_instruction,
+        fetcher_grant,
+        charter_grant,
+        resolved,
+        sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_insight_with_engineering_timing(
+    catalog: &ToolCatalog,
+    fetcher_instruction: &str,
+    analyst_instruction: &str,
+    charter_instruction: &str,
+    fetcher_grant: &[String],
+    charter_grant: &[String],
+    resolved: &ResolvedLlm,
+    sink: Option<Arc<dyn EventSink>>,
+    timing: Option<crate::starcharger_engineering::Timing>,
+) -> Result<Orchestrator> {
     build_chat_pipeline(
         agent_pipeline_id(),
         catalog,
@@ -151,6 +176,7 @@ pub fn build_insight_pipeline(
         charter_grant,
         resolved,
         sink,
+        timing,
     )
 }
 
@@ -192,6 +218,7 @@ pub fn build_ss_chat_pipeline(
         charter_grant,
         resolved,
         sink,
+        None,
     )
 }
 
@@ -213,6 +240,7 @@ fn build_chat_pipeline(
     charter_grant: &[String],
     resolved: &ResolvedLlm,
     sink: Option<Arc<dyn EventSink>>,
+    timing: Option<crate::starcharger_engineering::Timing>,
 ) -> Result<Orchestrator> {
     // ── resolve each tool-bearing stage's grant once: its tools, grant sentence, conventions ──
     let fetcher_set = StageToolset::resolve(catalog, fetcher_grant)?;
@@ -236,7 +264,7 @@ fn build_chat_pipeline(
     let fetcher: Arc<dyn SubAgent> = Arc::new(ConfiguredAgent::new(
         &fetcher_cfg,
         llm_low, // mechanical fetch — minimal reasoning
-        fetcher_set.tool_array("fetcher"),
+        fetcher_set.tool_array_with_timing("fetcher", timing),
         OutputShape::Intermediate,
     ));
     let analyst: Arc<dyn SubAgent> = Arc::new(ConfiguredAgent::new(
@@ -251,7 +279,8 @@ fn build_chat_pipeline(
         charter_set.tool_array("charter"),
         OutputShape::Intermediate,
     ));
-    let finalizer: Arc<dyn SubAgent> = Arc::new(Finalizer::default_stage());
+    let finalizer: Arc<dyn SubAgent> =
+        Arc::new(Finalizer::default_stage().with_engineering_notes(timing.is_some()));
 
     let agents: HashMap<SubAgentId, Arc<dyn SubAgent>> = [
         (SubAgentId("fetcher".into()), fetcher),

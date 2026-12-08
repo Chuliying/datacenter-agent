@@ -317,17 +317,27 @@ pub struct Finalizer {
     id: SubAgentId,
     /// The stage whose `{id}.message` artifact is the analysis report to render.
     report_source: SubAgentId,
+    engineering_notes: bool,
 }
 
 impl Finalizer {
     /// Builds a finalizer that renders `report_source`'s message as the report body.
     pub fn new(id: SubAgentId, report_source: SubAgentId) -> Self {
-        Self { id, report_source }
+        Self {
+            id,
+            report_source,
+            engineering_notes: false,
+        }
     }
 
     /// Builds the finalizer with its canonical `finalizer` id, rendering the `analyst`'s message.
     pub fn default_stage() -> Self {
         Self::new(SubAgentId("finalizer".into()), SubAgentId("analyst".into()))
+    }
+
+    pub(crate) fn with_engineering_notes(mut self, enabled: bool) -> Self {
+        self.engineering_notes = enabled;
+        self
     }
 }
 
@@ -359,6 +369,11 @@ impl SubAgent for Finalizer {
         let report = match data.artifacts.get(&report_key) {
             Some(value) => value.to_string(),
             None => return Err(AgentError::MissingArtifact(report_key)),
+        };
+        let report = if self.engineering_notes {
+            crate::starcharger_engineering::with_source_notes(&report, &data.artifacts)
+        } else {
+            report
         };
         let charts = charts_of(&data.artifacts);
 

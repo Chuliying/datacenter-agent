@@ -172,18 +172,29 @@ impl StageToolset {
     /// The tool array offered to the model: each built-in's Rust sink, and each MCP tool filling
     /// its own artifact slot `{stage}.{name}`.
     pub fn tool_array(&self, stage: &str) -> Vec<Box<dyn Tool>> {
+        self.tool_array_with_timing(stage, None)
+    }
+
+    pub(crate) fn tool_array_with_timing(
+        &self,
+        stage: &str,
+        timing: Option<crate::starcharger_engineering::Timing>,
+    ) -> Vec<Box<dyn Tool>> {
         self.tools
             .iter()
             .map(|tool| match tool {
                 StageTool::Builtin(builtin) => code_tool(*builtin),
-                StageTool::Mcp(tool) => Box::new(McpTool::from_name(
-                    tool.handle.clone(),
-                    tool.name.as_str(), // model-facing, prefixed
-                    tool.wire.as_str(), // the server's own name, sent on the wire only
-                    tool.description.as_str(),
-                    tool.parameters.clone(),
-                    ArtifactKey::new(stage, &tool.name), // a distinct slot per tool: `{stage}.{name}`
-                )) as Box<dyn Tool>,
+                StageTool::Mcp(tool) => Box::new(
+                    McpTool::from_name(
+                        tool.handle.clone(),
+                        tool.name.as_str(), // model-facing, prefixed
+                        tool.wire.as_str(), // the server's own name, sent on the wire only
+                        tool.description.as_str(),
+                        tool.parameters.clone(),
+                        ArtifactKey::new(stage, &tool.name), // a distinct slot per tool: `{stage}.{name}`
+                    )
+                    .with_engineering_timing(timing),
+                ) as Box<dyn Tool>,
             })
             .collect()
     }

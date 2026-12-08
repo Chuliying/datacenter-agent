@@ -46,7 +46,8 @@ use crate::mcp_topology::{BearerToken, Endpoint};
 use anyhow::{Context, Result};
 use rmcp::{
     model::{
-        CallToolRequestParams, PaginatedRequestParams, ProtocolVersion, DEFAULT_LIST_ALL_MAX_PAGES,
+        CallToolRequestParams, CallToolResult, PaginatedRequestParams, ProtocolVersion,
+        DEFAULT_LIST_ALL_MAX_PAGES,
     },
     service::{ClientCacheConfig, ClientLifecycleMode, NotificationContext, RunningService},
     transport::{
@@ -617,6 +618,36 @@ impl McpHandle {
         name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolCallError> {
+        self.call_tool(name, args, self.tool_call_timeout)
+            .await
+            .map(|result| tool_result_text(&result))
+    }
+
+    pub(crate) fn tool_call_budget(&self) -> Duration {
+        self.tool_call_timeout
+    }
+
+    /// Prefer structured data and retain the MCP execution-error bit for engineering checks.
+    pub(crate) async fn call_tool_result_text(
+        &self,
+        name: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        budget: Duration,
+    ) -> Result<(String, bool), ToolCallError> {
+        let result = self.call_tool(name, args, budget).await?;
+        let text = match &result.structured_content {
+            Some(value) if !value.is_null() => value.to_string(),
+            _ => tool_result_text(&result),
+        };
+        Ok((text, result.is_error == Some(true)))
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        budget: Duration,
+    ) -> Result<CallToolResult, ToolCallError> {
         let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
         let probes_seen = self.probe.generation();
         // Dropping `call_tool`'s future when the timeout fires is what frees the handle: rmcp's
@@ -627,43 +658,43 @@ impl McpHandle {
         // server that stalls both keeps those streams open meanwhile (`mcp_error_taint::
         // stalled_sse_streams_wait_for_their_cancellation_and_drain_when_the_server_recovers`).
         // `Peer::send_request` has no such guard — do not switch to it.
-        let result =
-            match tokio::time::timeout(self.tool_call_timeout, self.peer.call_tool(params)).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(err)) => {
-                    let error = classify(name, &err);
-                    // The connection or the session failed: ask the supervisor to probe the server
-                    // now (coalesced: see `ProbeSignal`).
-                    if matches!(
-                        error.kind(),
-                        ToolFailureKind::Unreachable | ToolFailureKind::SessionLost
-                    ) {
-                        self.probe.nudge(probes_seen);
-                    }
-                    return Err(error);
+        let result = match tokio::time::timeout(budget, self.peer.call_tool(params)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) => {
+                let error = classify(name, &err);
+                // The connection or the session failed: ask the supervisor to probe the server
+                // now (coalesced: see `ProbeSignal`).
+                if matches!(
+                    error.kind(),
+                    ToolFailureKind::Unreachable | ToolFailureKind::SessionLost
+                ) {
+                    self.probe.nudge(probes_seen);
                 }
-                Err(_elapsed) => {
-                    let detail = format!(
-                        "tools/call did not complete within {} ms",
-                        self.tool_call_timeout.as_millis()
-                    );
-                    return Err(fail(name, ToolFailureKind::Timeout, None, &detail));
-                }
-            };
-
-        // A tool result is a list of content blocks; collect the text ones.
-        let text = result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join("\n");
+                return Err(error);
+            }
+            Err(_elapsed) => {
+                let detail = format!(
+                    "tools/call did not complete within {} ms",
+                    budget.as_millis()
+                );
+                return Err(fail(name, ToolFailureKind::Timeout, None, &detail));
+            }
+        };
 
         if result.is_error == Some(true) {
             tracing::warn!(tool = %log_field(name), "MCP tool reported an error result");
         }
-        Ok(text)
+        Ok(result)
     }
+}
+
+fn tool_result_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ──── the tool-call error boundary ────

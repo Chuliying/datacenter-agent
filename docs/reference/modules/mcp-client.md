@@ -79,6 +79,8 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
 
 啟用後，Agent 將固定七支唯讀工具加到 Insight，並只授權星舟工程 `hdrenewables:elecsvc:starcharger:engproj`。營運 HTML、SS 與共用 greeting 都不取得工程工具。第一階段驗收範圍是以 `SC` 加四位數查單站、同一 session 的指稱式追問，以及無工程權限時的零工具、零模型呼叫。曖昧追問只重用同一使用者最近一輪經授權的站點編號，每輪都重新驗權。
 
+未指定期間時，工程工具沿用 MCP 的預設期間，Agent 會移除模型填入的選填日期及週次。明確要求最新資料時，站點明細、站點搜尋及工程初勘若收到來源宣告的較新快照日，Agent 在同一工具逾時預算內重查一次並驗證實際日期。最新看板由模型先查可用期間，再將最新週次傳給看板工具。Agent 從本輪工程結果附上實際截止日與來源提供的資料提醒。題組與線上參數見 [星舟工程驗收](../../work/starcharger-engineering-pilot/implement-report.md#第二階段驗收)。
+
 ## Fleet：每台 server 一個 supervisor
 
 `McpFleet` 為每台宣告的 server 跑一個 task，在 `ready` 與 `unavailable` 之間切換；每次變化（以及每次成功的重列）都發布一份新的

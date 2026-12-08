@@ -94,6 +94,13 @@ struct Fixture {
 
 impl Fixture {
     async fn start(permissions: &[&str]) -> Self {
+        Self::with_model(permissions, model_fixture).await
+    }
+
+    async fn with_model(
+        permissions: &[&str],
+        model: impl Fn(&Value) -> String + Send + 'static,
+    ) -> Self {
         let operations = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
         let engineering = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &WIRE_TOOLS).await;
         engineering.set_mode(FakeMcpMode::ToolText(
@@ -118,7 +125,7 @@ impl Fixture {
             .await
             .expect("both local MCP servers boot");
         assert!(mcp.catalog.lookup(ADVERTISED_DETAIL).is_some());
-        let model = ScriptedChatCompletions::start_responding(model_fixture);
+        let model = ScriptedChatCompletions::start_responding(model);
         let mut state = runtime_app_state_over_catalog(
             ScriptedPermissionsProvider::documented(123, permissions),
             &model.base_url,
@@ -152,6 +159,321 @@ impl Fixture {
         assert_eq!(status, StatusCode::OK, "{text}");
         text
     }
+}
+
+const PERIODS: &str = "starcharger_get_dashboard_periods";
+const DASHBOARD: &str = "starcharger_get_engineering_dashboard";
+const SITES: &str = "starcharger_search_sites";
+const WEEKLY: &str = "starcharger_search_weekly_reports";
+const SURVEY: &str = "starcharger_search_survey_cases";
+const COMPARE: &str = "starcharger_compare_snapshots";
+const NEWER: &str = "2026-12-07";
+const WARNING: &str = "有 2 個站點未填分類";
+
+struct Question {
+    prompt: &'static str,
+    tool: &'static str,
+    model_args: Value,
+    wire_args: Value,
+    result: Value,
+    answer: &'static str,
+}
+
+fn question_set() -> Vec<Question> {
+    vec![
+        Question {
+            prompt: "星舟工程最早可以查哪一天？",
+            tool: PERIODS,
+            model_args: json!({}),
+            wire_args: json!({}),
+            result: json!({"earliest_snapshot": "2026-05-04", "default_period": "前一週"}),
+            answer: "最早快照日為 2026-05-04",
+        },
+        Question {
+            prompt: "請整理目前星舟工程整體進度重點",
+            tool: DASHBOARD,
+            model_args: json!({"week":"2099-W01", "as_of_date":"2099-01-01"}),
+            wire_args: json!({}),
+            result: json!({"source":{"snapshot_data_cutoff_date": CUTOFF,"warnings":[WARNING]},
+                "online_count":12,"average_days":null,"forecast_unavailable_reason":"投審資料尚未更新"}),
+            answer: "已上線 12 站，平均建置週期尚無資料",
+        },
+        Question {
+            prompt: "星舟工程延遲案件按原因分組",
+            tool: SITES,
+            model_args: json!({"group_by":"delay_reason","as_of_date":"2099-01-01"}),
+            wire_args: json!({"group_by":"delay_reason"}),
+            result: json!({"source":{"data_as_of":CUTOFF},"total":7,"returned_count":2,"truncated":true,
+                "items":[{"reason":"請電","count":4},{"reason":"交期","count":3}]}),
+            answer: "延遲原因包含請電 4 站及交期 3 站",
+        },
+        Question {
+            prompt: ASK,
+            tool: DETAIL,
+            model_args: json!({"site_code":"SC0153","as_of_date":"2099-01-01"}),
+            wire_args: json!({"site_code":"SC0153"}),
+            result: json!({"source":{"data_as_of":CUTOFF},"site_code":"SC0153","progress":PROGRESS}),
+            answer: PROGRESS,
+        },
+        Question {
+            prompt: "查星舟工程最近一週含請電的內部待協助週報",
+            tool: WEEKLY,
+            model_args: json!({"keyword":"請電","section":"internal_assistance","start_date":"2026-11-30"}),
+            wire_args: json!({"keyword":"請電","section":"internal_assistance","start_date":"2026-11-30"}),
+            result: json!({"source":{"data_as_of":CUTOFF},"total":1,"items":[{"assistance":ASSISTANCE}]}),
+            answer: ASSISTANCE,
+        },
+        Question {
+            prompt: "星舟工程初勘按工程負責人分組",
+            tool: SURVEY,
+            model_args: json!({"group_by":"engineering","as_of_date":"2099-01-01"}),
+            wire_args: json!({"group_by":"engineering"}),
+            result: json!({"source":{"data_as_of":CUTOFF},"total":3,"items":[{"stage":"A3","price_per_kw":1200}]}),
+            answer: "初勘共 3 案，A3 樣本每 kW 單價 1200",
+        },
+        Question {
+            prompt: "比較星舟工程 2026-11-24 與 2026-12-01 的快照異動",
+            tool: COMPARE,
+            model_args: json!({"from_date":"2026-11-24","to_date":CUTOFF}),
+            wire_args: json!({"from_date":"2026-11-24","to_date":CUTOFF}),
+            result: json!({"from_data_as_of":"2026-11-24","to_data_as_of":CUTOFF,
+                "change_counts":{"newly_delayed":2}}),
+            answer: "新增延遲 2 站",
+        },
+    ]
+}
+
+fn phase_two_model(request: &Value) -> String {
+    let messages = request["messages"].as_array().expect("model messages");
+    let subject = messages
+        .iter()
+        .filter(|msg| msg["role"] == "user")
+        .filter_map(|msg| msg["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tool_result = messages.iter().find(|msg| msg["role"] == "tool");
+    let tool_names = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    if tool_names.contains(&"emit_chart") && tool_result.is_none() {
+        return tool_call_stream("emit_chart", r#"{"charts":[]}"#);
+    }
+    if tool_result.is_none() {
+        let selected = if subject.contains("最新") && subject.contains("SC0153") {
+            Some((
+                DETAIL,
+                json!({"site_code":"SC0153","as_of_date":"2099-01-01"}),
+            ))
+        } else if subject.contains("最新") && subject.contains("看板") {
+            Some((PERIODS, json!({})))
+        } else {
+            question_set()
+                .into_iter()
+                .find(|case| subject.contains(case.prompt))
+                .map(|case| (case.tool, case.model_args))
+        };
+        if let Some((tool, args)) = selected {
+            let advertised = format!("starcharger_eng__{tool}");
+            if tool_names.contains(&advertised.as_str()) {
+                return tool_call_stream(&advertised, &args.to_string());
+            }
+        }
+    }
+    if tool_result.is_some()
+        && subject.contains("最新")
+        && subject.contains("看板")
+        && tool_names.contains(&"starcharger_eng__starcharger_get_engineering_dashboard")
+    {
+        let results: Vec<&Value> = messages
+            .iter()
+            .filter(|msg| msg["role"] == "tool")
+            .collect();
+        if results.len() == 1 {
+            let content: Value = serde_json::from_str(results[0]["content"].as_str().unwrap_or(""))
+                .unwrap_or(Value::Null);
+            if let Some(week) = content["latest_week"].as_str() {
+                return tool_call_stream(
+                    "starcharger_eng__starcharger_get_engineering_dashboard",
+                    &json!({"week":week}).to_string(),
+                );
+            }
+        }
+    }
+    // The fake model deliberately omits source metadata from prose; the runtime must carry it.
+    let transcript = request["messages"].to_string();
+    for text in ["驗收已完成", "已上線 17 站"]
+        .into_iter()
+        .chain(question_set().into_iter().map(|case| case.answer))
+    {
+        if transcript.contains(text) {
+            return message_stream(text);
+        }
+    }
+    message_stream("已查詢工程資料")
+}
+
+async fn phase_two_fixture() -> Fixture {
+    let fixture = Fixture::with_model(&[ENGINEERING], phase_two_model).await;
+    fixture.engineering.respond_to_tools(|params| {
+        let tool = params["name"].as_str().expect("wire tool name");
+        let args = &params["arguments"];
+        let content = match tool {
+            PERIODS => json!({"earliest_snapshot":"2026-05-04","default_period":"前一週",
+                "latest_week":"2026-W49","source":{"data_as_of":CUTOFF},"answer":"最早快照日為 2026-05-04"}),
+            DASHBOARD if args["week"] == "2026-W49" =>
+                json!({"online_count":17,"source":{"data_as_of":NEWER},"answer":"已上線 17 站"}),
+            DETAIL if args["as_of_date"] == NEWER => json!({"site_code":"SC0153",
+                "source":{"data_as_of":NEWER},"progress":"驗收已完成"}),
+            _ => {
+                let case = question_set().into_iter().find(|case| case.tool == tool).expect("fixture for tool");
+                let mut body = case.result;
+                body["answer"] = json!(case.answer);
+                if tool == DETAIL { body["source"]["newer_data_as_of"] = json!(NEWER); }
+                body
+            }
+        };
+        if tool == DASHBOARD {
+            json!({"structuredContent":content})
+        } else {
+            json!({"content":[{"type":"text","text":content.to_string()}]})
+        }
+    });
+    fixture
+}
+
+fn terminal_answer(sse: &str) -> String {
+    let mut answer = String::new();
+    for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let frame: Value = serde_json::from_str(line).expect("JSON SSE frame");
+        match frame["event"].as_str() {
+            Some("clear") => answer.clear(),
+            Some("token") => answer.push_str(frame["data"].as_str().expect("token text")),
+            _ => {}
+        }
+    }
+    answer
+}
+
+#[tokio::test]
+async fn phase_two_seven_questions_use_expected_tools_arguments_and_source_reminders() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        for case in question_set() {
+            let before = fixture.engineering.tool_calls();
+            let text = terminal_answer(&fixture.turn(case.prompt).await);
+            let calls = fixture.engineering.called_tool_params();
+            assert_eq!(calls.len(), before + 1, "{}: {text}", case.prompt);
+            assert_eq!(calls[before]["name"], case.tool);
+            assert_eq!(calls[before]["arguments"], case.wire_args, "{}", case.tool);
+            assert!(text.contains(case.answer), "{}: {text}", case.tool);
+            assert!(text.contains("資料截止日"), "{}: {text}", case.tool);
+            match case.tool {
+                DASHBOARD => {
+                    assert!(
+                        text.contains(WARNING) && text.contains("投審資料尚未更新"),
+                        "{text}"
+                    );
+                    assert!(!text.contains("2099"), "{text}");
+                }
+                SITES => {
+                    assert!(
+                        text.contains("共 7 筆") && text.contains("尚有 5 筆未列"),
+                        "{text}"
+                    );
+                }
+                COMPARE => {
+                    assert!(
+                        text.contains("2026-11-24") && text.contains(CUTOFF),
+                        "{text}"
+                    );
+                }
+                _ => {}
+            }
+            println!("{} args={}", case.tool, calls[before]["arguments"]);
+        }
+        assert_eq!(fixture.operations.tool_calls(), 0);
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_latest_station_reads_newer_snapshot_once_and_shows_only_actual_cutoff() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        let text = terminal_answer(&fixture.turn("SC0153 最新進度如何？").await);
+        let calls = fixture.engineering.called_tool_params();
+        assert_eq!(calls.len(), 2, "{calls:?}: {text}");
+        assert_eq!(calls[0]["name"], DETAIL);
+        assert_eq!(calls[0]["arguments"], json!({"site_code":"SC0153"}));
+        assert_eq!(calls[1]["name"], DETAIL);
+        assert_eq!(
+            calls[1]["arguments"],
+            json!({"site_code":"SC0153","as_of_date":NEWER})
+        );
+        assert!(
+            text.contains("驗收已完成") && text.contains(NEWER),
+            "{text}"
+        );
+        assert!(!text.contains(CUTOFF) && !text.contains(PROGRESS), "{text}");
+        println!(
+            "最新站點 wire: {} -> {}",
+            calls[0]["arguments"], calls[1]["arguments"]
+        );
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_latest_station_does_not_accept_a_stale_snapshot_as_latest() {
+    guarded(async {
+        for execution_error in [false, true] {
+            let fixture = phase_two_fixture().await;
+            fixture.engineering.respond_to_tools(move |params| {
+                let is_error = execution_error && params["arguments"]["as_of_date"] == NEWER;
+                let content = json!({"site_code":"SC0153","progress":PROGRESS,
+                    "source":{"data_as_of":CUTOFF,"newer_data_as_of":NEWER}});
+                json!({"isError":is_error,"content":[{"type":"text","text":content.to_string()}]})
+            });
+            let sse = fixture.turn("SC0153 最新進度如何？").await;
+            let calls = fixture.engineering.called_tool_params();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_eq!(calls[1]["arguments"]["as_of_date"], NEWER);
+            assert!(sse.contains(r#""code":"upstream.error""#), "{sse}");
+            assert!(!sse.contains(CUTOFF) && !sse.contains(PROGRESS), "{sse}");
+            fixture.mcp.fleet.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn phase_two_latest_dashboard_uses_advertised_week_instead_of_as_of_date() {
+    guarded(async {
+        let fixture = phase_two_fixture().await;
+        let text = terminal_answer(&fixture.turn("請查星舟工程看板的最新一週").await);
+        let calls = fixture.engineering.called_tool_params();
+        assert_eq!(calls.len(), 2, "{calls:?}: {text}");
+        assert_eq!(calls[0]["name"], PERIODS);
+        assert_eq!(calls[0]["arguments"], json!({}));
+        assert_eq!(calls[1]["name"], DASHBOARD);
+        assert_eq!(calls[1]["arguments"], json!({"week":"2026-W49"}));
+        assert!(
+            text.contains("已上線 17 站") && text.contains(NEWER),
+            "{text}"
+        );
+        assert!(!text.contains(CUTOFF), "{text}");
+        println!(
+            "最新看板 wire: {} -> {} {}",
+            PERIODS, DASHBOARD, calls[1]["arguments"]
+        );
+        fixture.mcp.fleet.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]

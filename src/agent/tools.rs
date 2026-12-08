@@ -46,8 +46,9 @@ use crate::agent::payload::{
 };
 use crate::agent::report::ReportData;
 use crate::agent::ss_report::SsReportData;
-use crate::fault::ClientFault;
+use crate::fault::{seal, ClientFault, FaultCode};
 use crate::mcp_client::McpHandle;
+use crate::starcharger_engineering::{self as engineering, Timing};
 
 // ===========================================================================
 // ToolId — the closed logical name (a typo is a parse error; unlike the now-open ArtifactKey,
@@ -657,6 +658,7 @@ pub struct McpTool {
     target: ArtifactKey,
     /// Transport failures absorbed so far this turn — see [`MCP_TRANSPORT_RETRIES`].
     transport_failures: AtomicUsize,
+    engineering_timing: Option<Timing>,
 }
 
 impl McpTool {
@@ -688,7 +690,52 @@ impl McpTool {
             parameters,
             target,
             transport_failures: AtomicUsize::new(0),
+            engineering_timing: None,
         }
+    }
+
+    pub(crate) fn with_engineering_timing(mut self, timing: Option<Timing>) -> Self {
+        self.engineering_timing = timing;
+        self
+    }
+
+    async fn fetch(
+        &self,
+        mut args: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(String, bool), crate::mcp_client::ToolCallError> {
+        let Some(timing) = self.engineering_timing else {
+            return self
+                .handle
+                .call_tool_text(&self.mcp_name, args)
+                .await
+                .map(|text| (text, false));
+        };
+        timing.prepare(&self.mcp_name, &self.parameters, &mut args);
+        let budget = self.handle.tool_call_budget();
+        let started = tokio::time::Instant::now();
+        let first = self
+            .handle
+            .call_tool_result_text(&self.mcp_name, args.clone(), budget)
+            .await?;
+        if first.1 || timing != Timing::Latest || !engineering::supports_snapshot(&self.mcp_name) {
+            return Ok(first);
+        }
+        let Some(newer) = engineering::newer_snapshot(&first.0) else {
+            return Ok(first);
+        };
+        args.insert(
+            "as_of_date".into(),
+            serde_json::Value::String(newer.to_string()),
+        );
+        let remaining = budget.saturating_sub(started.elapsed());
+        let (text, is_error) = self
+            .handle
+            .call_tool_result_text(&self.mcp_name, args, remaining)
+            .await?;
+        if is_error || !engineering::reports_snapshot(&text, newer) {
+            return Ok((String::new(), true));
+        }
+        Ok((text, false))
     }
 
     /// Builds an MCP-backed tool from a closed [`ToolId`] — its canonical string is the advertised
@@ -732,11 +779,12 @@ impl Tool for McpTool {
             Ok(map) => map,
             Err(reason) => return Ok(ToolOutcome::Rejected { reason }),
         };
-        // Note `call_tool_text` already absorbs a *tool-reported* error into `Ok(text)` (logging a
-        // warning), so the model still sees it as data it can react to; only a failed call — the
-        // transport, a JSON-RPC error, or the call timeout — reaches the `Err` arm below.
-        match self.handle.call_tool_text(&self.mcp_name, args).await {
-            Ok(text) => {
+        match self.fetch(args).await {
+            Ok((_, true)) => Err(AgentError::Capability(seal(
+                FaultCode::UpstreamError,
+                &"engineering MCP returned a tool error or an unconfirmed snapshot",
+            ))),
+            Ok((text, false)) => {
                 self.transport_failures.store(0, Ordering::Relaxed);
                 Ok(ToolOutcome::Produced(ArtifactValue::Text(text)))
             }
