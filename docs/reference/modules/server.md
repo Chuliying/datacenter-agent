@@ -58,7 +58,7 @@ handler 層的 `validate_prompt` 與 `USER_PROMPT_LENGTH_CAP`。
 permissions endpoint 未承諾的 upstream `error_code` 只作為 runtime 內部判定輸入，不轉送給消費端；非 `POST` 直通 method
 router，以保留既有 405。
 
-**多 Falcon 環境**（`X-Falcon-Api-Base-Url`，選用）：同一個 runtime 服務 dev / stage / prod 三個
+**多 Falcon 環境**（`X-Falcon-Api-Base-Url`，選用）：同一個 runtime 服務 dev / stage / rt / prod
 前端，而使用者 token 只能在發它的 Falcon 驗證。BFF 因此每次轉送 token 時另帶自己的
 `API_BASE_URL`；middleware 在呼叫 Falcon **之前**把它正規化（scheme／host 小寫、去尾斜線、拒絕
 query／fragment／userinfo）並精準比對開機白名單 `[identity].allowed_base_urls`（或

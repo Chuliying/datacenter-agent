@@ -438,7 +438,7 @@ impl HostSelectionError {
 /// The set of Falcon hosts this runtime may verify end-user tokens against, each with its own
 /// permissions provider (and therefore its own cache).
 ///
-/// One runtime deployment serves several Falcon environments (dev / stage / prod front-ends all
+/// One runtime deployment serves several Falcon environments (dev / stage / rt / prod front-ends all
 /// call the same agent), and a token is only meaningful to the Falcon that issued it. The BFF
 /// names the issuer per request in `X-Falcon-Api-Base-Url`; this table is the **allowlist** that
 /// header is checked against, so a consumer can only ever route a token to a Falcon the operator

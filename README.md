@@ -57,11 +57,11 @@ any LLM or MCP call — so a caller only ever reaches the data their Falcon perm
 missing header is `401 identity.header_missing`; probes are unaffected, and `/greeting` treats the
 header as optional (present → permission-scoped greeting, absent → the global one).
 
-**Which Falcon?** One runtime serves every Falcon environment (the dev / stage / prod front-ends
+**Which Falcon?** One runtime serves every Falcon environment (the dev / stage / rt / prod front-ends
 all call the same agent), but a token only verifies against the Falcon that issued it. The BFF
 therefore also sends `X-Falcon-Api-Base-Url: <its own API_BASE_URL>` on those routes and on
 `/greeting`. The value must normalize to an entry of the boot-time allowlist —
-`[identity].allowed_base_urls` in `config/config.toml` (shipped with dev / stage / prod), or
+`[identity].allowed_base_urls` in `config/config.toml` (shipped with dev / stage / rt / prod), or
 `FALCON_API_ALLOWED_BASE_URLS` as a comma-separated override — otherwise the request is refused
 with `401 identity.falcon_host_unknown` **before** the token is sent anywhere (`/greeting` falls
 back to the neutral greeting). Without the header the default host is used, so older consumers

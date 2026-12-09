@@ -271,7 +271,7 @@ pub struct IdentityConfig {
     pub base_url: Option<String>,
     /// Every Falcon host a request may select through `X-Falcon-Api-Base-Url`, as base URLs.
     ///
-    /// One runtime serves several Falcon environments (dev / stage / prod front-ends call the
+    /// One runtime serves several Falcon environments (dev / stage / rt / prod front-ends call the
     /// same agent), and a token only verifies against the Falcon that issued it. This list is
     /// the allowlist the header is checked against; the resolved default `base_url` is always
     /// allowed as well. `FALCON_API_ALLOWED_BASE_URLS` (comma-separated) replaces this list at
@@ -1150,12 +1150,43 @@ request_timeout_ms = 5000
             [
                 "https://dev.hdre-eomc.com",
                 "https://stage.hdre-eomc.com",
+                "https://rt.hdre-eomc.com",
                 "https://hdre-eomc.com",
             ]
         );
         assert_eq!(identity.positive_ttl_ms.get(), 60_000);
         assert_eq!(identity.negative_ttl_ms.get(), 10_000);
         assert_eq!(identity.request_timeout_ms.get(), 5_000);
+    }
+
+    #[test]
+    fn shipped_config_allows_rt_falcon_host() {
+        let cfg = AppConfig::load("config/config.toml").expect("config should load");
+        let identity = cfg
+            .identity
+            .expect("config/config.toml must declare an [identity] section");
+
+        let resolved = ResolvedIdentityConfig {
+            base_url: "https://dev.hdre-eomc.com".to_string(),
+            allowed_base_urls: identity.allowed_base_urls,
+            positive_ttl_ms: identity.positive_ttl_ms,
+            negative_ttl_ms: identity.negative_ttl_ms,
+            request_timeout_ms: identity.request_timeout_ms,
+        };
+        let hosts = crate::server::falcon::FalconHosts::from_config(&resolved)
+            .expect("shipped Falcon hosts should build");
+
+        let (selected, _) = hosts
+            .select(Some("HTTPS://RT.hdre-eomc.com/"))
+            .expect("rt-issued tokens must resolve through the rt permissions provider");
+        assert_eq!(selected, "https://rt.hdre-eomc.com");
+        assert!(
+            matches!(
+                hosts.select(Some("https://unknown.hdre-eomc.com")),
+                Err(crate::server::falcon::HostSelectionError::Unknown(_))
+            ),
+            "hosts absent from the shipped allowlist must remain fail-closed"
+        );
     }
 
     /// T02 / spec S1: the shipped config must enable the outer limiter and declare an
