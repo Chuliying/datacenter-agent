@@ -336,9 +336,11 @@ fn live_eval_identity(
     state: &AppState,
     permission_codes: &[&str],
 ) -> RuntimeResult<IdentityContext> {
+    let falcon_host = state.falcon_hosts.default_host().to_string();
     Ok(IdentityContext {
-        actor_key: ActorKey::derive(LIVE_EVAL_USER_ID, &state.actor_key_pepper)
+        actor_key: ActorKey::derive(LIVE_EVAL_USER_ID, &falcon_host, &state.actor_key_pepper)
             .map_err(|err| RuntimeError::Internal(format!("live eval actor key: {err}")))?,
+        falcon_host,
         permissions: Permissions {
             user_id: LIVE_EVAL_USER_ID,
             codes: permission_codes

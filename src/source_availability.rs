@@ -111,7 +111,10 @@ async fn state_over(
 /// `state` with the caller holding exactly `permissions`.
 fn as_user(state: &AppState, permissions: &[&str]) -> AppState {
     let mut state = state.clone();
-    state.permissions_provider = ScriptedPermissionsProvider::documented(123, permissions);
+    state.falcon_hosts = std::sync::Arc::new(crate::server::falcon::FalconHosts::single(
+        crate::test_support::TEST_FALCON_HOST,
+        ScriptedPermissionsProvider::documented(123, permissions),
+    ));
     state
 }
 

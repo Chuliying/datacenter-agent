@@ -743,8 +743,11 @@ async fn revoked_permission_blocks_same_session_follow_up_without_replay() {
         let model_before = fixture.model.requests();
         let tool_before = fixture.engineering.tool_calls();
         assert_eq!(tool_before, 1);
-        fixture.state.permissions_provider =
-            ScriptedPermissionsProvider::documented(123, &[STARCHARGER_FINANCE]);
+        fixture.state.falcon_hosts =
+            std::sync::Arc::new(crate::server::falcon::FalconHosts::single(
+                crate::test_support::TEST_FALCON_HOST,
+                ScriptedPermissionsProvider::documented(123, &[STARCHARGER_FINANCE]),
+            ));
 
         let text = fixture.turn(FOLLOW_UP).await;
         assert!(text.contains("authz.insufficient"), "{text}");
