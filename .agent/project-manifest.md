@@ -20,7 +20,7 @@ git submodule update --init .agent/skills/_shared
 bash .agent/skills/_shared/bootstrap/onboard.sh
 ```
 
-`CLAUDE.md`、`AGENTS.md`、`.claude/` 與 `.codex/skills/` 皆由 `onboard.sh` 產生，不入版控。
+`AGENTS.md`、`.claude/` 與 `.codex/skills/` 由 `onboard.sh` 產生，不入版控。`CLAUDE.md` 入版控：專案說明寫在 skill-commons 區塊外，區塊內仍由 `onboard.sh` 更新。
 
 ## Skill Roots
 
