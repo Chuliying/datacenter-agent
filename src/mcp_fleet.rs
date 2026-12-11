@@ -539,6 +539,16 @@ enum Listed {
     Stopped,
 }
 
+/// How serving a ready session ended. Both arms hand the session back: the fleet closes it or
+/// returns it to the caller. An enum rather than a `Result`, whose `Err` arm would carry the
+/// whole session (clippy `result_large_err`).
+enum Served {
+    /// The fleet is stopping.
+    Stopped(McpClient),
+    /// A probe failed; the session must be closed and the server marked unavailable.
+    ProbeFailed(McpClient, FleetStage, ErrorRef),
+}
+
 impl ServerTask {
     /// Connect, list, serve probes; on any failure become unavailable and retry. Returns the
     /// session it holds when the fleet stops.
@@ -560,8 +570,8 @@ impl ServerTask {
                         self.set_ready(&client, tools);
                         let ready_at = tokio::time::Instant::now();
                         match self.serve(client).await {
-                            Ok(client) => return Some((self.name, client)),
-                            Err((client, stage, ref_id)) => {
+                            Served::Stopped(client) => return Some((self.name, client)),
+                            Served::ProbeFailed(client, stage, ref_id) => {
                                 // A failed probe is a failure like any other. Only a session that
                                 // stayed ready for at least the backoff cap earns a fresh backoff,
                                 // so a flapping server is retried exponentially slower.
@@ -616,23 +626,20 @@ impl ServerTask {
 
     /// Serve a ready session: probe on request or when the refresh interval passes, each probe
     /// starting no sooner than [`Policy::initial_backoff`] after the previous listing ended (a
-    /// request arriving earlier stays pending and runs after the gap). `Ok` with the session when
-    /// the fleet stops; `Err` with the session and probe failure so the caller can measure its
-    /// ready uptime and publish unavailable before waiting for close.
-    async fn serve(
-        &mut self,
-        client: McpClient,
-    ) -> Result<McpClient, (McpClient, FleetStage, ErrorRef)> {
+    /// request arriving earlier stays pending and runs after the gap). [`Served::Stopped`] when the
+    /// fleet stops; [`Served::ProbeFailed`] with the session and probe failure so the caller can
+    /// measure its ready uptime and publish unavailable before waiting for close.
+    async fn serve(&mut self, client: McpClient) -> Served {
         let mut listed_at = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 () = self.probe.requested() => {}
                 () = tokio::time::sleep(self.policy.refresh) => {}
-                () = stopped(&mut self.stop) => return Ok(client),
+                () = stopped(&mut self.stop) => return Served::Stopped(client),
             }
             tokio::select! {
                 () = tokio::time::sleep_until(listed_at + self.policy.initial_backoff()) => {}
-                () = stopped(&mut self.stop) => return Ok(client),
+                () = stopped(&mut self.stop) => return Served::Stopped(client),
             }
             self.probe.begin();
             let listed = self.list(&client).await;
@@ -640,8 +647,8 @@ impl ServerTask {
             listed_at = tokio::time::Instant::now();
             match listed {
                 Listed::Tools(tools) => self.set_ready(&client, tools),
-                Listed::Stopped => return Ok(client),
-                Listed::Failed(stage, ref_id) => return Err((client, stage, ref_id)),
+                Listed::Stopped => return Served::Stopped(client),
+                Listed::Failed(stage, ref_id) => return Served::ProbeFailed(client, stage, ref_id),
             }
         }
     }
