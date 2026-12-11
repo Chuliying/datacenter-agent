@@ -721,9 +721,23 @@ mod tests {
             panic!("expected actor rate-limit audit event");
         };
         assert_eq!(layer, "actor");
-        let serialized = serde_json::to_string(&records[0]).unwrap();
-        assert!(!serialized.contains("123"));
-        assert!(!serialized.contains("secret"));
+        // Field by field, not a substring search: the record carries a random request id, which
+        // may contain "123" by chance.
+        let value = serde_json::to_value(&records[0]).unwrap();
+        fn leaks_user_id(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Number(n) => n.as_u64() == Some(123),
+                serde_json::Value::String(s) => s == "123",
+                serde_json::Value::Array(items) => items.iter().any(leaks_user_id),
+                serde_json::Value::Object(map) => {
+                    map.contains_key("user_id") || map.values().any(leaks_user_id)
+                }
+                _ => false,
+            }
+        }
+        assert!(!leaks_user_id(&value), "{value}");
+        assert!(value["actor_ip"].is_null() && value["actor_user_agent"].is_null());
+        assert!(!value.to_string().contains("secret"));
     }
 
     /// AC-010 + handler-spy: one rejection emits exactly one bounded audit
