@@ -501,7 +501,7 @@ async fn a_snapshot_published_mid_request_does_not_change_that_request() {
 }
 
 /// A local endpoint that answers every request `200` with no body (the `/ready` LLM probe).
-async fn reachable_llm() -> String {
+pub(crate) async fn reachable_llm() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -664,7 +664,14 @@ async fn a_greeting_deferred_at_a_degraded_boot_is_generated_once_its_source_is_
 
         datacenter.set_listing(StubListing::Answer);
         let started = std::time::Instant::now();
-        while state.greetings.lock().await.is_empty() {
+        while state
+            .greetings
+            .pool(0)
+            .expect("one variant")
+            .lock()
+            .await
+            .is_empty()
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "the greeting was not generated after the source became ready: {}",
@@ -692,7 +699,16 @@ async fn a_greeting_deferred_at_a_degraded_boot_is_generated_once_its_source_is_
                 .count(),
             1
         );
-        assert_eq!(state.greetings.lock().await.len(), 1);
+        assert_eq!(
+            state
+                .greetings
+                .pool(0)
+                .expect("one variant")
+                .lock()
+                .await
+                .len(),
+            1
+        );
         fleet.shutdown().await;
     })
     .await;

@@ -91,6 +91,7 @@ async fn two_variants_audited(
         )
         .expect("two variants"),
     );
+    state.greetings = Arc::new(crate::appstate::Greetings::new(2));
     (state, default, rt)
 }
 
@@ -249,6 +250,149 @@ async fn env_routing_the_sse_route_also_uses_the_rt_variant() {
         let body = String::from_utf8_lossy(&bytes);
         assert_eq!(rt.tool_calls(), 1, "{body}");
         assert_eq!(default.tool_calls(), 0, "{body}");
+    })
+    .await;
+}
+
+/// One `GET` with the service bearer, optionally naming a Falcon host; the status and JSON body.
+async fn get(state: AppState, uri: &str, host: Option<&str>) -> (StatusCode, serde_json::Value) {
+    let mut request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if let Some(host) = host {
+        request = request.header(FALCON_API_BASE_URL_HEADER, host);
+    }
+    let response = crate::server::route::build_router(state)
+        .oneshot(request.body(axum::body::Body::empty()).expect("request"))
+        .await
+        .expect("router request completes");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// A two-variant state whose LLM base URL answers `/ready`'s probe: the default variant
+/// advertises every granted `datacenter` tool, the rt variant is `rt_catalog`. Keep the returned
+/// stub alive.
+async fn ready_state(
+    rt_catalog: Arc<crate::tool_catalog::ToolCatalog>,
+) -> (AppState, StubMcpSession) {
+    let llm_url = crate::source_availability::reachable_llm().await;
+    let (mut state, _default, _rt) = two_variants(&llm_url, &TOOLS).await;
+    let granted: Vec<String> = state
+        .granted_tools()
+        .into_iter()
+        .filter_map(|tool| tool.strip_prefix("datacenter__").map(str::to_string))
+        .collect();
+    let full = stub_mcp_with_tools(granted).await;
+    state.catalogs = Arc::new(
+        CatalogRouter::new(
+            TEST_FALCON_HOST,
+            vec![
+                RoutedVariant::new(
+                    "falcon.test",
+                    vec![TEST_FALCON_HOST.into()],
+                    publish(&full.catalog),
+                ),
+                RoutedVariant::new("rt.falcon.test", vec![RT_HOST.into()], publish(&rt_catalog)),
+            ],
+        )
+        .expect("two variants"),
+    );
+    (state, full)
+}
+
+/// TC-006 / AC-006: strict `/ready` covers every variant; the `mcp` field still describes the
+/// default host's variant only, and the variants are named without URLs.
+#[tokio::test]
+async fn env_routing_strict_ready_reports_every_variant() {
+    crate::mcp_error_taint::guarded(async {
+        let rt = stub_mcp_with_tools(std::iter::empty::<String>()).await;
+        let (state, _full) = ready_state(rt.catalog.clone()).await;
+        let (status, body) = get(state.clone(), "/ready?strict=true", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let variants = body["mcp_variants"].as_array().expect("mcp_variants");
+        assert_eq!(variants.len(), 2, "{body}");
+        let rt_variant = variants
+            .iter()
+            .find(|v| v["falcon_hosts"] == serde_json::json!(["rt.falcon.test"]))
+            .expect("rt variant listed by host name");
+        let rt_datacenter = rt_variant["mcp"]
+            .as_array()
+            .expect("servers")
+            .iter()
+            .find(|server| server["name"] == "datacenter")
+            .expect("datacenter");
+        assert!(
+            !rt_datacenter["missing_tools"]
+                .as_array()
+                .expect("missing")
+                .is_empty(),
+            "{body}"
+        );
+        // The default variant is complete: `mcp` (the default host's view) misses nothing.
+        assert!(
+            body["mcp"]
+                .as_array()
+                .expect("mcp")
+                .iter()
+                .all(|server| server["missing_tools"]
+                    .as_array()
+                    .expect("missing")
+                    .is_empty()),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("http"), "{body}");
+        // Non-strict readiness follows the default variant, as before.
+        let (status, _) = get(state, "/ready", None).await;
+        assert_eq!(status, StatusCode::OK);
+    })
+    .await;
+}
+
+/// TC-007 / AC-007 (`/ready` half): a variant without a server (disabled for its hosts) does not
+/// require that server's granted tools.
+#[tokio::test]
+async fn env_routing_strict_ready_ignores_servers_a_variant_does_not_declare() {
+    crate::mcp_error_taint::guarded(async {
+        let empty = Arc::new(crate::tool_catalog::ToolCatalog::build(Vec::new()));
+        let (state, _full) = ready_state(empty).await;
+        let (status, body) = get(state, "/ready?strict=true", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    })
+    .await;
+}
+
+/// TC-010 / AC-010: each environment's greeting comes from its own variant's pool.
+#[tokio::test]
+async fn env_routing_greetings_come_from_the_callers_variant() {
+    crate::mcp_error_taint::guarded(async {
+        let llm = ScriptedChatCompletions::start();
+        let (state, _default, _rt) = two_variants(&llm.base_url, &TOOLS).await;
+        state
+            .greetings
+            .pool(0)
+            .expect("default pool")
+            .lock()
+            .await
+            .push("dev 的歡迎詞".into());
+        state
+            .greetings
+            .pool(1)
+            .expect("rt pool")
+            .lock()
+            .await
+            .push("rt 的歡迎詞".into());
+        let (_, default) = get(state.clone(), "/greeting", None).await;
+        assert_eq!(default["greeting"], "dev 的歡迎詞");
+        let (_, rt) = get(state, "/greeting", Some(RT_HOST)).await;
+        assert_eq!(rt["greeting"], "rt 的歡迎詞");
     })
     .await;
 }

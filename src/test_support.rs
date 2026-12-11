@@ -45,7 +45,6 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt};
-use tokio::sync::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Layer as _, SubscriberExt};
 
@@ -2043,7 +2042,7 @@ pub(crate) async fn app_state_with_hosts(hosts: FalconHosts) -> (AppState, StubM
         auth_token: Arc::new(TEST_TOKEN.to_string()),
         actor_key_pepper: Arc::new(b"test-actor-key-pepper-0123456789".to_vec()),
         falcon_hosts: Arc::new(hosts),
-        greetings: Arc::new(Mutex::new(Vec::new())),
+        greetings: Arc::new(crate::appstate::Greetings::new(1)),
         runtime: None,
         insight_grants: config.insight_grants.clone(),
         ss_chat_grants: config.ss_chat_grants.clone(),
@@ -2160,7 +2159,7 @@ pub(crate) async fn runtime_app_state_over_catalog(
         actor_key_pepper: Arc::new(b"test-actor-key-pepper-0123456789".to_vec()),
         falcon_hosts: Arc::new(FalconHosts::single(TEST_FALCON_HOST, provider)),
         ss_chat_grants: config.ss_chat_grants.clone(),
-        greetings: Arc::new(Mutex::new(Vec::new())),
+        greetings: Arc::new(crate::appstate::Greetings::new(1)),
         runtime: Some(Arc::new(AppRuntime {
             enabled: true,
             config: Arc::new(runtime_config),

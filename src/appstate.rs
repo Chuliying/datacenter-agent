@@ -352,10 +352,11 @@ pub struct AppState {
     /// host from `X-Falcon-Api-Base-Url`, defaulting to the resolved `base_url`; tests replace
     /// the providers with in-process ones without changing the router seam.
     pub falcon_hosts: Arc<FalconHosts>,
-    /// Pre-generated greeting strings populated by background tasks at boot.
+    /// Pre-generated greeting strings populated by background tasks at boot, one pool per MCP
+    /// variant (a greeting quotes its environment's data).
     ///
-    /// `GET /greeting` picks one at random.
-    pub greetings: Arc<Mutex<Vec<String>>>,
+    /// `GET /greeting` picks one at random from the caller's variant's pool.
+    pub greetings: Arc<Greetings>,
     /// Runtime wiring. Active by default (cutover). `RUNTIME_ENABLED=false` leaves only
     /// `/health`, `/ready` and `/greeting` serviceable — both prompt endpoints require the
     /// runtime and return `503` — so the flag no longer selects an alternative path.
@@ -402,6 +403,27 @@ pub struct AppRuntime {
     pub audit_sink: Arc<dyn AuditSink>,
     /// Audit failure policy.
     pub audit_failure_policy: AuditFailurePolicy,
+}
+
+/// Pre-generated greetings, one pool per MCP variant; a pool's index is the variant's index in
+/// [`CatalogRouter::variants`].
+#[derive(Debug, Default)]
+pub struct Greetings {
+    pools: Vec<Mutex<Vec<String>>>,
+}
+
+impl Greetings {
+    /// `variants` empty pools.
+    pub fn new(variants: usize) -> Self {
+        Self {
+            pools: (0..variants).map(|_| Mutex::new(Vec::new())).collect(),
+        }
+    }
+
+    /// The pool of variant `index`, if there is one.
+    pub fn pool(&self, index: usize) -> Option<&Mutex<Vec<String>>> {
+        self.pools.get(index)
+    }
 }
 
 /// The permissions provider of [`AppState::without_identity`]: no token resolves.
@@ -582,6 +604,7 @@ impl AppState {
             }
         }
 
+        let greeting_pools = catalogs.variants().len();
         Ok(Self {
             catalogs: Arc::new(catalogs),
             llm,
@@ -590,7 +613,7 @@ impl AppState {
             auth_token: Arc::new(auth_token),
             actor_key_pepper,
             falcon_hosts,
-            greetings: Arc::new(Mutex::new(Vec::new())),
+            greetings: Arc::new(Greetings::new(greeting_pools)),
             runtime,
             insight_grants: app_config.insight_grants.clone(),
             ss_chat_grants: app_config.ss_chat_grants.clone(),

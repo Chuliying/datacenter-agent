@@ -214,7 +214,21 @@ pub struct ReadyBody {
     /// Whether this answer applied the strict rule (`?strict=true`).
     pub strict: bool,
     pub checks: ReadyChecks,
-    /// Every declared MCP server, in name order.
+    /// Every declared MCP server of the default Falcon host's variant, in name order.
+    pub mcp: Vec<ReadyServer>,
+    /// Every MCP variant (a group of Falcon hosts sharing the same MCP endpoints), default host's
+    /// first. `strict` requires every one of them.
+    pub mcp_variants: Vec<ReadyVariant>,
+}
+
+/// One MCP variant in the `/ready` body. Hosts are named without scheme, so the body carries no URL.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadyVariant {
+    /// The variant's label (`all` when every host shares one).
+    pub label: String,
+    /// Its Falcon hosts, without scheme (empty when it serves every host).
+    pub falcon_hosts: Vec<String>,
+    /// Its declared MCP servers, in name order.
     pub mcp: Vec<ReadyServer>,
 }
 

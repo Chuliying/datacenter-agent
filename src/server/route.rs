@@ -805,7 +805,13 @@ mod tests {
             let provider = crate::test_support::ScriptedPermissionsProvider::documented(7, codes);
             // The fixture carries the shipped grants, so the decision is about permissions.
             let (state, _mcp) = crate::test_support::app_state_with_provider(provider).await;
-            state.greetings.lock().await.push(DATA_GREETING.to_string());
+            state
+                .greetings
+                .pool(0)
+                .expect("one variant")
+                .lock()
+                .await
+                .push(DATA_GREETING.to_string());
             let app = build_router(state);
             let mut request = Request::builder().method("GET").uri("/greeting").header(
                 "authorization",
@@ -939,7 +945,13 @@ mod tests {
             .await
             .expect("the greeting pipeline completes");
         assert_eq!(text, GREETING);
-        state.greetings.lock().await.push(text);
+        state
+            .greetings
+            .pool(0)
+            .expect("one variant")
+            .lock()
+            .await
+            .push(text);
         let response = build_router(state)
             .oneshot(
                 Request::builder()

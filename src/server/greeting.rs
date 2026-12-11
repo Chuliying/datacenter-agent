@@ -28,7 +28,7 @@
 //! the handler substitutes the neutral, figure-free greeting (see `handler::greeting`).
 
 use anyhow::{bail, Context, Result};
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 
 use super::AppState;
 use crate::agent::clock::{Clock, SystemClock};
@@ -73,8 +73,9 @@ pub async fn build_one_greeting(state: &AppState, catalog: &ToolCatalog) -> Resu
 
 /// Spawn background tasks to generate greetings.
 ///
-/// Spawn `count` background tasks that each generate one greeting and
-/// append it to `state.greetings` on success.
+/// For every MCP variant, spawn `count` background tasks that each generate one greeting from that
+/// variant's catalog and append it to the variant's pool in `state.greetings` on success — a
+/// greeting quotes data, so each environment gets its own.
 ///
 /// A task whose snapshot lacks a granted tool waits for the next snapshot (see the module docs);
 /// a build or run failure is logged and dropped. The endpoint reports 503 until at least one
@@ -84,12 +85,31 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
         warn!("spawn_greeting_tasks called with count=0; skipping");
         return;
     }
-    info!(count, "greeting.spawn");
-    for i in 0..count {
-        let s = state.clone();
+    info!(
+        count,
+        variants = state.catalogs.variants().len(),
+        "greeting.spawn"
+    );
+    for (variant, routed) in state.catalogs.variants().iter().enumerate() {
+        let label = routed.label().to_string();
+        for i in 0..count {
+            spawn_one(state.clone(), variant, label.clone(), routed.receiver(), i);
+        }
+    }
+}
+
+/// One greeting task for variant `variant` (pool index), reading `catalog_rx`.
+fn spawn_one(
+    s: AppState,
+    variant: usize,
+    label: String,
+    mut catalog_rx: crate::tool_catalog::CatalogReceiver,
+    i: usize,
+) {
+    {
+        let span = tracing::info_span!("greeting", variant = %label);
         tokio::spawn(async move {
             let grant = s.insight_grants.greeting_fetcher();
-            let mut catalog_rx = s.catalogs.default_variant().receiver();
             let mut deferred = false;
             loop {
                 // ONE snapshot per attempt: checked, then built over.
@@ -113,7 +133,10 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
                 match build_one_greeting(&s, &catalog).await {
                     Ok(text) => {
                         let total = {
-                            let mut v = s.greetings.lock().await;
+                            let Some(pool) = s.greetings.pool(variant) else {
+                                return;
+                            };
+                            let mut v = pool.lock().await;
                             v.push(text);
                             v.len()
                         };
@@ -133,6 +156,7 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
                 }
                 return;
             }
-        });
+        }
+        .instrument(span));
     }
 }

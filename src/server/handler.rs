@@ -29,7 +29,8 @@ use rand::seq::SliceRandom;
 
 use super::dto::{
     AgentRequest, GreetingResponse, IntentResolvedData, ReadyBody, ReadyChecks, ReadyQuery,
-    ReadyServer, StageData, StagePhase, StreamFrame, ToolArgsData, ToolCallData, UsageData,
+    ReadyServer, ReadyVariant, StageData, StagePhase, StreamFrame, ToolArgsData, ToolCallData,
+    UsageData,
 };
 use super::error::{fault_status, json_rejection_message, AppError};
 use super::identity::IdentityContext;
@@ -108,9 +109,77 @@ pub async fn ready(
         }
     };
 
-    let catalog = state.tool_catalog();
-    let missing = catalog.missing(&state.granted_tools());
-    let mcp: Vec<ReadyServer> = catalog
+    let granted = state.granted_tools();
+    let default_index = state.catalogs.default_index();
+    let mut mcp = Vec::new();
+    let mut any_ready = false;
+    let mut all_present = true;
+    let mut mcp_variants = Vec::new();
+    for (index, variant) in state.catalogs.variants().iter().enumerate() {
+        let catalog = variant.catalog();
+        let check = if index == default_index {
+            // The default host's variant answers for every granted tool, as before.
+            ready_servers(&catalog, granted.iter())
+        } else {
+            // Another variant answers only for the servers it declares (a server disabled for its
+            // hosts is absent, so its granted tools are not required there).
+            ready_servers(
+                &catalog,
+                granted.iter().filter(|tool| {
+                    crate::tool_catalog::split_prefixed(tool)
+                        .is_some_and(|(server, _)| catalog.server(server).is_some())
+                }),
+            )
+        };
+        all_present &= check.all_present;
+        if index == default_index {
+            any_ready = check.servers.iter().any(|server| server.state == "ready");
+            mcp.clone_from(&check.servers);
+        }
+        mcp_variants.push(ReadyVariant {
+            label: variant.label().to_string(),
+            falcon_hosts: variant
+                .hosts()
+                .iter()
+                .map(|host| crate::server::falcon::host_label(host).to_string())
+                .collect(),
+            mcp: check.servers,
+        });
+    }
+
+    let ready = api_key && base_url_reachable && any_ready && (!strict || all_present);
+    let body = ReadyBody {
+        ready,
+        strict,
+        checks: ReadyChecks {
+            api_key,
+            base_url_reachable,
+        },
+        mcp,
+        mcp_variants,
+    };
+
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    Ok((status, Json(body)))
+}
+
+/// One variant's servers for `/ready`, and whether every one is ready with no granted tool missing.
+struct ReadyCheck {
+    servers: Vec<ReadyServer>,
+    all_present: bool,
+}
+
+fn ready_servers<'a>(
+    catalog: &crate::tool_catalog::ToolCatalog,
+    granted: impl IntoIterator<Item = &'a String>,
+) -> ReadyCheck {
+    let missing = catalog.missing(granted);
+    let servers: Vec<ReadyServer> = catalog
         .servers()
         .map(|server| {
             let mut missing_tools: Vec<String> = missing
@@ -130,30 +199,14 @@ pub async fn ready(
             }
         })
         .collect();
-    let any_ready = mcp.iter().any(|server| server.state == "ready");
-    let all_present = mcp
+    let all_present = servers
         .iter()
         .all(|server| server.state == "ready" && server.missing_tools.is_empty())
         && missing.is_empty();
-
-    let ready = api_key && base_url_reachable && any_ready && (!strict || all_present);
-    let body = ReadyBody {
-        ready,
-        strict,
-        checks: ReadyChecks {
-            api_key,
-            base_url_reachable,
-        },
-        mcp,
-    };
-
-    let status = if ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-
-    Ok((status, Json(body)))
+    ReadyCheck {
+        servers,
+        all_present,
+    }
 }
 
 // ──── /greeting ───
@@ -195,28 +248,43 @@ impl GreetingScope {
 async fn resolve_greeting_scope(
     state: &AppState,
     headers: &HeaderMap,
-) -> (GreetingScope, Vec<String>) {
+) -> (GreetingScope, Vec<String>, usize) {
+    let requested_host = requested_falcon_host(headers);
     let Some(header) = headers.get(FALCON_AUTHORIZATION_HEADER) else {
+        // No token, no identity check: the named host's pool when it is allowlisted, else the
+        // default host's.
+        let pool = match state.falcon_hosts.select(requested_host) {
+            Ok((host, _)) => greeting_pool(state, host),
+            Err(_) => state.catalogs.default_index(),
+        };
         return (
             GreetingScope::Full,
             greeting_capabilities(&state.authz, None),
+            pool,
         );
     };
     let Some(token) = parse_bearer(header) else {
-        return (GreetingScope::Neutral, Vec::new());
+        return (
+            GreetingScope::Neutral,
+            Vec::new(),
+            state.catalogs.default_index(),
+        );
     };
     // Same host selection as the prompt routes: the token is only ever sent to an allowlisted
     // Falcon, and an unknown host fails closed on *content* (neutral greeting), not availability.
-    let requested_host = requested_falcon_host(headers);
-    let provider = match state.falcon_hosts.select(requested_host) {
-        Ok((_, provider)) => provider.clone(),
+    let (pool, provider) = match state.falcon_hosts.select(requested_host) {
+        Ok((host, provider)) => (greeting_pool(state, host), provider.clone()),
         Err(err) => {
             warn!(
                 kind = err.audit_kind(),
                 "greeting: Falcon host refused, serving neutral greeting"
             );
             audit_host_selection_refused(state, "/greeting".to_string(), &err).await;
-            return (GreetingScope::Neutral, Vec::new());
+            return (
+                GreetingScope::Neutral,
+                Vec::new(),
+                state.catalogs.default_index(),
+            );
         }
     };
     let permissions = match provider.permissions(token).await {
@@ -226,7 +294,11 @@ async fn resolve_greeting_scope(
                 error = %crate::mcp_client::log_detail(&format!("{err:?}")),
                 "greeting: identity unavailable, serving neutral greeting"
             );
-            return (GreetingScope::Neutral, Vec::new());
+            return (
+                GreetingScope::Neutral,
+                Vec::new(),
+                state.catalogs.default_index(),
+            );
         }
     };
     let capabilities = greeting_capabilities(&state.authz, Some(&permissions.codes));
@@ -239,7 +311,16 @@ async fn resolve_greeting_scope(
     } else {
         GreetingScope::Neutral
     };
-    (scope, capabilities)
+    (scope, capabilities, pool)
+}
+
+/// The greeting pool of `host`'s MCP variant (the default host's when the router has none for it,
+/// which assembly rules out for an allowlisted host).
+fn greeting_pool(state: &AppState, host: &str) -> usize {
+    state
+        .catalogs
+        .index_for(host)
+        .unwrap_or_else(|| state.catalogs.default_index())
 }
 
 #[instrument(skip(state, headers))]
@@ -247,7 +328,7 @@ pub async fn greeting(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<GreetingResponse>, AppError> {
-    let (scope, capabilities) = resolve_greeting_scope(&state, &headers).await;
+    let (scope, capabilities, pool) = resolve_greeting_scope(&state, &headers).await;
     if scope == GreetingScope::Neutral {
         return Ok(Json(GreetingResponse {
             greeting: NEUTRAL_GREETING.to_string(),
@@ -255,9 +336,9 @@ pub async fn greeting(
             capabilities,
         }));
     }
-    let picked = {
-        let v = state.greetings.lock().await;
-        v.choose(&mut rand::thread_rng()).cloned()
+    let picked = match state.greetings.pool(pool) {
+        Some(pool) => pool.lock().await.choose(&mut rand::thread_rng()).cloned(),
+        None => None,
     };
     match picked {
         Some(greeting) => Ok(Json(GreetingResponse {
@@ -1998,7 +2079,7 @@ mod tests {
             "x-falcon-api-base-url",
             "https://evil.example".parse().unwrap(),
         );
-        let (scope, capabilities) = resolve_greeting_scope(&state, &unlisted).await;
+        let (scope, capabilities, _) = resolve_greeting_scope(&state, &unlisted).await;
         assert_eq!(scope, GreetingScope::Neutral);
         assert!(capabilities.is_empty());
         assert_eq!(
