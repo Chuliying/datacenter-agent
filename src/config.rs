@@ -194,15 +194,52 @@ pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
 }
 
-/// One `[mcp.servers.<name>]` declaration.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// One `[mcp.servers.<name>]` declaration: either one endpoint shared by every Falcon host
+/// (`url_env`, optional `token_env`), or one entry per Falcon host (`by_falcon_host`). Exactly one
+/// of the two forms; [`crate::mcp_topology`] enforces that and every other rule.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
-    /// The environment variable holding the server's `/mcp` endpoint URL (`…_MCP_URL`).
-    pub url_env: String,
-    /// The environment variable holding its bearer token (`…_MCP_TOKEN`), if it takes one.
+    /// The environment variable holding the server's shared `/mcp` endpoint URL (`…_MCP_URL`).
+    #[serde(default)]
+    pub url_env: Option<String>,
+    /// The environment variable holding the shared endpoint's bearer token (`…_MCP_TOKEN`), if it
+    /// takes one.
     #[serde(default)]
     pub token_env: Option<String>,
+    /// `[mcp.servers.<name>.by_falcon_host]`: one endpoint per Falcon base URL (the same form
+    /// `[identity].allowed_base_urls` uses). Every allowed host must be listed; several hosts may
+    /// name the same variables.
+    #[serde(default)]
+    pub by_falcon_host: BTreeMap<String, McpEndpointConfig>,
+}
+
+impl McpServerConfig {
+    /// A declaration with one endpoint shared by every Falcon host.
+    pub fn shared(url_env: impl Into<String>, token_env: Option<String>) -> Self {
+        Self {
+            url_env: Some(url_env.into()),
+            token_env,
+            by_falcon_host: BTreeMap::new(),
+        }
+    }
+}
+
+/// One `by_falcon_host` entry: the endpoint this Falcon host's requests use, or `disabled = true`
+/// when this host has no such server (its requests that need it answer
+/// `upstream.source_unavailable` instead of reaching another host's endpoint).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpEndpointConfig {
+    /// The environment variable holding this host's endpoint URL (`…_MCP_URL`).
+    #[serde(default)]
+    pub url_env: Option<String>,
+    /// The environment variable holding this host's bearer token (`…_MCP_TOKEN`), if any.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// `true`: this host has no endpoint for this server. Excludes `url_env` and `token_env`.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 fn default_tool_call_timeout_ms() -> std::num::NonZeroU64 {

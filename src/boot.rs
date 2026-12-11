@@ -117,15 +117,7 @@ mod tests {
         config.mcp.tool_call_timeout_ms = std::num::NonZeroU64::new(timeout_ms).expect("non-zero");
         config.mcp.servers = servers
             .iter()
-            .map(|(name, url_env)| {
-                (
-                    (*name).to_string(),
-                    McpServerConfig {
-                        url_env: (*url_env).to_string(),
-                        token_env: None,
-                    },
-                )
-            })
+            .map(|(name, url_env)| ((*name).to_string(), McpServerConfig::shared(*url_env, None)))
             .collect();
         config
     }

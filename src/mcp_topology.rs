@@ -38,6 +38,23 @@
 //!
 //! Blank (empty or whitespace-only) means unset everywhere: a declared variable that is blank is
 //! "unset", and a blank MCP variable nobody uses is not an error.
+//!
+//! **Per-Falcon-host endpoints.** A server is declared either with one endpoint for every Falcon
+//! host (`url_env`, `token_env`) or with `by_falcon_host`: one entry per Falcon base URL, each a
+//! `url_env` (and optional `token_env`) or `disabled = true`. [`Topology::resolve_variants`]
+//! resolves the declarations against the Falcon allowlist into a [`VariantPlan`]: hosts whose
+//! servers reach the same endpoints share one [`Variant`]. Its extra rules:
+//!
+//! - the two forms exclude each other, and every entry has a `url_env` or is disabled;
+//! - keys are normalized like the allowlist and must be unique after it;
+//! - every allowed host is listed (there is no implicit default; several hosts may name the same
+//!   variables) — a listed host outside the allowlist is only a [`TopologyWarning`];
+//! - several hosts of one server may share a variable; two servers still may not;
+//! - only the variables of allowed hosts must be set; the others still count as used;
+//! - no allowed host is left without any server.
+//!
+//! [`Topology::resolve`] (the single-variant entry point) accepts a `by_falcon_host` table only
+//! when every entry names the same variables and none is disabled.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -191,78 +208,128 @@ pub struct Topology {
 }
 
 impl Topology {
-    /// Resolve the `[mcp.servers.*]` declarations of `config` against `env`. Pure: see the
+    /// Resolve the `[mcp.servers.*]` declarations of `config` against `env` as ONE topology —
+    /// the single-variant entry point (the eval CLI's old path, integration tests). A server
+    /// declared with `by_falcon_host` is accepted only when every entry names the same variables
+    /// and none is `disabled`, which is one topology for every Falcon host; anything else is
+    /// [`TopologyError::MultipleVariants`] (use [`Topology::resolve_variants`]). Pure: see the
     /// module docs for the rules.
     ///
     /// # Errors
     ///
-    /// The first rule broken, in this order: no server; a server name; a variable name; a shared
-    /// variable; each server's URL then token (servers in name order); an unused MCP variable
-    /// (variables in name order).
+    /// The first rule broken, in this order: no server; a server name, form or variable name; a
+    /// shared variable; a per-host declaration that is not uniform; each server's URL then token
+    /// (servers in name order); an unused MCP variable (variables in name order).
     pub fn resolve(config: &McpConfig, env: &EnvView) -> Result<Self, TopologyError> {
-        if config.servers.is_empty() {
-            return Err(TopologyError::NoServers);
+        let forms = check_forms(config)?;
+        let used = check_variables(&forms)?;
+        let mut servers = Vec::with_capacity(forms.len());
+        for (name, form) in &forms {
+            let endpoint = form.uniform(name)?;
+            servers.push(resolve_endpoint(name, endpoint, env)?);
         }
+        check_unused(env, &used)?;
+        Ok(Self { servers })
+    }
 
-        let mut declared = Vec::with_capacity(config.servers.len());
-        for (name, decl) in &config.servers {
-            let name = ServerName::parse(name)?;
-            check_variable_name(&name, VarRole::Url, &decl.url_env)?;
-            if let Some(token_env) = &decl.token_env {
-                check_variable_name(&name, VarRole::Token, token_env)?;
-            }
-            declared.push((name, decl));
-        }
+    /// Resolve the declarations into one topology per group of Falcon hosts that reach the same
+    /// endpoints. `allowed_hosts` is the resolved Falcon allowlist (normalized, default host
+    /// first); every server declared with `by_falcon_host` must list each of them. Hosts whose
+    /// servers resolve to the same `(name, url, token)` set share one [`Variant`].
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve`](Self::resolve), plus: a `by_falcon_host` that misses an allowed host
+    /// ([`TopologyError::MissingHostMapping`]), and a host that has no server left after its
+    /// `disabled` entries ([`TopologyError::EmptyVariant`]). A listed host outside the allowlist
+    /// is not an error but a [`TopologyWarning`].
+    ///
+    /// # Panics
+    ///
+    /// When `allowed_hosts` is empty: the identity layer always puts the default host first.
+    pub fn resolve_variants(
+        config: &McpConfig,
+        env: &EnvView,
+        allowed_hosts: &[String],
+    ) -> Result<VariantPlan, TopologyError> {
+        let default_host = allowed_hosts
+            .first()
+            .expect("the Falcon allowlist always holds the default host")
+            .clone();
+        let forms = check_forms(config)?;
+        let used = check_variables(&forms)?;
 
-        let mut used: BTreeMap<&str, ServerName> = BTreeMap::new();
-        for (name, decl) in &declared {
-            for variable in std::iter::once(&decl.url_env).chain(decl.token_env.as_ref()) {
-                if let Some(first) = used.insert(variable, name.clone()) {
-                    return Err(TopologyError::SharedVariable {
-                        variable: variable.clone(),
-                        first,
-                        second: name.clone(),
-                    });
-                }
-            }
-        }
-
-        let mut servers = Vec::with_capacity(declared.len());
-        for (name, decl) in declared {
-            let url = env.require(&name, VarRole::Url, &decl.url_env)?;
-            if !is_http_url(&url) {
-                return Err(TopologyError::InvalidUrl {
-                    server: name,
-                    variable: decl.url_env.clone(),
-                });
-            }
-            let token = match &decl.token_env {
-                None => None,
-                Some(token_env) => {
-                    let token = env.require(&name, VarRole::Token, token_env)?;
-                    if !is_token_charset(&token) {
-                        return Err(TopologyError::InvalidToken {
-                            server: name,
-                            variable: token_env.clone(),
+        let mut warnings = Vec::new();
+        for (name, form) in &forms {
+            if let Form::PerHost(entries) = form {
+                for host in entries.keys() {
+                    if !allowed_hosts.contains(host) {
+                        warnings.push(TopologyWarning::HostNotAllowed {
+                            server: name.clone(),
+                            host: host.clone(),
                         });
                     }
-                    Some(BearerToken(token))
                 }
-            };
-            servers.push(ServerSpec {
-                name,
-                endpoint: Endpoint(url),
-                token,
-            });
+                for host in allowed_hosts {
+                    if !entries.contains_key(host) {
+                        return Err(TopologyError::MissingHostMapping {
+                            server: name.clone(),
+                            host: host.clone(),
+                        });
+                    }
+                }
+            }
         }
 
-        if let Some(variable) = env.mcp_variables().find(|key| !used.contains_key(key)) {
-            return Err(TopologyError::UnusedVariable {
-                variable: variable.to_string(),
-            });
+        // One resolution per (server, endpoint): several hosts naming the same variables share it.
+        let mut resolved: BTreeMap<(ServerName, EndpointRef<'_>), ServerSpec> = BTreeMap::new();
+        let mut variants: Vec<(VariantKey, Vec<String>, Vec<ServerSpec>)> = Vec::new();
+        for host in allowed_hosts {
+            let mut specs = Vec::with_capacity(forms.len());
+            for (name, form) in &forms {
+                let Some(endpoint) = form.endpoint_for(host) else {
+                    continue;
+                };
+                let key = (name.clone(), endpoint);
+                let spec = match resolved.get(&key) {
+                    Some(spec) => spec.clone(),
+                    None => {
+                        let spec = resolve_endpoint(name, endpoint, env)?;
+                        resolved.insert(key, spec.clone());
+                        spec
+                    }
+                };
+                specs.push(spec);
+            }
+            if specs.is_empty() {
+                return Err(TopologyError::EmptyVariant { host: host.clone() });
+            }
+            let key = variant_key(&specs);
+            match variants.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, hosts, _)) => hosts.push(host.clone()),
+                None => variants.push((key, vec![host.clone()], specs)),
+            }
         }
+        check_unused(env, &used)?;
 
-        Ok(Self { servers })
+        let single = variants.len() == 1;
+        let variants = variants
+            .into_iter()
+            .map(|(_, hosts, servers)| Variant {
+                label: if single {
+                    "all".to_string()
+                } else {
+                    variant_label(&hosts)
+                },
+                hosts,
+                topology: Self { servers },
+            })
+            .collect();
+        Ok(VariantPlan {
+            default_host,
+            variants,
+            warnings,
+        })
     }
 
     /// The servers, in name order.
@@ -274,6 +341,330 @@ impl Topology {
     pub(crate) fn for_tests(servers: Vec<ServerSpec>) -> Self {
         Self { servers }
     }
+}
+
+/// One group of Falcon hosts that reach the same endpoints, and the topology they share.
+#[derive(Debug, Clone)]
+pub struct Variant {
+    label: String,
+    hosts: Vec<String>,
+    topology: Topology,
+}
+
+impl Variant {
+    /// A short, URL-free name for logs and `/ready`: `all` when there is one group, else the
+    /// hosts' names joined with `+`.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The normalized Falcon hosts of this group, in allowlist order.
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// The servers this group connects.
+    pub fn topology(&self) -> &Topology {
+        &self.topology
+    }
+}
+
+/// Every group of Falcon hosts with its topology, plus the config warnings found on the way.
+#[derive(Debug, Clone)]
+pub struct VariantPlan {
+    default_host: String,
+    variants: Vec<Variant>,
+    warnings: Vec<TopologyWarning>,
+}
+
+impl VariantPlan {
+    /// The default Falcon host (requests without `X-Falcon-Api-Base-Url` use its group).
+    pub fn default_host(&self) -> &str {
+        &self.default_host
+    }
+
+    /// The groups, in the allowlist order of their first host (the default host's group first).
+    pub fn variants(&self) -> &[Variant] {
+        &self.variants
+    }
+
+    /// The group the default host belongs to.
+    pub fn default_variant(&self) -> &Variant {
+        self.variants
+            .iter()
+            .find(|variant| variant.hosts.contains(&self.default_host))
+            .expect("every allowed host, the default one included, is in exactly one group")
+    }
+
+    /// Non-fatal config findings, for the boot log.
+    pub fn warnings(&self) -> &[TopologyWarning] {
+        &self.warnings
+    }
+
+    /// The default host's group alone: the eval CLI connects only it.
+    pub fn into_default_variant(self) -> Variant {
+        let default_host = self.default_host;
+        self.variants
+            .into_iter()
+            .find(|variant| variant.hosts.contains(&default_host))
+            .expect("every allowed host, the default one included, is in exactly one group")
+    }
+}
+
+/// A non-fatal finding in the declared topology. Names a server and host only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TopologyWarning {
+    /// A `by_falcon_host` entry names a host the Falcon allowlist does not contain, so no request
+    /// can ever select it.
+    #[error(
+        "config_warning: [mcp.servers.{server}.by_falcon_host] lists {host}, which is not an allowed Falcon host; the entry is never used"
+    )]
+    HostNotAllowed {
+        /// The declaring server.
+        server: ServerName,
+        /// The normalized host.
+        host: String,
+    },
+}
+
+/// Which variables a server reads for one endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EndpointRef<'a> {
+    url_env: &'a str,
+    token_env: Option<&'a str>,
+}
+
+/// One `by_falcon_host` entry, checked.
+#[derive(Debug, Clone, Copy)]
+enum HostEntry<'a> {
+    Endpoint(EndpointRef<'a>),
+    Disabled,
+}
+
+/// A declaration whose form is checked: one shared endpoint, or one entry per normalized host.
+#[derive(Debug)]
+enum Form<'a> {
+    Shared(EndpointRef<'a>),
+    PerHost(BTreeMap<String, HostEntry<'a>>),
+}
+
+impl<'a> Form<'a> {
+    /// The endpoint `host` uses, or `None` when the server is disabled for it (or, for a
+    /// per-host form, does not list it).
+    fn endpoint_for(&self, host: &str) -> Option<EndpointRef<'a>> {
+        match self {
+            Form::Shared(endpoint) => Some(*endpoint),
+            Form::PerHost(entries) => match entries.get(host) {
+                Some(HostEntry::Endpoint(endpoint)) => Some(*endpoint),
+                Some(HostEntry::Disabled) | None => None,
+            },
+        }
+    }
+
+    /// The one endpoint every host uses (the single-variant path).
+    fn uniform(&self, server: &ServerName) -> Result<EndpointRef<'a>, TopologyError> {
+        match self {
+            Form::Shared(endpoint) => Ok(*endpoint),
+            Form::PerHost(entries) => {
+                let mut endpoints = entries.values().map(|entry| match entry {
+                    HostEntry::Endpoint(endpoint) => Some(*endpoint),
+                    HostEntry::Disabled => None,
+                });
+                let first = endpoints.next().flatten();
+                match first {
+                    Some(first) if endpoints.all(|e| e == Some(first)) => Ok(first),
+                    _ => Err(TopologyError::MultipleVariants {
+                        server: server.clone(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Every variable this declaration names.
+    fn variables(&self) -> Vec<&'a str> {
+        let endpoints: Vec<EndpointRef<'a>> = match self {
+            Form::Shared(endpoint) => vec![*endpoint],
+            Form::PerHost(entries) => entries
+                .values()
+                .filter_map(|entry| match entry {
+                    HostEntry::Endpoint(endpoint) => Some(*endpoint),
+                    HostEntry::Disabled => None,
+                })
+                .collect(),
+        };
+        endpoints
+            .into_iter()
+            .flat_map(|endpoint| std::iter::once(endpoint.url_env).chain(endpoint.token_env))
+            .collect()
+    }
+}
+
+/// Parse every declaration's name and check its form and variable names, in name order.
+fn check_forms(config: &McpConfig) -> Result<Vec<(ServerName, Form<'_>)>, TopologyError> {
+    if config.servers.is_empty() {
+        return Err(TopologyError::NoServers);
+    }
+    let mut forms = Vec::with_capacity(config.servers.len());
+    for (name, decl) in &config.servers {
+        let name = ServerName::parse(name)?;
+        let form = check_form(&name, decl)?;
+        forms.push((name, form));
+    }
+    Ok(forms)
+}
+
+/// One declaration: exactly one of the shared form and `by_falcon_host`; each entry either
+/// `disabled` or with a `url_env`; host keys normalized and unique; variable names valid.
+fn check_form<'a>(
+    name: &ServerName,
+    decl: &'a crate::config::McpServerConfig,
+) -> Result<Form<'a>, TopologyError> {
+    let endpoint = |url_env: Option<&'a str>, token_env: Option<&'a str>| {
+        let url_env = url_env.ok_or_else(|| TopologyError::NoEndpoint {
+            server: name.clone(),
+        })?;
+        check_variable_name(name, VarRole::Url, url_env)?;
+        if let Some(token_env) = token_env {
+            check_variable_name(name, VarRole::Token, token_env)?;
+        }
+        Ok(EndpointRef { url_env, token_env })
+    };
+    if decl.by_falcon_host.is_empty() {
+        return endpoint(decl.url_env.as_deref(), decl.token_env.as_deref()).map(Form::Shared);
+    }
+    if decl.url_env.is_some() || decl.token_env.is_some() {
+        return Err(TopologyError::AmbiguousEndpoint {
+            server: name.clone(),
+        });
+    }
+    let mut entries = BTreeMap::new();
+    for (raw, entry) in &decl.by_falcon_host {
+        let host = crate::server::falcon::normalize_base_url(raw).map_err(|_| {
+            TopologyError::InvalidHost {
+                server: name.clone(),
+                host: raw.clone(),
+            }
+        })?;
+        let entry = if entry.disabled {
+            if entry.url_env.is_some() || entry.token_env.is_some() {
+                return Err(TopologyError::AmbiguousEndpoint {
+                    server: name.clone(),
+                });
+            }
+            HostEntry::Disabled
+        } else {
+            HostEntry::Endpoint(endpoint(
+                entry.url_env.as_deref(),
+                entry.token_env.as_deref(),
+            )?)
+        };
+        if entries.insert(host.clone(), entry).is_some() {
+            return Err(TopologyError::DuplicateHost {
+                server: name.clone(),
+                host,
+            });
+        }
+    }
+    Ok(Form::PerHost(entries))
+}
+
+/// No variable is named by two servers. Several hosts of one server may name the same variable
+/// (a variable cannot serve as both URL and token: the two roles have different suffixes).
+/// Returns every named variable.
+fn check_variables<'a>(
+    forms: &[(ServerName, Form<'a>)],
+) -> Result<BTreeMap<&'a str, ServerName>, TopologyError> {
+    let mut used: BTreeMap<&'a str, ServerName> = BTreeMap::new();
+    for (name, form) in forms {
+        for variable in form.variables() {
+            match used.get(variable) {
+                None => {
+                    used.insert(variable, name.clone());
+                }
+                Some(first) if first == name => {}
+                Some(first) => {
+                    return Err(TopologyError::SharedVariable {
+                        variable: variable.to_string(),
+                        first: first.clone(),
+                        second: name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Read one endpoint's variables from `env` and check their values.
+fn resolve_endpoint(
+    name: &ServerName,
+    endpoint: EndpointRef<'_>,
+    env: &EnvView,
+) -> Result<ServerSpec, TopologyError> {
+    let url = env.require(name, VarRole::Url, endpoint.url_env)?;
+    if !is_http_url(&url) {
+        return Err(TopologyError::InvalidUrl {
+            server: name.clone(),
+            variable: endpoint.url_env.to_string(),
+        });
+    }
+    let token = match endpoint.token_env {
+        None => None,
+        Some(token_env) => {
+            let token = env.require(name, VarRole::Token, token_env)?;
+            if !is_token_charset(&token) {
+                return Err(TopologyError::InvalidToken {
+                    server: name.clone(),
+                    variable: token_env.to_string(),
+                });
+            }
+            Some(BearerToken(token))
+        }
+    };
+    Ok(ServerSpec {
+        name: name.clone(),
+        endpoint: Endpoint(url),
+        token,
+    })
+}
+
+/// Every non-blank MCP variable in `env` is named by some declaration.
+fn check_unused(env: &EnvView, used: &BTreeMap<&str, ServerName>) -> Result<(), TopologyError> {
+    if let Some(variable) = env.mcp_variables().find(|key| !used.contains_key(key)) {
+        return Err(TopologyError::UnusedVariable {
+            variable: variable.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// What makes two hosts one group: the same servers at the same URLs with the same tokens.
+type VariantKey = Vec<(String, String, Option<String>)>;
+
+fn variant_key(specs: &[ServerSpec]) -> VariantKey {
+    specs
+        .iter()
+        .map(|spec| {
+            (
+                spec.name.as_str().to_string(),
+                spec.endpoint.0.clone(),
+                spec.token.as_ref().map(|token| token.0.clone()),
+            )
+        })
+        .collect()
+}
+
+/// `dev.hdre-eomc.com+stage.hdre-eomc.com`: the hosts without scheme, joined.
+fn variant_label(hosts: &[String]) -> String {
+    hosts
+        .iter()
+        .map(|host| {
+            host.split_once("://")
+                .map_or(host.as_str(), |(_, rest)| rest)
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// `token` is printable ASCII without `"` and `\` (no space, control or non-ASCII character).
@@ -533,6 +924,71 @@ pub enum TopologyError {
         /// The variable.
         variable: String,
     },
+    /// A declaration has both the shared form (`url_env`/`token_env`) and `by_falcon_host`, or a
+    /// `by_falcon_host` entry is `disabled` and still names a variable.
+    #[error(
+        "config_error: [mcp.servers.{server}] mixes forms — declare either url_env (and token_env) for every Falcon host, or by_falcon_host, not both; a by_falcon_host entry is either `disabled = true` or has a url_env"
+    )]
+    AmbiguousEndpoint {
+        /// The declaring server.
+        server: ServerName,
+    },
+    /// A declaration (or one of its `by_falcon_host` entries) has no `url_env` and is not
+    /// `disabled`.
+    #[error(
+        "config_error: [mcp.servers.{server}] has no endpoint — give it a url_env, or a by_falcon_host table whose entries each have a url_env or `disabled = true`"
+    )]
+    NoEndpoint {
+        /// The declaring server.
+        server: ServerName,
+    },
+    /// A `by_falcon_host` key is not a valid Falcon base URL.
+    #[error(
+        "config_error: [mcp.servers.{server}.by_falcon_host] key {host:?} is not a Falcon base URL (scheme and host, no path query or credentials)"
+    )]
+    InvalidHost {
+        /// The declaring server.
+        server: ServerName,
+        /// The key as written.
+        host: String,
+    },
+    /// Two `by_falcon_host` keys normalize to the same host.
+    #[error(
+        "config_error: [mcp.servers.{server}.by_falcon_host] lists {host} twice (after normalizing case and the trailing slash)"
+    )]
+    DuplicateHost {
+        /// The declaring server.
+        server: ServerName,
+        /// The normalized host.
+        host: String,
+    },
+    /// A `by_falcon_host` table misses an allowed Falcon host: there is no implicit default.
+    #[error(
+        "config_error: [mcp.servers.{server}.by_falcon_host] has no entry for the allowed Falcon host {host} — add one (it may name the same variables as another host, or be `disabled = true`)"
+    )]
+    MissingHostMapping {
+        /// The declaring server.
+        server: ServerName,
+        /// The normalized host.
+        host: String,
+    },
+    /// After `disabled` entries, an allowed host has no MCP server at all.
+    #[error(
+        "config_error: the Falcon host {host} has no MCP server left (every by_falcon_host entry for it is disabled)"
+    )]
+    EmptyVariant {
+        /// The normalized host.
+        host: String,
+    },
+    /// The single-variant entry point met a `by_falcon_host` table whose entries differ (or one
+    /// is `disabled`).
+    #[error(
+        "config_error: [mcp.servers.{server}.by_falcon_host] gives Falcon hosts different endpoints; this entry point connects one topology — the server binary resolves per-host variants"
+    )]
+    MultipleVariants {
+        /// The declaring server.
+        server: ServerName,
+    },
 }
 
 #[cfg(test)]
@@ -551,10 +1007,7 @@ mod tests {
                 .map(|(name, url_env, token_env)| {
                     (
                         (*name).to_string(),
-                        McpServerConfig {
-                            url_env: (*url_env).to_string(),
-                            token_env: token_env.map(str::to_string),
-                        },
+                        McpServerConfig::shared(*url_env, token_env.map(str::to_string)),
                     )
                 })
                 .collect(),
@@ -1161,5 +1614,356 @@ mod tests {
             view.require(&server, VarRole::Url, &key).expect("set"),
             value.trim()
         );
+    }
+
+    // ──── per-Falcon-host variants ───
+
+    const DEV: &str = "https://dev.example";
+    const RT: &str = "https://rt.example";
+    const PROD: &str = "https://prod.example";
+    const RT_ENG_URL: &str = "https://gw.example/mcp/starcharger/rt";
+
+    fn hosts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|h| (*h).to_string()).collect()
+    }
+
+    fn entry(url_env: &str, token_env: Option<&str>) -> crate::config::McpEndpointConfig {
+        crate::config::McpEndpointConfig {
+            url_env: Some(url_env.to_string()),
+            token_env: token_env.map(str::to_string),
+            disabled: false,
+        }
+    }
+
+    fn disabled() -> crate::config::McpEndpointConfig {
+        crate::config::McpEndpointConfig {
+            disabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn per_host(entries: &[(&str, crate::config::McpEndpointConfig)]) -> McpServerConfig {
+        McpServerConfig {
+            by_falcon_host: entries
+                .iter()
+                .map(|(host, e)| ((*host).to_string(), e.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `datacenter` shared, `eng` per host: dev+prod on ENG_MCP_URL, rt on its own URL.
+    fn split_config() -> McpConfig {
+        let mut config = config(&[("datacenter", "DATACENTER_MCP_URL", None)]);
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[
+                (DEV, entry("ENG_MCP_URL", Some("ENG_MCP_TOKEN"))),
+                (RT, entry("ENG_RT_MCP_URL", None)),
+                (PROD, entry("ENG_MCP_URL", Some("ENG_MCP_TOKEN"))),
+            ]),
+        );
+        config
+    }
+
+    fn split_env() -> Vec<(&'static str, &'static str)> {
+        let mut env = full_env();
+        env.push(("ENG_RT_MCP_URL", RT_ENG_URL));
+        env
+    }
+
+    fn variants(
+        config: &McpConfig,
+        env: &[(&str, &str)],
+        allowed: &[&str],
+    ) -> Result<VariantPlan, TopologyError> {
+        Topology::resolve_variants(
+            config,
+            &EnvView::from_pairs(env.iter().copied()),
+            &hosts(allowed),
+        )
+    }
+
+    fn eng_url(variant: &Variant) -> Option<&str> {
+        variant
+            .topology()
+            .servers()
+            .iter()
+            .find(|s| s.name().as_str() == "eng")
+            .map(|s| s.endpoint().expose_url())
+    }
+
+    /// TC-B04: hosts that reach the same endpoints share one group; the default host's group
+    /// comes first.
+    #[test]
+    fn hosts_with_the_same_endpoints_share_one_variant() {
+        let plan = variants(&split_config(), &split_env(), &[DEV, RT, PROD]).expect("valid");
+        assert_eq!(plan.variants().len(), 2);
+        let first = &plan.variants()[0];
+        assert_eq!(first.hosts(), &hosts(&[DEV, PROD])[..]);
+        assert_eq!(eng_url(first), Some(ENG_URL));
+        let rt = &plan.variants()[1];
+        assert_eq!(rt.hosts(), &hosts(&[RT])[..]);
+        assert_eq!(eng_url(rt), Some(RT_ENG_URL));
+        assert_eq!(rt.label(), "rt.example");
+        assert_eq!(plan.default_variant().hosts()[0], DEV);
+        assert!(plan.warnings().is_empty());
+    }
+
+    /// TC-003 / AC-003 / ERR-001: no implicit default — a missing allowed host stops the boot.
+    #[test]
+    fn a_by_falcon_host_table_missing_an_allowed_host_is_rejected() {
+        let mut config = split_config();
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[(DEV, entry("ENG_MCP_URL", Some("ENG_MCP_TOKEN")))]),
+        );
+        let err = variants(&config, &full_env(), &[DEV, RT]).expect_err("rt is not mapped");
+        assert_eq!(
+            err,
+            TopologyError::MissingHostMapping {
+                server: ServerName::parse("eng").expect("name"),
+                host: RT.into(),
+            }
+        );
+        // TC-ERR01: names the server and host only, never a value.
+        let text = err.to_string();
+        assert!(text.contains("eng") && text.contains(RT));
+        assert!(!text.contains(ENG_URL) && !text.contains(ENG_TOKEN));
+    }
+
+    /// TC-008 / AC-008 / ERR-002: an allowlist narrowed by the environment keeps only its hosts;
+    /// a listed host outside it is a warning, not an error.
+    #[test]
+    fn a_listed_host_outside_the_allowlist_is_only_a_warning() {
+        let plan = variants(&split_config(), &split_env(), &[DEV, RT]).expect("valid");
+        let covered: Vec<&String> = plan.variants().iter().flat_map(|v| v.hosts()).collect();
+        assert_eq!(covered, vec![DEV, RT]);
+        assert_eq!(
+            plan.warnings(),
+            &[TopologyWarning::HostNotAllowed {
+                server: ServerName::parse("eng").expect("name"),
+                host: PROD.into(),
+            }]
+        );
+    }
+
+    /// A host's own endpoint variable may stay unset when that host is not allowed.
+    #[test]
+    fn variables_of_hosts_outside_the_allowlist_are_not_required() {
+        let plan = variants(&split_config(), &full_env(), &[DEV, PROD]).expect("rt not allowed");
+        assert_eq!(plan.variants().len(), 1);
+    }
+
+    /// TC-ERR04 / ERR-004: the two forms exclude each other, and every entry has an endpoint or is
+    /// disabled.
+    #[test]
+    fn ambiguous_or_missing_endpoints_are_rejected() {
+        let name = || ServerName::parse("eng").expect("name");
+        let mut both = per_host(&[(DEV, entry("ENG_MCP_URL", None))]);
+        both.url_env = Some("ENG_MCP_URL".into());
+        let mut config = two_servers();
+        config.servers.insert("eng".into(), both);
+        assert_eq!(
+            variants(&config, &full_env(), &[DEV]).expect_err("both forms"),
+            TopologyError::AmbiguousEndpoint { server: name() }
+        );
+
+        config
+            .servers
+            .insert("eng".into(), McpServerConfig::default());
+        assert_eq!(
+            variants(&config, &full_env(), &[DEV]).expect_err("no form"),
+            TopologyError::NoEndpoint { server: name() }
+        );
+
+        let mut disabled_with_url = disabled();
+        disabled_with_url.url_env = Some("ENG_MCP_URL".into());
+        config
+            .servers
+            .insert("eng".into(), per_host(&[(DEV, disabled_with_url)]));
+        assert_eq!(
+            variants(&config, &full_env(), &[DEV]).expect_err("disabled and url"),
+            TopologyError::AmbiguousEndpoint { server: name() }
+        );
+
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[(DEV, crate::config::McpEndpointConfig::default())]),
+        );
+        assert_eq!(
+            variants(&config, &full_env(), &[DEV]).expect_err("entry without url"),
+            TopologyError::NoEndpoint { server: name() }
+        );
+    }
+
+    /// TC-B01: two keys that normalize to the same host.
+    #[test]
+    fn keys_that_normalize_to_the_same_host_are_rejected() {
+        let mut config = two_servers();
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[
+                ("https://RT.example/", entry("ENG_MCP_URL", None)),
+                (RT, entry("ENG_MCP_URL", None)),
+            ]),
+        );
+        assert_eq!(
+            variants(&config, &full_env(), &[RT]).expect_err("duplicate"),
+            TopologyError::DuplicateHost {
+                server: ServerName::parse("eng").expect("name"),
+                host: RT.into(),
+            }
+        );
+    }
+
+    /// A key that is not a base URL.
+    #[test]
+    fn a_key_that_is_not_a_base_url_is_rejected() {
+        let mut config = two_servers();
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[("rt", entry("ENG_MCP_URL", None))]),
+        );
+        assert!(matches!(
+            variants(&config, &full_env(), &[RT]),
+            Err(TopologyError::InvalidHost { .. })
+        ));
+    }
+
+    /// TC-B02: one variable as a URL for one host and a token for another cannot pass the
+    /// variable-name rule (the roles have different suffixes).
+    #[test]
+    fn a_variable_used_as_url_and_token_by_one_server_is_rejected() {
+        let mut config = config(&[("datacenter", "DATACENTER_MCP_URL", None)]);
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[
+                (DEV, entry("ENG_MCP_URL", None)),
+                (RT, entry("ENG_RT_MCP_URL", Some("ENG_MCP_URL"))),
+            ]),
+        );
+        assert!(matches!(
+            variants(&config, &split_env(), &[DEV, RT]),
+            Err(TopologyError::InvalidVariableName {
+                role: VarRole::Token,
+                ..
+            })
+        ));
+    }
+
+    /// Two servers still may not share a variable through their per-host entries.
+    #[test]
+    fn two_servers_sharing_a_variable_through_by_falcon_host_is_rejected() {
+        let mut config = config(&[("datacenter", "DATACENTER_MCP_URL", None)]);
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[(DEV, entry("DATACENTER_MCP_URL", None))]),
+        );
+        assert!(matches!(
+            variants(&config, &full_env(), &[DEV]),
+            Err(TopologyError::SharedVariable { .. })
+        ));
+    }
+
+    /// TC-B03: a host whose every server is disabled.
+    #[test]
+    fn a_host_with_no_server_left_is_rejected() {
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[(DEV, entry("ENG_MCP_URL", None)), (RT, disabled())]),
+        );
+        assert_eq!(
+            variants(&config, &[("ENG_MCP_URL", ENG_URL)], &[DEV, RT]).expect_err("empty"),
+            TopologyError::EmptyVariant { host: RT.into() }
+        );
+    }
+
+    /// A disabled entry leaves that host's group without the server.
+    #[test]
+    fn a_disabled_host_gets_a_variant_without_that_server() {
+        let mut config = split_config();
+        config.servers.insert(
+            "eng".into(),
+            per_host(&[
+                (DEV, entry("ENG_MCP_URL", Some("ENG_MCP_TOKEN"))),
+                (RT, disabled()),
+            ]),
+        );
+        let plan = variants(&config, &full_env(), &[DEV, RT]).expect("valid");
+        let rt = plan
+            .variants()
+            .iter()
+            .find(|v| v.hosts().contains(&RT.to_string()))
+            .expect("rt group");
+        assert_eq!(eng_url(rt), None);
+        assert_eq!(rt.topology().servers().len(), 1, "datacenter only");
+    }
+
+    /// The unused-variable rule still holds with variants.
+    #[test]
+    fn an_unused_mcp_variable_still_stops_variants() {
+        let env = {
+            let mut env = split_env();
+            env.push(("STRAY_MCP_URL", "http://x"));
+            env
+        };
+        assert_eq!(
+            variants(&split_config(), &env, &[DEV, RT, PROD]).expect_err("stray"),
+            TopologyError::UnusedVariable {
+                variable: "STRAY_MCP_URL".into()
+            }
+        );
+    }
+
+    /// TC-011 / AC-011: the single-variant entry point accepts a uniform table and rejects one that
+    /// differs or disables a host.
+    #[test]
+    fn single_variant_resolve_accepts_only_a_uniform_by_falcon_host_table() {
+        let mut uniform = config(&[]);
+        uniform.servers.insert(
+            "datacenter".into(),
+            per_host(&[
+                (DEV, entry("DATACENTER_MCP_URL", None)),
+                (RT, entry("DATACENTER_MCP_URL", None)),
+            ]),
+        );
+        let topology = resolve(&uniform, &[("DATACENTER_MCP_URL", DC_URL)]).expect("uniform");
+        assert_eq!(topology.servers().len(), 1);
+        assert_eq!(topology.servers()[0].endpoint().expose_url(), DC_URL);
+
+        assert!(matches!(
+            resolve(&split_config(), &split_env()),
+            Err(TopologyError::MultipleVariants { .. })
+        ));
+
+        let mut with_disabled = config(&[("datacenter", "DATACENTER_MCP_URL", None)]);
+        with_disabled.servers.insert(
+            "eng".into(),
+            per_host(&[(DEV, entry("ENG_MCP_URL", None)), (RT, disabled())]),
+        );
+        assert!(matches!(
+            resolve(&with_disabled, &full_env()),
+            Err(TopologyError::MultipleVariants { .. })
+        ));
+    }
+
+    /// TC-005 / AC-005: the shipped config is one variant for the shipped allowlist.
+    #[test]
+    fn shipped_config_resolves_to_one_variant() {
+        let config = crate::config::AppConfig::load("config/config.toml").expect("shipped config");
+        let identity = config.identity.as_ref().expect("[identity]");
+        let mut allowed = vec!["http://127.0.0.1:8787".to_string()];
+        allowed.extend(identity.allowed_base_urls.iter().cloned());
+        let plan = Topology::resolve_variants(
+            &config.mcp,
+            &EnvView::from_pairs([("DATACENTER_MCP_URL", DC_URL)]),
+            &allowed,
+        )
+        .expect("shipped config resolves");
+        assert_eq!(plan.variants().len(), 1);
+        assert_eq!(plan.variants()[0].label(), "all");
+        assert!(plan.warnings().is_empty());
     }
 }
