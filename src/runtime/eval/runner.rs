@@ -255,7 +255,9 @@ pub(crate) async fn run_response_live_with(
     // report would not name. A config whose Falcon hosts map to different MCP endpoints measures
     // the default host's variant only (`FALCON_API_BASE_URL` picks it).
     let mcp = match start_mcp_all_ready(app_config, env).await {
-        Err(BootError::Topology(crate::mcp_topology::TopologyError::MultipleVariants { .. })) => {
+        Err(BootError::Topology(crate::mcp_topology::TopologyError::MultipleVariants {
+            ..
+        })) => {
             let identity = crate::appstate::resolve_identity(app_config)
                 .map_err(|err| RuntimeError::Config(format!("{err:#}")))?;
             start_mcp_default_variant(app_config, env, &identity.allowed_base_urls).await
@@ -263,9 +265,9 @@ pub(crate) async fn run_response_live_with(
         other => other,
     }
     .map_err(|err| match err {
-            BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
-            config => RuntimeError::Config(config.to_string()),
-        })?;
+        BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
+        config => RuntimeError::Config(config.to_string()),
+    })?;
     let catalog_rx = mcp.fleet.subscribe();
     let fleet = mcp.fleet;
     let result = async {
