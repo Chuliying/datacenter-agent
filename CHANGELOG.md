@@ -89,6 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MCP endpoints per Falcon environment.** A server may declare
+  `[mcp.servers.<name>.by_falcon_host]` instead of `url_env`: one endpoint (or `disabled = true`)
+  per allowed Falcon host. Hosts with identical resolved endpoints share one MCP fleet (a
+  "variant"); a request uses the variant of the Falcon host its identity was verified against and
+  never falls back to another environment's. Boot fails when an allowed host has no mapping.
+  `/ready` adds `mcp_variants` (the existing `mcp` field stays the default host's variant;
+  `strict` requires every variant); greetings are generated per variant; pipeline logs and audit
+  records carry `falcon_host` (host only, no scheme). The shipped config maps every environment to
+  `DATACENTER_MCP_URL`, so behavior is unchanged until an environment gets its own variable.
+
 - **Per-request Falcon environment selection (`X-Falcon-Api-Base-Url`).** One runtime now serves
   the dev / stage / prod front-ends at once: the BFF names the Falcon that issued the forwarded
   token by sending its own `API_BASE_URL`, and the identity layer verifies the token against that

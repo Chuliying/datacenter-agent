@@ -398,17 +398,40 @@ tool_call_timeout_ms = 60000
 # /mcp endpoint (must end in _MCP_URL); the optional token_env names the one holding a bearer
 # token sent as `Authorization: Bearer …` to that server only (must end in _MCP_TOKEN).
 # A declared variable must be set; any non-blank *_MCP_URL / *_MCP_TOKEN variable that no
-# table declares stops the boot. An environment without one of the servers uses its own
-# config file (`--config`), not a missing variable. A tool of server <name> is offered to the
-# model as `<name>__<tool>`, which is the name every grant above uses.
-[mcp.servers.datacenter]
-url_env = "DATACENTER_MCP_URL"
+# table declares stops the boot. A tool of server <name> is offered to the model as
+# `<name>__<tool>`, which is the name every grant above uses.
+#
+# Per Falcon environment: instead of one url_env, a server may give each Falcon host its own
+# endpoint under [mcp.servers.<name>.by_falcon_host] — key = the Falcon host exactly as in
+# [identity].allowed_base_urls, value = { url_env = "…", token_env = "…" } or
+# { disabled = true } (that environment has no such server). A request is served by the MCP
+# endpoints of the Falcon host its identity was verified against; it never falls back to
+# another environment's. Rules:
+#   * a server uses url_env OR by_falcon_host, never both;
+#   * by_falcon_host must list every allowed host, the default (FALCON_API_BASE_URL) included —
+#     a missing host stops the boot; a listed host that is not allowed only logs a warning;
+#   * hosts whose resolved endpoints are identical share one connection set ("variant").
+# `/ready` lists the variants under `mcp_variants`; `/ready?strict=true` requires all of them.
+#
+# Every environment points at the same variable for now (one variant, same behavior as a plain
+# url_env). Point an environment elsewhere by giving it its own variable, e.g.
+#   "https://rt.hdre-eomc.com" = { url_env = "DATACENTER_RT_MCP_URL" }
+[mcp.servers.datacenter.by_falcon_host]
+"https://dev.hdre-eomc.com"   = { url_env = "DATACENTER_MCP_URL" }   # dev
+"https://stage.hdre-eomc.com" = { url_env = "DATACENTER_MCP_URL" }   # stage
+"https://rt.hdre-eomc.com"    = { url_env = "DATACENTER_MCP_URL" }   # rt
+"https://hdre-eomc.com"       = { url_env = "DATACENTER_MCP_URL" }   # production
+"http://127.0.0.1:8787"       = { url_env = "DATACENTER_MCP_URL" }   # local Falcon stub (not allowed in deployments: warning only)
 
 # Opt-in staging/pilot configuration. Leave this commented in deployments without
 # the engineering MCP. Add token_env only when the endpoint uses a bearer token.
-# [mcp.servers.starcharger_eng]
-# url_env = "STARCHARGER_ENGINEERING_MCP_URL"
-# token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN"
+# [mcp.servers.starcharger_eng.by_falcon_host]
+# "https://dev.hdre-eomc.com"   = { url_env = "STARCHARGER_ENGINEERING_MCP_URL", token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN" }
+# "https://stage.hdre-eomc.com" = { url_env = "STARCHARGER_ENGINEERING_MCP_URL", token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN" }
+# "https://rt.hdre-eomc.com"    = { url_env = "STARCHARGER_ENGINEERING_MCP_URL", token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN" }
+# "https://hdre-eomc.com"       = { url_env = "STARCHARGER_ENGINEERING_MCP_URL", token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN" }
+# "http://127.0.0.1:8787"       = { url_env = "STARCHARGER_ENGINEERING_MCP_URL", token_env = "STARCHARGER_ENGINEERING_MCP_TOKEN" }
+# An environment without the engineering pilot: "https://hdre-eomc.com" = { disabled = true }
 
 
 # ──── Runtime capability pack section ───

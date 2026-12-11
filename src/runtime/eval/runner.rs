@@ -7,7 +7,7 @@ use std::time::Instant;
 use axum::response::IntoResponse;
 
 use crate::appstate::{AppState, LlmDefaults, PromptBank};
-use crate::boot::{start_mcp_all_ready, BootError};
+use crate::boot::{start_mcp_all_ready, start_mcp_default_variant, BootError};
 use crate::config::AppConfig;
 use crate::fault::{seal, FaultCode};
 use crate::mcp_topology::EnvView;
@@ -252,10 +252,17 @@ pub(crate) async fn run_response_live_with(
     let prompts = PromptBank::from_app_config(app_config)
         .map_err(|err| RuntimeError::Config(err.to_string()))?;
     // All-or-nothing: a live measurement over a partial fleet would fail cases for a reason the
-    // report would not name.
-    let mcp = start_mcp_all_ready(app_config, env)
-        .await
-        .map_err(|err| match err {
+    // report would not name. A config whose Falcon hosts map to different MCP endpoints measures
+    // the default host's variant only (`FALCON_API_BASE_URL` picks it).
+    let mcp = match start_mcp_all_ready(app_config, env).await {
+        Err(BootError::Topology(crate::mcp_topology::TopologyError::MultipleVariants { .. })) => {
+            let identity = crate::appstate::resolve_identity(app_config)
+                .map_err(|err| RuntimeError::Config(format!("{err:#}")))?;
+            start_mcp_default_variant(app_config, env, &identity.allowed_base_urls).await
+        }
+        other => other,
+    }
+    .map_err(|err| match err {
             BootError::Fleet(err) => sealed_upstream(&format!("live eval: start MCP: {err}")),
             config => RuntimeError::Config(config.to_string()),
         })?;

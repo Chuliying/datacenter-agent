@@ -2,7 +2,7 @@
 
 > ← 回 [模組總覽](./index.md) ｜ [專案主體](../index.md)
 >
-> **Source**：[`src/mcp_client.rs`](../../../src/mcp_client.rs)（單一 session 的 rmcp client）、[`src/mcp_topology.rs`](../../../src/mcp_topology.rs)（宣告與環境變數）、[`src/mcp_fleet.rs`](../../../src/mcp_fleet.rs)（supervisor）、[`src/tool_catalog.rs`](../../../src/tool_catalog.rs)（工具目錄與 grant 檢查）、[`src/boot.rs`](../../../src/boot.rs)（開機順序）、[`src/logging.rs`](../../../src/logging.rs)
+> **Source**：[`src/mcp_client.rs`](../../../src/mcp_client.rs)（單一 session 的 rmcp client）、[`src/mcp_topology.rs`](../../../src/mcp_topology.rs)（宣告與環境變數）、[`src/mcp_fleet.rs`](../../../src/mcp_fleet.rs)（supervisor）、[`src/catalog_router.rs`](../../../src/catalog_router.rs)（依 Falcon host 選組）、[`src/tool_catalog.rs`](../../../src/tool_catalog.rs)（工具目錄與 grant 檢查）、[`src/boot.rs`](../../../src/boot.rs)（開機順序）、[`src/logging.rs`](../../../src/logging.rs)
 
 ## 職責
 本頁涵蓋 MCP 的整條路：設定宣告哪些 server（`mcp_topology`），每台一個 supervisor 維持連線與工具清單（`mcp_fleet`），
@@ -50,16 +50,53 @@ token_env = "DATACENTER_MCP_TOKEN" # 選填：放 bearer token 的環境變數�
   eval CLI 要每台都 ready；有一台失敗就立刻結束（沒有失敗則在期限結束），再關掉已開的 session（每個也以同一時限為界），最壞約 2 × `tool_call_timeout_ms`。
 - `RUST_LOG` 見下方「log」。
 
+## 依 Falcon 環境分組
+
+一台 server 可以不寫 `url_env`，改成每個 Falcon host 各寫一個端點：
+
+```toml
+[mcp.servers.datacenter.by_falcon_host]
+"https://dev.hdre-eomc.com"   = { url_env = "DATACENTER_DEV_MCP_URL" }
+"https://stage.hdre-eomc.com" = { url_env = "DATACENTER_DEV_MCP_URL" }
+"https://rt.hdre-eomc.com"    = { url_env = "DATACENTER_MCP_URL" }
+"https://hdre-eomc.com"       = { url_env = "DATACENTER_MCP_URL", token_env = "DATACENTER_MCP_TOKEN" }
+
+[mcp.servers.starcharger_eng.by_falcon_host]
+"https://dev.hdre-eomc.com"   = { url_env = "STARCHARGER_ENGINEERING_MCP_URL" }
+"https://stage.hdre-eomc.com" = { url_env = "STARCHARGER_ENGINEERING_MCP_URL" }
+"https://rt.hdre-eomc.com"    = { disabled = true }   # 這個環境沒有這台 server
+"https://hdre-eomc.com"       = { disabled = true }
+```
+
+- **二擇一**：同一台 server 寫了 `url_env` 又寫 `by_falcon_host`，或兩個都沒寫 → `AmbiguousEndpoint`／`NoEndpoint`，開不起來。
+  `disabled = true` 的 entry 不能再帶 `url_env`／`token_env`。
+- **要涵蓋每個允許的 host**：`by_falcon_host` 必須列出 `[identity].allowed_base_urls`（或 `FALCON_API_ALLOWED_BASE_URLS`）的每個 host，
+  預設 host（`FALCON_API_BASE_URL`）也算；少一個 → `MissingHostMapping { server, host }`，開不起來。列了但不在允許清單的 host 只記警告
+  （出貨設定的本機 stub `http://127.0.0.1:8787` 在部署時就是這種）。host 的寫法照 `normalize_base_url` 正規化，重複的 host → `DuplicateHost`。
+- **分組**：每個 host 解析後得到一組 `(server, URL, token)`；集合相同的 host 共用一組連線（一個 `McpFleet`），叫做一個 variant。
+  出貨設定所有環境都指向 `DATACENTER_MCP_URL`，只有一組，行為跟只寫 `url_env` 一樣。某個 host 所有 server 都 `disabled` → `EmptyVariant`。
+- **選組**：問答路由用身分層驗過的 Falcon host 選組（`AppState::tool_catalog_for`），一個 turn 只取一份快照。找不到組就 fail closed
+  （`server.internal`），**絕不**退回預設組；組裡沒有需要的工具 → `503 upstream.source_unavailable`。
+- **歡迎詞**：每組各自在背景產生；`/greeting` 依選到的 host 取那組的歡迎詞。
+- **觀察**：`/ready` 的 `mcp_variants` 列出每組（見 [`/ready`](../endpoints/ready.md)）；fleet 的 log 帶 `mcp_variant=<label>`，
+  問答 pipeline 的 log 與 audit record 帶 `falcon_host`（去掉 scheme 的 host，例如 `rt.hdre-eomc.com`，不寫 URL）。
+- **eval**：`boot::start_mcp_all_ready` 只接受一組；設定分成多組時，live eval 改用 `boot::start_mcp_default_variant`，只連
+  `FALCON_API_BASE_URL` 那組。
+
+測試：`mcp_topology::tests`（分組、涵蓋、二擇一、`disabled`、出貨設定只有一組）、`catalog_router::tests`、
+`boot::tests::each_variant_routes_to_its_own_upstream`、`env_routing::*`（rt 請求只打 rt 組、不退回預設組、SSE 路由、log／audit 的 host、
+`/ready`、歡迎詞）。
+
 規則與錯誤字句由 `mcp_topology::tests` 釘住（每一種 `TopologyError`、大小寫不分的未使用變數、空白即未設、userinfo URL、token 字元集、
 兩種角色的 `InvalidVariableName` 全文、`EnvView::from_process` 讀到整份行程環境）；grant 檢查由 `tool_catalog::tests`（`check_grants`）與
 `boot::tests` 釘住。
 
 ## 開機順序（boot）
 
-`boot::start_mcp`（server binary）／`boot::start_mcp_all_ready`（eval CLI live 模式），兩者同一條路：
+`boot::start_mcp_variants`（server binary，每組一個 fleet、並行啟動）／`boot::start_mcp_all_ready`（eval CLI live 模式，單組），同一條路：
 
 1. `check_grants`：上面的靜態 grant 規則。
-2. `Topology::resolve`：上面的宣告與環境變數規則。
+2. `Topology::resolve_variants`（server binary）／`Topology::resolve`（單組入口）：上面的宣告與環境變數規則，以及依 Falcon host 分組。
 3. `McpFleet::start`：每台 server 並行連線並 `tools/list`，全部共用**一個**期限（`tool_call_timeout_ms`），最壞是一台的時間，不是加總。
 
 只有 1、2 的設定錯誤會中止 server binary 的開機。上游的狀態不會：`StartMode::Degraded` 在每台的第一次嘗試都結束、或到期限時返回，

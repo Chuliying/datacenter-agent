@@ -7,6 +7,8 @@
 ## 用途
 回傳一句**預生成、具資料感知**的歡迎詞。開機時數個背景任務各跑一次**兩階段 greeting
 pipeline**（`fetcher → analyst`），把結果存進 `AppState::greetings`；本端點隨機挑一句。
+歡迎詞會引用資料，所以**每個 MCP 組各自產生一池**（見 [mcp_client · 依 Falcon 環境分組](../modules/mcp-client.md#依-falcon-環境分組)），
+本端點取選到的 Falcon host 那組。
 
 greeting 用 [sub-agent 層](../modules/agent.md)的 `build_greeting_pipeline`，
 兩份 prompt 是 `greeting_fetcher_system` / `greeting_analyst_system`。fetcher 的工具是
@@ -46,9 +48,11 @@ greeting 用 [sub-agent 層](../modules/agent.md)的 `build_greeting_pipeline`�
 只要有一類工具不在使用者權限內就整句換掉，避免使用者在歡迎詞先看到自己提問會被拒絕的數字。
 
 ## 行為註記
-- 從 `state.greetings`（`Mutex<Vec<String>>`）隨機 `choose`。
+- 選池：`X-Falcon-Api-Base-Url` 在允許清單內 → 那個 host 所屬組的池；沒帶或不在清單、且沒帶 `X-Falcon-Authorization` → 預設 host 那組；
+  帶了 token 但 host 被拒 → 中性歡迎詞（與改版前相同）。
+- 從那組的池（`Greetings::pool(index)`）隨機 `choose`。
 - 若 vector 還空（背景任務未完成）→ `AppError::ServiceUnavailable`（`503 server.unavailable`）。
-- 生成時機：開機時 `main` spawn 三個背景任務，各產生一句。開機是降級模式（有 MCP server 還沒 ready 也照樣開），
+- 生成時機：開機時 `main` 為每組 spawn 三個背景任務，各產生一句（log 帶 `variant=<label>`）。開機是降級模式（有 MCP server 還沒 ready 也照樣開），
   所以 greeting fetcher 需要的工具在當下的目錄快照裡可能還不在：這時任務**等下一份目錄快照**再試，
   不會因為開機那一刻 server 還沒好就永遠失敗。其他失敗（LLM、MCP 呼叫）記一筆 `greeting.failed` 後丟掉那一句（`error` 欄位是經 `log_detail` 遮蔽 URL、跳脫、限長的錯誤鏈）。
 - 一句 greeting 從 pipeline 到本端點的文字由 `server::route::tests::the_greeting_the_pipeline_writes_is_the_one_served` 釘住

@@ -84,7 +84,7 @@ CI（`.github/workflows/runtime.yml`）就是跑上面這幾個，PR 前全部�
 2. `[authz.permission_tools]`：哪個 Falcon 權限可以用
 3. `[authz.intent_tools]`：哪個 intent 需要它
 
-**接上新的 MCP server**：加 `[mcp.servers.<name>]`，`url_env` 指向結尾 `_MCP_URL` 的環境變數，要 token 再加結尾 `_MCP_TOKEN` 的 `token_env`。
+**接上新的 MCP server**：加 `[mcp.servers.<name>]`，`url_env` 指向結尾 `_MCP_URL` 的環境變數，要 token 再加結尾 `_MCP_TOKEN` 的 `token_env`。要依 Falcon 環境接不同端點，改寫 `[mcp.servers.<name>.by_falcon_host]`，每個允許的 host 一行（可 `disabled = true`），少一個 host 開不起來；請求依身分驗過的 host 選那組，不會退回別的環境（見 [mcp_client · 依 Falcon 環境分組](docs/reference/modules/mcp-client.md#依-falcon-環境分組)）。
 
 開機檢查：grant 寫到沒宣告的 server、宣告的環境變數沒設、設了沒人用的 `*_MCP_URL`／`*_MCP_TOKEN`，都會直接開不起來；server 有宣告但沒提供某個工具，只會寫 log。
 
