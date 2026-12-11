@@ -618,6 +618,7 @@ mod tests {
             session_id: None,
             route: "/agent".into(),
             actor_key: None,
+            falcon_host: None,
             actor: None,
         }
     }

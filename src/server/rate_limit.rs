@@ -114,6 +114,7 @@ pub async fn enforce(
         session_id: None,
         route: req.uri().path().to_string(),
         actor_key: None,
+        falcon_host: None,
         actor: None,
     };
     let event = AuditEvent::RateLimitRejected {
@@ -280,6 +281,7 @@ pub async fn enforce_actor(
         session_id: None,
         route: req.uri().path().to_string(),
         actor_key: Some(actor_key),
+        falcon_host: None,
         actor: None,
     };
     let event = AuditEvent::RateLimitRejected {

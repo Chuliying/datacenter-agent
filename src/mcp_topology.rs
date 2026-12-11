@@ -659,10 +659,7 @@ fn variant_key(specs: &[ServerSpec]) -> VariantKey {
 fn variant_label(hosts: &[String]) -> String {
     hosts
         .iter()
-        .map(|host| {
-            host.split_once("://")
-                .map_or(host.as_str(), |(_, rest)| rest)
-        })
+        .map(|host| crate::server::falcon::host_label(host))
         .collect::<Vec<_>>()
         .join("+")
 }

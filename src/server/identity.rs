@@ -318,6 +318,7 @@ async fn audit_identity_event(
         session_id: None,
         route,
         actor_key: None,
+        falcon_host: None,
         actor: None,
     };
     let falcon_host = falcon_host.map(str::to_string);

@@ -393,6 +393,15 @@ impl PermissionsProvider for FalconPermissionsClient {
 /// `/api/auth/me/permissions` to). Scheme and host come back lowercased from the URL parser; the
 /// path is case-preserved, so a path-bearing base URL must be spelled with the same case on both
 /// sides. The value must be visible ASCII (an IDNA host goes in as punycode).
+/// A normalized Falcon base URL without its scheme (`https://rt.hdre-eomc.com` →
+/// `rt.hdre-eomc.com`): how logs and audit name an environment. Audit and logs never carry a URL
+/// (see `fault_taint`), and the host alone identifies the environment.
+pub fn host_label(base_url: &str) -> &str {
+    base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+}
+
 pub fn normalize_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

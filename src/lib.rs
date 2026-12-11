@@ -36,6 +36,9 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod engineering_acceptance;
+/// Per-Falcon-host MCP routing through the real router (SEAM-001). Test-only.
+#[cfg(test)]
+mod env_routing;
 /// Taint tests for the outward error boundary (`fault`): LLM, pipeline-construction and prelude
 /// failures through the real handlers. Test-only.
 #[cfg(test)]

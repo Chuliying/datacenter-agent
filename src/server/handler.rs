@@ -750,6 +750,7 @@ async fn run_chat_stream(
         session_id: req.session_id.clone(),
         route: route.into(),
         actor_key: Some(identity.actor_key.as_str().to_string()),
+        falcon_host: Some(crate::server::falcon::host_label(&identity.falcon_host).to_string()),
         actor: None,
     };
     let input = AgentTurnInput {
@@ -765,8 +766,15 @@ async fn run_chat_stream(
     };
     let audit = AuditWriter::new(runtime.audit_sink.clone(), runtime.audit_failure_policy);
 
-    // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
-    let catalog = state.tool_catalog();
+    // ONE catalog snapshot for the whole turn, from the caller's own environment: its
+    // authorization, prompt, tool array and routing. No variant for the host → fail closed, never
+    // the default host's catalog (boot checks coverage, so only a test can reach it).
+    let Some(catalog) = state.tool_catalog_for(&identity.falcon_host) else {
+        return Err(AppError::Fault(seal(
+            FaultCode::ServerInternal,
+            &"no MCP variant for the verified Falcon host",
+        )));
+    };
     let plan = {
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
@@ -937,11 +945,20 @@ async fn run_chat_stream(
         now: SystemClock::default().now(),
     });
 
-    let run = tokio::spawn(async move {
-        orchestrator
-            .run_emitting(&pipeline_id, initial, &*sink)
-            .await
-    });
+    // The pipeline runs in its own task: carry the request's span (and the Falcon host) into it,
+    // so every log line of the turn says which environment it served.
+    let pipeline_span = tracing::info_span!(
+        "pipeline",
+        falcon_host = %audit_ctx.falcon_host.as_deref().unwrap_or("-")
+    );
+    let run = tokio::spawn(
+        async move {
+            orchestrator
+                .run_emitting(&pipeline_id, initial, &*sink)
+                .await
+        }
+        .instrument(pipeline_span),
+    );
 
     // State moved into the stream for the intent frame + post-stream side effects.
     let intent = normalized.intent.clone();
@@ -1333,6 +1350,7 @@ async fn run_chat_completions(
         session_id: agent_req.session_id.clone(),
         route: "/v1/chat/completions".into(),
         actor_key: Some(identity.actor_key.as_str().to_string()),
+        falcon_host: Some(crate::server::falcon::host_label(&identity.falcon_host).to_string()),
         actor: None,
     };
     let input = AgentTurnInput {
@@ -1348,8 +1366,15 @@ async fn run_chat_completions(
     };
     let audit = AuditWriter::new(runtime.audit_sink.clone(), runtime.audit_failure_policy);
 
-    // ONE catalog snapshot for the whole turn: its authorization, prompt, tool array and routing.
-    let catalog = state.tool_catalog();
+    // ONE catalog snapshot for the whole turn, from the caller's own environment: its
+    // authorization, prompt, tool array and routing. No variant for the host → fail closed, never
+    // the default host's catalog (boot checks coverage, so only a test can reach it).
+    let Some(catalog) = state.tool_catalog_for(&identity.falcon_host) else {
+        return openai_fault(&seal(
+            FaultCode::ServerInternal,
+            &"no MCP variant for the verified Falcon host",
+        ));
+    };
     let plan = {
         let deps = AgentTurnDeps {
             runtime_config: &runtime.config,
@@ -1607,11 +1632,20 @@ async fn openai_buffered_response(
 
     // The task owns the orchestrator + sink; when the run finishes every sink clone drops and the
     // channel closes, so the drain loop below ends naturally.
-    let run = tokio::spawn(async move {
-        orchestrator
-            .run_emitting(&pipeline_id, initial, &*sink)
-            .await
-    });
+    // The pipeline runs in its own task: carry the request's span (and the Falcon host) into it,
+    // so every log line of the turn says which environment it served.
+    let pipeline_span = tracing::info_span!(
+        "pipeline",
+        falcon_host = %audit_ctx.falcon_host.as_deref().unwrap_or("-")
+    );
+    let run = tokio::spawn(
+        async move {
+            orchestrator
+                .run_emitting(&pipeline_id, initial, &*sink)
+                .await
+        }
+        .instrument(pipeline_span),
+    );
 
     // Drain the (lossy) event channel for per-stage token usage only (D3). The answer and any
     // failure come from the awaited run result below — never from `Finished` / `Error` events,
@@ -1739,11 +1773,20 @@ async fn openai_stream_response(
 
     // The task owns the orchestrator + sink; when the run finishes every sink clone drops and the
     // channel closes, so the drain loop below ends naturally.
-    let run = tokio::spawn(async move {
-        orchestrator
-            .run_emitting(&pipeline_id, initial, &*sink)
-            .await
-    });
+    // The pipeline runs in its own task: carry the request's span (and the Falcon host) into it,
+    // so every log line of the turn says which environment it served.
+    let pipeline_span = tracing::info_span!(
+        "pipeline",
+        falcon_host = %audit_ctx.falcon_host.as_deref().unwrap_or("-")
+    );
+    let run = tokio::spawn(
+        async move {
+            orchestrator
+                .run_emitting(&pipeline_id, initial, &*sink)
+                .await
+        }
+        .instrument(pipeline_span),
+    );
 
     let sse_stream = async_stream::stream! {
         // Drain the (lossy) event channel for per-stage token usage only (D3). The answer / failure

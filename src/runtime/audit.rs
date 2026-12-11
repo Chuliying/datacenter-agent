@@ -165,6 +165,10 @@ pub struct AuditCtx {
     pub route: String,
     /// Opaque actor key, independent from network metadata in [`AuditActor`].
     pub actor_key: Option<String>,
+    /// The Falcon host that verified the caller, without scheme
+    /// ([`host_label`](crate::server::falcon::host_label)) — which environment's MCP variant the
+    /// turn used. Never a URL (audit carries none). `None` outside the identity-protected routes.
+    pub falcon_host: Option<String>,
     /// Actor metadata.
     pub actor: Option<AuditActor>,
 }
@@ -182,6 +186,9 @@ pub struct AuditRecord {
     pub seq: u64,
     /// Opaque actor key copied without hashing or joining network metadata.
     pub actor_key: Option<String>,
+    /// The Falcon host of the request's environment (left out when unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falcon_host: Option<String>,
     /// Hashed actor IP.
     pub actor_ip: Option<String>,
     /// Hashed actor user agent.
@@ -199,6 +206,7 @@ impl AuditRecord {
             route: ctx.route.clone(),
             seq,
             actor_key: ctx.actor_key.clone(),
+            falcon_host: ctx.falcon_host.clone(),
             actor_ip: ctx
                 .actor
                 .as_ref()
@@ -248,6 +256,7 @@ impl AuditSink for TracingAuditSink {
         let route = ctx.route.as_str();
         let session_id = ctx.session_id.as_deref().unwrap_or("-");
         let actor_key = ctx.actor_key.as_deref().unwrap_or("-");
+        let falcon_host = ctx.falcon_host.as_deref().unwrap_or("-");
         match event {
             AuditEvent::RequestReceived {
                 input_hash,
@@ -353,6 +362,7 @@ impl AuditSink for TracingAuditSink {
                 seq,
                 session_id,
                 actor_key,
+                falcon_host,
                 response_hash = %response_hash,
                 response_chars,
                 duration_ms,
@@ -368,6 +378,7 @@ impl AuditSink for TracingAuditSink {
                 seq,
                 session_id,
                 actor_key,
+                falcon_host,
                 error_code = error_code.as_str(),
                 duration_ms,
                 "audit.response_failed"
@@ -510,6 +521,7 @@ mod tests {
             session_id: None,
             route: "/agent/stream".into(),
             actor_key: None,
+            falcon_host: None,
             actor: None,
         };
         TracingAuditSink
@@ -548,6 +560,7 @@ mod tests {
             session_id: Some("session-1".into()),
             route: "/agent".into(),
             actor_key: Some("v1:opaque-actor".into()),
+            falcon_host: None,
             actor: Some(AuditActor {
                 ip: Some("203.0.113.9".into()),
                 user_agent: Some("Bearer secret-user-agent".into()),
