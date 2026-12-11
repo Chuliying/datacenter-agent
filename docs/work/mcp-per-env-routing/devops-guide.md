@@ -2,6 +2,8 @@
 
 更新：2026-12-11　對象：DevOps　聯絡：Agent 開發（Liying）
 
+線上版（可分享、可留言）：https://claude.ai/artifact/QkH2bPSq3bPBgtzCWZSQYU
+
 ## 一句話
 
 Agent 改成依「使用者來自哪個 Falcon 環境」去接那個環境的 MCP。程式已完成。要真的分開，需要 DevOps 開好各環境的 MCP 路由、設好環境變數。
@@ -72,9 +74,15 @@ Agent 改成依「使用者來自哪個 Falcon 環境」去接那個環境的 MC
    "https://stage.hdre-eomc.com" = { url_env = "DATACENTER_DEV_MCP_URL" }
    "https://rt.hdre-eomc.com"    = { url_env = "DATACENTER_RT_MCP_URL" }
    "https://hdre-eomc.com"       = { url_env = "DATACENTER_MCP_URL" }
+
+   [mcp.servers.starcharger_eng.by_falcon_host]
+   "https://dev.hdre-eomc.com"   = { url_env = "STARCHARGER_ENGINEERING_MCP_URL" }
+   "https://stage.hdre-eomc.com" = { url_env = "STARCHARGER_ENGINEERING_MCP_URL" }
+   "https://rt.hdre-eomc.com"    = { disabled = true }
+   "https://hdre-eomc.com"       = { disabled = true }
    ```
 
-3. DevOps 在部署環境設好對應變數（上例要三個：`DATACENTER_DEV_MCP_URL`、`DATACENTER_RT_MCP_URL`、`DATACENTER_MCP_URL`）。
+3. DevOps 在部署環境設好對應變數（上例要 `DATACENTER_DEV_MCP_URL`、`DATACENTER_RT_MCP_URL`、`DATACENTER_MCP_URL`、`STARCHARGER_ENGINEERING_MCP_URL`）。
 4. 一起部署，然後做下面的驗證。
 
 ## 驗證
