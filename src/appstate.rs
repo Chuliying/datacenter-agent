@@ -76,6 +76,22 @@ pub(crate) fn require_rate_limit_for_identity(
     Ok(())
 }
 
+/// Resolve `[identity]` against the environment once, at boot: the default Falcon host and the
+/// allowlist. The MCP variant plan ([`crate::boot::start_mcp_variants`]) and [`AppState::new`] both
+/// take this one result, so they can never disagree on which hosts exist.
+///
+/// # Errors
+///
+/// No `[identity]` section, or any error of the host resolution (unset default host, malformed
+/// entries, a set-but-blank allowlist override).
+pub fn resolve_identity(app_config: &AppConfig) -> Result<ResolvedIdentityConfig> {
+    let identity_config = app_config
+        .identity
+        .as_ref()
+        .context("config_error: [identity] section is required")?;
+    resolve_identity_config(identity_config)
+}
+
 /// Resolve the Falcon base URL: `FALCON_API_BASE_URL` env wins, else `[identity].base_url` from
 /// config, else boot fails. There is no checked-in default host (finding #1) — a forgotten
 /// override must stop the service, never silently point production tokens at the wrong Falcon.
@@ -417,19 +433,22 @@ impl AppState {
         )
     }
 
+    /// The server binary's state. `identity_config` is [`resolve_identity`]'s result, resolved
+    /// once at boot.
+    ///
+    /// # Errors
+    ///
+    /// A missing actor-key pepper, a Falcon client that cannot be built, the rate-limit rules of
+    /// the identity layer, and every boot validation of the shared assembly.
     pub fn new(
         app_config: &AppConfig,
         catalog: CatalogReceiver,
+        identity_config: ResolvedIdentityConfig,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
         auth_token: String,
     ) -> Result<Self> {
         let actor_key_pepper = crate::server::actor::load_actor_key_pepper()?;
-        let identity_config = app_config
-            .identity
-            .as_ref()
-            .context("config_error: [identity] section is required")?;
-        let identity_config = resolve_identity_config(identity_config)?;
         let falcon_hosts = Arc::new(
             FalconHosts::from_config(&identity_config)
                 .context("build Falcon permissions providers")?,

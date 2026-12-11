@@ -67,6 +67,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 use crate::config::McpConfig;
 use crate::mcp_client::{
@@ -279,6 +280,23 @@ impl McpFleet {
         mode: StartMode,
         granted: BTreeSet<String>,
     ) -> Result<Self, FleetError> {
+        Self::start_labeled(topology, config, mode, granted, "all").await
+    }
+
+    /// [`start`](Self::start) for one Falcon-host variant: every supervisor log line carries
+    /// `variant = label` (a URL-free group name, see
+    /// [`Variant::label`](crate::mcp_topology::Variant::label)).
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start).
+    pub async fn start_labeled(
+        topology: &Topology,
+        config: &McpConfig,
+        mode: StartMode,
+        granted: BTreeSet<String>,
+        label: &str,
+    ) -> Result<Self, FleetError> {
         let specs = topology.servers().to_vec();
         let entries = specs
             .iter()
@@ -292,7 +310,7 @@ impl McpFleet {
                 async move { McpClient::open(spec.endpoint(), spec.token(), &config, probe).await },
             )
         });
-        Self::start_with(entries, config, mode, granted, connect).await
+        Self::start_with(entries, config, mode, granted, connect, label).await
     }
 
     /// A fleet over in-memory stubs driven by `servers`' controls (tests; no socket, so a test
@@ -320,7 +338,7 @@ impl McpFleet {
                 crate::test_support::in_memory_client_with(&control, &config, probe).await
             })
         });
-        Self::start_with(entries, config, mode, granted, connect).await
+        Self::start_with(entries, config, mode, granted, connect, "test").await
     }
 
     /// [`start`](Self::start) over any `connect` — the seam the in-memory tests use.
@@ -330,7 +348,9 @@ impl McpFleet {
         mode: StartMode,
         granted: BTreeSet<String>,
         connect: Connect,
+        label: &str,
     ) -> Result<Self, FleetError> {
+        let span = tracing::info_span!("mcp_variant", variant = %label);
         let policy = Policy::of(config);
         let deadline = policy.call;
         let deadline_at = tokio::time::Instant::now() + deadline;
@@ -367,7 +387,7 @@ impl McpFleet {
                     policy,
                     stop: stop.subscribe(),
                 };
-                tokio::spawn(task.run())
+                tokio::spawn(task.run().instrument(span.clone()))
             })
             .collect();
         let fleet = Self {

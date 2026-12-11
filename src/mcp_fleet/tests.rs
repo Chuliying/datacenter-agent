@@ -70,6 +70,7 @@ async fn start_in_memory(stubs: &[Stub]) -> Result<McpFleet, FleetError> {
         StartMode::AllReady,
         BTreeSet::new(),
         connect,
+        "test",
     )
     .await
 }

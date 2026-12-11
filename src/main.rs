@@ -28,7 +28,9 @@ use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
 use tracing::info;
 
-use datacenter_agent::appstate::{load_global_token, AppState, LlmDefaults, PromptBank};
+use datacenter_agent::appstate::{
+    load_global_token, resolve_identity, AppState, LlmDefaults, PromptBank,
+};
 use datacenter_agent::boot::start_mcp;
 use datacenter_agent::config::AppConfig;
 use datacenter_agent::mcp_topology::{EnvView, ServerName};
@@ -118,6 +120,10 @@ async fn main() -> Result<()> {
     // Load the global authorization token used to authenticate incoming requests.
     let token = load_global_token()?;
 
+    // Resolve the Falcon default host and allowlist once: the MCP variants and the identity layer
+    // both use this result.
+    let identity = resolve_identity(&app_config)?;
+
     // ──── connect every declared MCP server and discover its tools ───
     // Only config errors stop here; a server not ready at the start deadline is served without
     // and retried by the fleet's supervisor.
@@ -136,7 +142,7 @@ async fn main() -> Result<()> {
     let catalog_rx = mcp.fleet.subscribe();
 
     // Construct the global shared application state with all dependencies.
-    let state = AppState::new(&app_config, catalog_rx, llm, prompts, token)?;
+    let state = AppState::new(&app_config, catalog_rx, identity, llm, prompts, token)?;
 
     // Spawn async background tasks to periodically run greeting sequences/checks.
     greeting::spawn_greeting_tasks(state.clone(), 3);
