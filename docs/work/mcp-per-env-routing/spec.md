@@ -1,7 +1,7 @@
 # MCP 依 Falcon 環境分流 技術規格
 
 **Story ID**: S-MCP-ENV-01
-**Spec 版本**: v1.3.0
+**Spec 版本**: v1.3.1
 **對應 PRD**: `docs/work/mcp-per-env-routing/prd.md` @ v1.2.0
 **Stage**: approved
 
@@ -19,6 +19,7 @@
 | Version | Updated at | Change | Impact | PRD version | Author |
 |---|---|---|---|---|---|
 | v1.0.0 | 2026-12-11 10:30 | 初版 | MCP 拓樸、開機、AppState、handler、`/ready` | PRD v1.0.0 | Claude（與 Liying 對話整理） |
+| v1.3.1 | 2026-12-11 16:00 | 實作時釐清：log、audit、`/ready` 的 host 一律去掉 scheme（`host_label`），因為 log／audit 不得含 URL；`/greeting` 沒帶 token 時，`X-Falcon-Api-Base-Url` 在允許清單內就用那組，否則用預設 host | handler、audit、dto | PRD v1.2.1 | Claude |
 | v1.3.0 | 2026-12-11 12:10 | 使用者核可並調整範圍：datacenter 也分環境（出貨 config 全部指向現在的變數）；歡迎詞改為每組各自產生；舊單組 API 接受「全部相同」的對照；FU-003、FU-004 定案 | config、greeting、topology、boot | PRD v1.2.0 | Claude |
 | v1.2.0 | 2026-12-11 11:50 | 審查複查修正：eval 改用新的預設組入口、舊 API 拒絕分環境 config；`tool_catalog_for` 查不到時 fail closed；空的環境組開機失敗；audit 改由 `AuditCtx` 帶 host | boot、eval、handler、audit | PRD v1.1.0 | Claude |
 | v1.1.0 | 2026-12-11 11:20 | 依獨立審查修正：單一環境組與 eval 的路由、`disabled` 對照、allowlist 覆寫、log 與 audit 帶 host、catalog 單一來源、平行關機、保留既有 boot API、變數共用與分組規則、追溯與估時 | 同上，加 audit、eval、整合測試 | PRD v1.1.0 | Claude |
@@ -263,7 +264,7 @@ eval live
 
 | Level | Scope | Command / evidence | Applicability |
 |---|---|---|---|
-| Unit | `Topology::resolve_variants`：AC-003（ERR-001）、AC-008（ERR-002）、ERR-004、重複 key、變數角色衝突、分組；`CatalogRouter` 單組／多組查表 | `cargo test --lib mcp_topology catalog_router` | required |
+| Unit | `Topology::resolve_variants`：AC-003（ERR-001）、AC-008（ERR-002）、ERR-004、重複 key、變數角色衝突、分組；`CatalogRouter` 單組／多組查表 | `cargo test --lib -- mcp_topology catalog_router` | required |
 | Integration | SEAM-001：AC-001、AC-002、AC-004（ERR-003）、AC-007（ERR-005）、AC-009；`/ready`：AC-006；歡迎詞：AC-010；單組入口：AC-011；既有全套：AC-005 | `cargo test` | required（has_api） |
 | Component | UI | N/A | N/A (has_ui=false) |
 | E2E | 完整旅程 | N/A | N/A (has_e2e=false)；上線後以 `/ready?strict=true`、log 的 `falcon_host` 與 audit 抽查 |

@@ -7,7 +7,7 @@
 | Field | Value |
 |-------|-------|
 | Story ID | S-MCP-ENV-01 |
-| Version | v1.2.0 |
+| Version | v1.2.1 |
 | Status | Ready |
 | Sprint | N/A |
 | has_ui | false |
@@ -360,8 +360,10 @@ Then 開機成功、只建立 dev 與 rt 的環境組，並對 prod 記一筆警
 ```gherkin
 Given 以 rt host 的身分送出問題，且 rt 組的工程 stub 回傳錯誤
 When 讀取這一輪的 log
-Then 工具呼叫的警告 log 帶有 falcon_host=https://rt.hdre-eomc.com
+Then 工具呼叫的警告 log 帶有 falcon_host=rt.hdre-eomc.com
 ```
+
+> v1.2.1：log 與 audit 只記 host、不含 scheme（`fault_taint`／`mcp_error_taint` 規定 log 與 audit 不得出現 URL）。
 
 ### AC-010: 歡迎詞依環境
 

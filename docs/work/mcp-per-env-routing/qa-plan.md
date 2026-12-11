@@ -24,12 +24,12 @@
 | AC-003 / ERR-001 | 漏設 host 開機失敗並指名 | TC-003 | L2 | `cargo test --lib mcp_topology` |
 | AC-004 / ERR-003 | 該組斷線回 source_unavailable，不改用別組 | TC-004 | L4 | `cargo test --lib env_routing` |
 | AC-005 | 出貨 config 只建一組、全套測試通過 | TC-005 | L4 | `cargo test`（全套）＋ `shipped_config_resolves_to_one_variant` |
-| AC-006 | strict `/ready` 回報各組、任一組不可用回 503 | TC-006 | L4 | `cargo test --lib ready_variants` |
-| AC-007 / ERR-005 | 停用環境不打別組；strict `/ready` 不因停用而 503 | TC-007 | L4 | `cargo test --lib env_routing ready_variants` |
+| AC-006 | strict `/ready` 回報各組、任一組不可用回 503 | TC-006 | L4 | `cargo test --lib env_routing_strict_ready` |
+| AC-007 / ERR-005 | 停用環境不打別組；strict `/ready` 不因停用而 503 | TC-007 | L4 | `cargo test --lib env_routing` |
 | AC-008 / ERR-002 | allowlist 覆寫：只建清單內的組，多餘 host 警告 | TC-008 | L2 | `cargo test --lib mcp_topology` |
 | AC-009 | 工具呼叫 log 帶 falcon_host | TC-009 | L4 | `cargo test --lib env_routing`（`install_tracing_capture`） |
-| AC-010 | `/greeting` 依 host 取該組歡迎詞 | TC-010 | L4 | `cargo test --lib greeting_variants` |
-| AC-011 | 單組入口接受全部相同的對照 | TC-011 | L2 | `cargo test --lib mcp_topology boot` |
+| AC-010 | `/greeting` 依 host 取該組歡迎詞 | TC-010 | L4 | `cargo test --lib env_routing_greetings` |
+| AC-011 | 單組入口接受全部相同的對照 | TC-011 | L2 | `cargo test --lib -- mcp_topology boot` |
 | ERR-004 | 宣告不明確（同時有／皆無／disabled 又有 url_env） | TC-ERR04 | L2 | `cargo test --lib mcp_topology` |
 | ERR-001 | 漏設 host 的錯誤訊息只含 server、host，不含值 | TC-ERR01 | L2 | `cargo test --lib mcp_topology` |
 
@@ -239,7 +239,7 @@ Then 錯誤 Display 只含 server、host、變數名，不含 URL 或 token 值
 
 | Level | Scope | Count | Command / Evidence |
 |-------|-------|------:|--------------------|
-| L2 Unit | topology、router | 9 | `cargo test --lib mcp_topology catalog_router` |
+| L2 Unit | topology、router | 9 | `cargo test --lib -- mcp_topology catalog_router` |
 | L3 Component | N/A | 0 | N/A |
 | L4 Integration | handler／/ready／greeting／boot | 8 | `cargo test` |
 | L5 E2E | N/A | 0 | N/A |

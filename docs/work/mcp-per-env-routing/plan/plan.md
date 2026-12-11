@@ -25,7 +25,7 @@
 
 ### T01 | config-and-topology
 
-- Status: pending
+- Status: done
 - Depends On: []
 
 #### Intent
@@ -45,9 +45,13 @@ spec S1、S2：設定欄位與 `Topology::resolve_variants`，含全部開機規
 
 - cargo test --lib mcp_topology
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo test --lib mcp_topology
+
 ### T02 | identity-once-and-fleet-label
 
-- Status: pending
+- Status: done
 - Depends On: [T01]
 
 #### Intent
@@ -64,11 +68,15 @@ spec S3、S4：身分設定在 main 解析一次；`McpFleet` 收 `label` 並掛
 
 #### Verification
 
-- cargo test --lib appstate mcp_fleet
+- cargo test --lib -- appstate mcp_fleet
+
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo test --lib -- appstate mcp_fleet
 
 ### T03 | boot-variants-and-router
 
-- Status: pending
+- Status: done
 - Depends On: [T02]
 
 #### Intent
@@ -87,9 +95,13 @@ spec S5、S6：`start_mcp_variants`、`start_mcp_default_variant`、平行啟動
 
 - cargo test
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo test
+
 ### T04 | handler-routing-log-audit
 
-- Status: pending
+- Status: done
 - Depends On: [T03]
 
 #### Intent
@@ -108,9 +120,13 @@ rt 請求只打 rt 組；log 與 audit 看得出環境。
 
 - cargo test --lib env_routing
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo test --lib env_routing
+
 ### T05 | ready-and-greeting
 
-- Status: pending
+- Status: done
 - Depends On: [T04]
 
 #### Intent
@@ -127,11 +143,15 @@ strict `/ready` 涵蓋所有組並跳過停用的 server；各環境拿到自己
 
 #### Verification
 
-- cargo test --lib ready_variants greeting_variants
+- cargo test --lib env_routing
+
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo test --lib env_routing
 
 ### T06 | eval-main-docs
 
-- Status: pending
+- Status: done
 - Depends On: [T05]
 
 #### Intent
@@ -151,9 +171,14 @@ spec S11、S12：eval 用預設組入口；main banner 與關機；出貨 config
 - cargo run --bin eval -- --pipeline-only
 - bash scripts/check-doc-links.sh
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo run --bin eval -- --pipeline-only
+- PASS | local:../implement-report.md | bash scripts/check-doc-links.sh
+
 ### T07 | full-ci
 
-- Status: pending
+- Status: done
 - Depends On: [T06]
 
 #### Intent
@@ -176,6 +201,15 @@ spec S13：CI 全套。
 - cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
 - bash scripts/check-error-format.sh
 
+#### Verification Evidence
+
+- PASS | local:../implement-report.md | cargo fmt -- --check
+- PASS | local:../implement-report.md | cargo clippy --all-targets --all-features -- -D warnings
+- PASS | local:../implement-report.md | cargo test
+- PASS | local:../implement-report.md | cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json
+- PASS | local:../implement-report.md | bash scripts/check-error-format.sh
+
 ## Change Log
 
 - 2026-12-11: Created the canonical plan from spec v1.3.0.
+- 2026-12-11: T01–T07 done（commits 83e7de9、91f8fd2、a1c9c49、ea848ee、f78a172、89b832b、0ae4589）；多個測試篩選改成 `cargo test --lib -- a b`；T05 測試名改為 `env_routing_*`。證據見 implement-report。
