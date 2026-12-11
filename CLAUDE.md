@@ -27,7 +27,7 @@ Rust 寫的 analytics agent HTTP 服務。收到自然語言問題後，用 LLM�
 
 ## 環境設定
 
-- Rust 1.91（與 `Dockerfile` 相同）
+- Rust：`Dockerfile` 釘 1.91；CI 用 `dtolnay/rust-toolchain@stable`，每次都拿**最新** stable。新版 clippy 常多出 lint，本機舊版過了 CI 還是會紅，PR 前用最新 stable 跑一次 clippy（見下方「常用指令」）
 - clone 後：`git submodule update --init .agent/skills/_shared`，再 `bash .agent/skills/_shared/bootstrap/onboard.sh`
 - `cp .env.example .env`，必填：
   - `OPENROUTER_API_KEY`、`OPENROUTER_MODEL`
@@ -36,7 +36,7 @@ Rust 寫的 analytics agent HTTP 服務。收到自然語言問題後，用 LLM�
   - `ACTOR_KEY_PEPPER`：至少 32 bytes
   - `FALCON_API_BASE_URL`（或 `config.toml` 的 `[identity].base_url`）：沒有預設值，故意的
 - 本機測身分驗證：照 `scripts/dev-falcon-stub.md` 起一個假的 Falcon permissions 端點
-- 一次起整套：`docker compose -f compose-eomcagent.yaml up`
+- `config/mcp-config.toml` 是 datacenter-mcp 的 endpoint 對照副本，agent 程式不讀它
 
 ## 常用指令
 
@@ -49,6 +49,10 @@ cargo run --bin eval -- --pipeline-only                                         
 cargo run --bin eval -- --response --replay config/runtime/evals/replay-smoke.json # 回放 eval
 bash scripts/check-doc-links.sh                                                   # 文件連結
 bash scripts/check-error-format.sh                                                # 錯誤格式化檢查
+
+# 用 CI 同一版 clippy（Homebrew 的 cargo-clippy 會蓋過 rustup，要把 toolchain 的 bin 放 PATH 最前面）
+rustup toolchain install stable --profile minimal -c clippy
+PATH="$(rustup run stable rustc --print sysroot)/bin:$PATH" cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 CI（`.github/workflows/runtime.yml`）就是跑上面這幾個，PR 前全部要過。
@@ -60,7 +64,9 @@ CI（`.github/workflows/runtime.yml`）就是跑上面這幾個，PR 前全部�
 | `src/main.rs` | 只做啟動（CLI 參數、組 AppState、掛路由） |
 | `src/boot.rs` | 啟動時連 MCP server、檢查 grant |
 | `src/appstate.rs` | 唯一共享狀態：tool catalog、PromptBank、LLM 設定、Falcon hosts、runtime |
-| `src/mcp_fleet.rs`、`src/mcp_client.rs` | 多台 MCP server 的連線、重連、重新讀工具清單 |
+| `src/mcp_topology.rs` | 解析 `[mcp.servers.*]`（含 `by_falcon_host`），算出要連哪幾組（variant） |
+| `src/mcp_fleet.rs`、`src/mcp_client.rs` | 多台 MCP server 的連線、重連、重新讀工具清單；每個 variant 一個 fleet |
+| `src/catalog_router.rs` | 依請求驗過的 Falcon host 選 variant 的工具目錄；查不到就 fail closed |
 | `src/tool_catalog.rs` | 目前可用的工具快照（每個請求取一次） |
 | `src/server/` | 路由、bearer 驗證、Falcon 身分（`identity.rs`、`falcon.rs`）、權限（`authz.rs`）、限流 |
 | `src/agent/` | sub-agent pipeline：fetcher → analyst → charter／composer → renderer |
@@ -73,7 +79,22 @@ CI（`.github/workflows/runtime.yml`）就是跑上面這幾個，PR 前全部�
 | `config/runtime/*.toml` | intents、injection、lexicon、thresholds、eval 資料 |
 | `config/report_template/*.html` | 報表 HTML 模板 |
 
-請求流程：bearer → Falcon 身分（`X-Falcon-Authorization` + `X-Falcon-Api-Base-Url` allowlist）→ 可用工具 = `boot grant ∩ 使用者權限 ∩ intent 需要` → 檢查工具所在 server 是否可用 → LLM／MCP。
+請求流程：bearer → Falcon 身分（`X-Falcon-Authorization` + `X-Falcon-Api-Base-Url` allowlist）→ 依 host 選 MCP variant → 可用工具 = `boot grant ∩ 使用者權限 ∩ intent 需要` → 檢查工具所在 server 是否可用 → LLM／MCP。
+
+## 測試
+
+- 不連真實上游：MCP 用 in-process stub／`FakeMcpHttp`，LLM 用 `ScriptedChatCompletions`（`src/test_support.rs`）
+- 單元測試放各模組的 `tests.rs` 或 `#[cfg(test)] mod tests`；`src/` 下的 `*_taint.rs`、`env_routing.rs`、`source_availability.rs`、`mcp_session_recovery.rs`、`engineering_acceptance.rs` 是只在測試編譯的整合測試（經過真 router）；`tests/` 是 crate 外的契約測試
+- staging 冒煙：`scripts/staging-smoke.sh`
+
+## 本機端到端
+
+拓樸：falcon-client（`:3000`）→ agent（`:8080`）→ datacenter-mcp（`:8088/mcp`）→ 資料中心 API。
+
+- datacenter-mcp 要在它自己的 repo 目錄跑（讀 cwd 的 `config.toml`），並設 `DATACENTER_API_BASE`。資料中心只在公司網路，要開 VPN
+- `.env` 有 `PORT=8080`：用 `set -a; source .env` 匯出後，同一個 shell 起的 `next dev` 也會吃到而搶 8080，起前端要明確給 `PORT=3000`
+- falcon-client 接本機 agent 要設 `EOMC_AGENT_BASE_URL`、`EOMC_AGENT_TOKEN`（= `GLOBAL_TOKEN`），沒設會接到線上
+- 不想用真帳號登入：照 `scripts/dev-falcon-stub.md` 起假 Falcon，把它的 URL 放進 `FALCON_API_ALLOWED_BASE_URLS` 與 `by_falcon_host`，用 curl 打 `/agent/stream`
 
 ## 常見任務
 
@@ -103,7 +124,7 @@ CI（`.github/workflows/runtime.yml`）就是跑上面這幾個，PR 前全部�
 
 ## Git
 
-- base branch `main`；PR 進 `main`
+- 正式 repo 是 `HDRenewables/lakehouse-agent`，base branch `main`，PR 進 `main`
 - commit 用 conventional commits（`feat(scope): ...`）
 - 版本號在 `Cargo.toml`，發版時同步 `CHANGELOG.md`
 
