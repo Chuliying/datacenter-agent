@@ -7,8 +7,8 @@
 | Field | Value |
 |-------|-------|
 | Story ID | S-MCP-ENV-01 |
-| Version | v1.0.0 |
-| Status | Draft |
+| Version | v1.1.0 |
+| Status | Ready |
 | Sprint | N/A |
 | has_ui | false |
 | Tickets | N/A |
@@ -23,7 +23,7 @@
 
 | Type | Background | Options | AI recommendation | Decision |
 |------|------------|---------|-------------------|----------|
-| Non-blocking | agentgateway 目前只有 `starcharger/qa`（上線）與 `starcharger/dev`（預留），名稱與 Falcon 的 dev／stage／rt／prod 對不上；rt 沒有路由 | A: 每個 Falcon 環境一條路由 / B: 多個環境共用同一條（例如 dev+stage→qa） | 程式兩者都支援，對照只寫在 config；由工程 MCP 擁有者決定 | Pending。Owner：DevOps＋星舟工程 MCP 擁有者；close-by：啟用 rt 對照之前 |
+| Non-blocking | agentgateway 目前只有 `starcharger/qa`（上線）與 `starcharger/dev`（預留），名稱與 Falcon 的 dev／stage／rt／prod 對不上；rt 沒有路由 | A: 每個 Falcon 環境一條路由 / B: 多個環境共用同一條（例如 dev+stage→qa） / C: 還沒有路由的環境先標成停用 | 程式三者都支援，對照只寫在 config；在 rt 路由開好前，rt 用 C，不要指向 QA | Pending。Owner：DevOps＋星舟工程 MCP 擁有者；close-by：啟用 rt 對照之前 |
 
 ### FU-002: datacenter MCP 是否也要分環境
 
@@ -41,7 +41,7 @@
 
 | Type | Background | Options | AI recommendation | Decision |
 |------|------------|---------|-------------------|----------|
-| Non-blocking | 某台 server 用了環境對照，但 allowlist 裡某個環境沒寫 | A: 退回共用網址 / B: 開機失敗 | B：A 正是本次要修的問題（rt 悄悄拿到別的環境資料）；B 仍可讓多個環境明確指向同一個網址 | Pending（AI 建議 B，spec 依 B 設計）。Owner：使用者；close-by：spec 設計核可 |
+| Non-blocking | 某台 server 用了環境對照，但 allowlist 裡某個環境沒寫 | A: 退回共用網址 / B: 開機失敗 | B：A 正是本次要修的問題（rt 悄悄拿到別的環境資料）；B 仍可讓多個環境明確指向同一個網址，或明確標成停用 | Pending（AI 建議 B，spec 依 B 設計）。Owner：使用者；close-by：spec 設計核可 |
 
 ---
 
@@ -74,6 +74,8 @@ dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agen
 | 資料漏到別的環境 | 選錯連線或退回預設 | 依已驗證身分的 host 選；沒有隱性預設；隔離整合測試 |
 | 連線數變多 | 共用的 server 在每組連線各連一次 | 網址相同的環境共用一組；數量有上限（環境數 × server 數） |
 | 歡迎詞混用環境 | 歡迎詞在開機時用預設環境預先產生 | 本期只讓工程 server 分環境，歡迎詞不用工程工具；加開機檢查 |
+| 改對照後仍出現舊環境的答案 | session 記憶保存了改對照前、用別的環境資料產生的回答 | 記憶已依 host 分開（`actor_key` v2）；上線時在發布說明提醒，必要時清除該 host 的 session |
+| 本機開發被擋 | 本機的預設 host 是 stub（`http://127.0.0.1:8787`），用了對照的 config 沒列它 | 出貨 config 不使用對照；部署用的 config 必須對照自己的預設 host（文件寫明） |
 | Evidence | 對話 2026-12-10：rt 接到 QA 的 MCP；`src/server/handler.rs` 每輪取一份 catalog；`src/server/identity.rs` 的 `IdentityContext.falcon_host`；資料中心 W49 比對 | 採 spec 的 per-environment variant 設計 |
 
 ---
@@ -148,7 +150,7 @@ flowchart TD
 
 **使用者價值**: operator 只改 config 與環境變數就能讓某台 server 分環境，不用多開 agent。
 
-**Behavior**: `[mcp.servers.<name>]` 擇一宣告 `url_env`（所有環境共用）或 `by_falcon_host`（每個環境各自的 `url_env`／`token_env`）；多個環境可指向同一個變數。
+**Behavior**: `[mcp.servers.<name>]` 擇一宣告 `url_env`（所有環境共用）或 `by_falcon_host`（每個環境各自的 `url_env`／`token_env`，或 `disabled = true`）；多個環境可指向同一個變數。標成停用的環境沒有這台 server，需要它的請求回「來源不可用」。
 
 **Input**:
 
@@ -157,6 +159,7 @@ flowchart TD
 | `url_env` | 二擇一 | 共用端點 |
 | `by_falcon_host.<host>.url_env` | 二擇一 | 該環境的端點變數，結尾 `_MCP_URL` |
 | `by_falcon_host.<host>.token_env` | No | 結尾 `_MCP_TOKEN` |
+| `by_falcon_host.<host>.disabled` | No | `true` 表示該環境不接這台 server；不可與 `url_env` 並存 |
 
 **Output**:
 
@@ -176,7 +179,7 @@ flowchart TD
 
 **使用者價值**: 設定錯誤在接流量之前就被擋下，不會悄悄給錯資料。
 
-**Behavior**: 開機時檢查：同一台 server 不可同時有 `url_env` 與 `by_falcon_host`、也不可兩者皆無；`by_falcon_host` 必須涵蓋 allowlist 的每個 host；對照裡的 host 必須在 allowlist；宣告的變數必須有值；沒被宣告的 `*_MCP_URL`／`*_MCP_TOKEN` 仍擋下；歡迎詞用到的 server 不可分環境。
+**Behavior**: 開機時檢查：同一台 server 不可同時有 `url_env` 與 `by_falcon_host`、也不可兩者皆無；`by_falcon_host` 必須涵蓋 allowlist 的每個 host（停用也算涵蓋）；正規化後重複的 host key 擋下；宣告的變數必須有值；同一個變數不可一處當 URL、一處當 token；沒被宣告的 `*_MCP_URL`／`*_MCP_TOKEN` 仍擋下；歡迎詞用到的 server 不可分環境。對照裡多出 allowlist 以外的 host 只記警告（永遠不會被選到）。
 
 **Data source**: Existing `src/mcp_topology.rs` 規則延伸
 
@@ -184,13 +187,13 @@ flowchart TD
 
 **Boundary conditions**:
 
-- `FALCON_API_ALLOWED_BASE_URLS` 覆寫 allowlist 時，以覆寫後的清單檢查
+- `FALCON_API_ALLOWED_BASE_URLS` 覆寫 allowlist 時，以覆寫後的清單檢查；預設 host 一定在 allowlist 內，所以也一定要有對照
 
 ### FR-004: `/ready` 分環境回報
 
 **使用者價值**: 部署檢查看得出哪個環境的 MCP 沒接好。
 
-**Behavior**: 既有欄位語意不變（代表預設環境）；新增每個環境組的 server 狀態；`?strict=true` 要求所有環境組都就緒。
+**Behavior**: 既有欄位語意不變（代表預設環境）；新增每個環境組的 server 狀態；`?strict=true` 要求所有環境組都就緒（停用的 server 不列入）；非 strict 只看預設環境組，與現在相同。
 
 **Data source**: Existing `/ready` handler
 
@@ -204,7 +207,7 @@ flowchart TD
 
 **使用者價值**: 出問題時能從 log 看出是哪個環境、哪個 upstream。
 
-**Behavior**: MCP 連線組的事件 log 帶環境組標籤；每輪問答的 log span 帶 `falcon_host`。
+**Behavior**: MCP 連線組的事件 log 帶環境組標籤；每輪問答的 log span 帶 `falcon_host`，並延伸到實際執行工具呼叫的背景 task；audit 的回應完成／失敗事件帶 `falcon_host`。
 
 **Data source**: Existing tracing
 
@@ -220,7 +223,7 @@ flowchart TD
 
 | Category | Requirement |
 |----------|-------------|
-| Performance | 選擇連線為記憶體查表，不在請求時建立連線；首個 token 延遲不增加可量測差異 |
+| Performance | 請求路徑不建立任何 MCP 連線，選擇為記憶體查表（測試以 stub 確認選擇過程不產生網路呼叫） |
 | Security / Compliance | 環境之間不共用 MCP 連線、token、session；token 只送往自己的端點；沒有隱性退回預設 |
 | Accessibility | N/A，無 UI |
 | Compatibility | 不改 BFF 契約（沿用 `X-Falcon-Api-Base-Url`）；`/ready` 只新增欄位；不加對照的 config 行為不變 |
@@ -239,11 +242,11 @@ flowchart TD
 
 ### ERR-002: 對照列了不在 allowlist 的環境
 
-**Trigger**: `by_falcon_host` 有 allowlist 以外的 host
+**Trigger**: `by_falcon_host` 有 allowlist 以外的 host（例如以環境變數縮小了 allowlist）
 
-**Expected behavior**: 開機失敗，錯誤指名該 host
+**Expected behavior**: 開機繼續，記一筆警告指名 server 與 host；該對照不會被使用
 
-**Recovery**: 修正 host 拼字或加入 allowlist
+**Recovery**: 若是拼字錯誤，修正後重啟
 
 ### ERR-003: 某環境的 MCP 執行中不可用
 
@@ -260,6 +263,14 @@ flowchart TD
 **Expected behavior**: 開機失敗，錯誤指名 server
 
 **Recovery**: 擇一保留
+
+### ERR-005: 請求來自停用該 server 的環境
+
+**Trigger**: rt 標成 `disabled`，rt 使用者問需要該 server 的問題
+
+**Expected behavior**: 回 `upstream.source_unavailable`；不改用其他環境的端點
+
+**Recovery**: 該環境的路由開好後改對照、重啟
 
 ---
 
@@ -313,6 +324,38 @@ When 呼叫 /ready?strict=true
 Then 回 503，且回應列出 rt 組的工程 server 為 unavailable
 ```
 
+### AC-007: 停用的環境不會拿到別的環境資料
+
+```gherkin
+Given starcharger_eng 對 rt 設 disabled、其他 host 指向 QA stub
+When 以 rt host 的身分送出需要工程工具的問題
+Then 回應為 upstream.source_unavailable，QA stub 沒有收到 tools/call，且 /ready?strict=true 不因 rt 缺工程 server 而回 503
+```
+
+### AC-008: allowlist 由環境變數覆寫
+
+```gherkin
+Given FALCON_API_ALLOWED_BASE_URLS 只列 rt，預設 host 為 dev，對照列了 dev、rt、prod
+When 解析 MCP 拓樸
+Then 開機成功、只建立 dev 與 rt 的環境組，並對 prod 記一筆警告
+```
+
+### AC-009: log 看得出環境
+
+```gherkin
+Given 以 rt host 的身分送出問題，且 rt 組的工程 stub 回傳錯誤
+When 讀取這一輪的 log
+Then 工具呼叫的警告 log 帶有 falcon_host=https://rt.hdre-eomc.com
+```
+
+### AC-010: 歡迎詞用到的 server 不可分環境
+
+```gherkin
+Given datacenter 宣告了 by_falcon_host
+When 開機
+Then 開機失敗並指名 datacenter 與歡迎詞
+```
+
 ---
 
 ## 9. UI / UX
@@ -350,4 +393,4 @@ UI: N/A (has_ui=false)
 - [x] Blocking FU is closed; non-blocking FU has owner and close-by point.
 - [x] NFR has measurable target or N/A + reason.
 - [x] UI evidence matches `has_ui`.
-- [x] `scripts/check-prd.py` result is PASS.
+- [x] `scripts/check-prd.py` result is PASS（skill-commons v0.10.0 的腳本）.
