@@ -2,7 +2,7 @@ schema_version: work-item/v3
 slug: mcp-per-env-routing
 title: MCP 依 Falcon 環境分流
 created_at: 2026-12-11T10:30:00+08:00
-updated_at: 2026-12-11T11:20:00+08:00
+updated_at: 2026-12-11T11:50:00+08:00
 execution_mode: team-feature
 work_status: active
 delivery_status: not_requested

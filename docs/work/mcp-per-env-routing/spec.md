@@ -1,7 +1,7 @@
 # MCP 依 Falcon 環境分流 技術規格
 
 **Story ID**: S-MCP-ENV-01
-**Spec 版本**: v1.1.0
+**Spec 版本**: v1.2.0
 **對應 PRD**: `docs/work/mcp-per-env-routing/prd.md` @ v1.1.0
 **Stage**: awaiting-approval
 
@@ -19,6 +19,7 @@
 | Version | Updated at | Change | Impact | PRD version | Author |
 |---|---|---|---|---|---|
 | v1.0.0 | 2026-12-11 10:30 | 初版 | MCP 拓樸、開機、AppState、handler、`/ready` | PRD v1.0.0 | Claude（與 Liying 對話整理） |
+| v1.2.0 | 2026-12-11 11:50 | 審查複查修正：eval 改用新的預設組入口、舊 API 拒絕分環境 config；`tool_catalog_for` 查不到時 fail closed；空的環境組開機失敗；audit 改由 `AuditCtx` 帶 host | boot、eval、handler、audit | PRD v1.1.0 | Claude |
 | v1.1.0 | 2026-12-11 11:20 | 依獨立審查修正：單一環境組與 eval 的路由、`disabled` 對照、allowlist 覆寫、log 與 audit 帶 host、catalog 單一來源、平行關機、保留既有 boot API、變數共用與分組規則、追溯與估時 | 同上，加 audit、eval、整合測試 | PRD v1.1.0 | Claude |
 
 ## 現況（基準 `c365416`）
@@ -79,7 +80,7 @@
 |---|---|---|
 | `src/config.rs` | MODIFY | `McpServerConfig`：`url_env` 改為 `Option`，新增 `by_falcon_host: BTreeMap<String, McpEndpointConfig>`；新增 `McpEndpointConfig { url_env: Option, token_env: Option, disabled: bool }`（`deny_unknown_fields`） |
 | `src/mcp_topology.rs` | MODIFY | 新增 `Topology::resolve_variants`、`VariantPlan`、`Variant`；新規則與 `TopologyError` 變體；變數共用規則調整；既有 `resolve` 保留（無對照時的特例） |
-| `src/boot.rs` | MODIFY | 保留 `start_mcp`／`start_mcp_all_ready`／`BootedMcp`（單組，既有 5 個整合測試與 src 內呼叫者不變）；新增 `start_mcp_variants` 回傳 `BootedVariants`；各組平行啟動、平行關機；歡迎詞 server 不可分環境的檢查 |
+| `src/boot.rs` | MODIFY | 保留 `start_mcp`／`start_mcp_all_ready`／`BootedMcp`（單組，既有 5 個整合測試與 src 內呼叫者不變；遇到使用 `by_falcon_host` 的 config 回明確錯誤）；新增 `start_mcp_variants`（server，Degraded）回傳 `BootedVariants`，與 `start_mcp_default_variant`（eval，AllReady，只啟動預設 host 那組）；各組平行啟動、平行關機；歡迎詞 server 不可分環境的檢查 |
 | `src/mcp_fleet.rs` | MODIFY | `start` 多收 `label`（環境組名），supervisor task 掛 span；`granted` 由呼叫端依該組實有的 server 過濾後傳入（避免停用的 server 被持續警告缺工具） |
 | `src/catalog_router.rs` | NEW | `CatalogRouter`：host → `CatalogReceiver`；單一組時任何 host 都回那一組；`default()`、`variants()` |
 | `src/appstate.rs` | MODIFY | 移除 `catalog` 欄位，改為 `catalogs: Arc<CatalogRouter>`；`tool_catalog()` 改由 `catalogs.default()` 衍生；新增 `tool_catalog_for(host)`；`resolve_identity_config` 改為 `pub(crate)`，`AppState::new` 改收已解析的身分設定；`assemble` 檢查路由涵蓋 `falcon_hosts` 的每個 host |
@@ -87,10 +88,10 @@
 | `src/server/handler.rs` | MODIFY | 兩處問答取 catalog 改為 `tool_catalog_for(&identity.falcon_host)`；turn span 加 `falcon_host`；背景 pipeline 改為 `tokio::spawn(fut.instrument(Span::current()))`（兩條路由）；`/ready` 彙整各環境組 |
 | `src/server/dto.rs` | MODIFY | `ReadyBody` 新增 `mcp_variants: Vec<ReadyVariant>`（既有 `mcp` 不變） |
 | `src/server/greeting.rs` | MODIFY | 改讀 `catalogs.default()` 的 receiver |
-| `src/runtime/audit.rs` | MODIFY | `ResponseCompleted`／`ResponseFailed` 新增 `falcon_host: Option<String>` |
+| `src/runtime/audit.rs` | MODIFY | `AuditCtx` 新增 `falcon_host: Option<String>`（與 `actor_key` 並列），回應完成／失敗事件由此帶出，不必改 10 個建構點 |
 | `src/source_availability.rs`、`src/engineering_acceptance.rs` 等測試 | MODIFY | 改用新 helper 取代直接覆寫 `state.catalog` |
 | `src/main.rs` | MODIFY | 開機先解析身分設定，再 `start_mcp_variants`；banner 與「tool catalog built」log 改為逐組；關機平行 |
-| `src/runtime/eval/runner.rs` | MODIFY | live 模式只啟動預設 host 的那組（單組 router，合成 host 自然對應）；有對照卻無法解析預設 host 時回錯 |
+| `src/runtime/eval/runner.rs` | MODIFY | live 模式改呼叫 `start_mcp_default_variant`，只啟動預設 host 那組（單組 router，合成 host 自然對應）；有對照卻無法解析預設 host 時回錯；預設 host 對某 server 為 `disabled` 時，用到它的 eval case 會失敗（屬預期） |
 | `src/test_support.rs` | MODIFY | `AppState` struct literal 改用 `catalogs`；新增「兩組 stub」的 `AppState` helper |
 | `config/config.toml` | MODIFY | 註解說明 `by_falcon_host`、`disabled`，附範例（保持註解，出貨行為不變） |
 | `.env.example` | MODIFY | 範例變數 `STARCHARGER_ENGINEERING_*_MCP_URL`；說明本機 stub host 與對照的關係 |
@@ -133,7 +134,7 @@ url_env = "DATACENTER_MCP_URL"            # 不分環境：所有 host 共用
 |---|---|---|---|---|
 | `GET /ready` | 既有；`?strict=true` 可選 | 既有欄位不變（`mcp` = 預設 host 所在的組），新增 `"mcp_variants": [{"label": "rt+prod", "falcon_hosts": ["https://rt.hdre-eomc.com", "https://hdre-eomc.com"], "mcp": [{"name": "datacenter", "state": "ready", "missing_tools": []}]}]` | 503。非 strict：判斷同現況，只看預設組；預設組全斷時整個實例回 503（其他組健康也一樣），與現況一致。strict：任一組有 server 不可用，或缺該組實有 server 的授權工具 | 服務 bearer（既有） |
 | MCP 上游呼叫 | 由該組的 `McpClient` 送出，URL／token 為該組的變數 | 不變 | 該組缺 server（停用）或 server 不可用 → `upstream.source_unavailable`（既有 code） | 該端點自己的 token |
-| 問答路由（`/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1/chat/completions`） | 不變 | 不變 | 不新增對外錯誤：路由涵蓋在開機已檢查（D-011） | 不變 |
+| 問答路由（`/agent/stream`、`/ss-chat/stream`、`/ss-report`、`/v1/chat/completions`） | 不變 | 不變 | 正常不會出現：路由涵蓋在開機已檢查（D-011）。若 `tool_catalog_for` 仍回 `None`（例如測試在建構後改了 `falcon_hosts`），回既有 internal error，**絕不**退回預設組 | 不變 |
 
 ### UI Design (`has_ui` conditional)
 
@@ -161,7 +162,7 @@ url_env = "DATACENTER_MCP_URL"            # 不分環境：所有 host 共用
   → audit ResponseCompleted/Failed { falcon_host }
 
 eval live
-  start_mcp_all_ready（只有預設 host 的那組）→ 單組 router → 合成 host 對應到該組
+  start_mcp_default_variant（只有預設 host 的那組，all-or-nothing）→ 單組 router → 合成 host 對應到該組
 ```
 
 **API-to-UI transformer**: N/A（has_ui=false）
@@ -184,6 +185,9 @@ eval live
 | error：歡迎詞 | `greeting_fetcher` 用到的 server 有 `by_falcon_host`（AC-010） | 開機失敗，指名 server | 移除對照或另開 work item |
 | error：ERR-003 執行中斷線 | 某組 server 不可用 | 該組需要此 server 的請求回 `upstream.source_unavailable`；其他組不受影響（AC-004） | 既有重連 |
 | error：ERR-005 停用的環境 | rt 標 `disabled`，rt 使用者問工程問題 | 回 `upstream.source_unavailable`；不打任何工程端點（AC-007） | 開好路由後改對照 |
+| error：空的環境組 | 某個 host 的所有 server 都 `disabled`（解析後沒有任何 server） | 開機失敗：`EmptyVariant { hosts }`（延續既有 `NoServers` 規則；避免預設組為空時非 strict `/ready` 永久 503） | 至少保留一台共用 server，或修正對照 |
+| error：舊入口遇到分環境 config | `start_mcp`／`Topology::resolve` 收到含 `by_falcon_host` 的 config | 回明確錯誤，指向 `start_mcp_variants` | 改用新入口 |
+| error：查不到 host 的 catalog | 執行時 `tool_catalog_for` 回 `None`（開機檢查後不應發生） | internal error，fail closed，不退回預設組 | 查設定與測試 fixture |
 | error：eval 無預設 host | 有對照，但無 `FALCON_API_BASE_URL` 也無 `[identity].base_url` | eval 回錯，說明需要預設 host | 設定預設 host |
 
 ## Decisions
@@ -201,24 +205,24 @@ eval live
 | D-009 | eval 只啟動預設 host 的那組；單組 router 對任何 host 回該組 | eval 的合成 host 不在 allowlist；單組時不需查 host，既有 fixture 與 eval 不用改 | 給 eval 一個特殊 host 對照（多一個例外） | 高 |
 | D-010 | 對照可明確 `disabled = true` | 還沒有資料來源的環境（如 rt）不必被迫指向別的環境；需要時答「來源不可用」 | 強迫每個環境都指向某個端點（會逼人指向 QA，即本次問題） | 高 |
 | D-011 | `AppState` 只有一個 catalog 來源（`catalogs`），`tool_catalog()` 由它衍生；`assemble` 檢查路由涵蓋 `falcon_hosts` 每個 host | 避免兩個來源不同步；「查不到 host」從執行時錯誤變成開機錯誤 | 保留 `catalog` 欄位當預設（兩個來源，測試已直接覆寫它） | 中：測試 fixture 需一起改 |
-| D-012 | 保留既有單組 boot API，新增多組 API | 既有 5 個整合測試與 src 內呼叫者不用改；單組語意清楚 | 直接改 `start_mcp` 回傳型別 | 高 |
-| D-013 | 背景 pipeline 掛請求 span；audit 回應事件帶 `falcon_host` | 工具呼叫 log 在背景 task 內，不掛 span 就看不到環境；audit 才能追到哪個環境的資料 | 只在 fleet 掛 label（只涵蓋 supervisor log） | 高；audit 為新增欄位 |
+| D-012 | 保留既有單組 boot API（遇到分環境 config 回錯），新增 `start_mcp_variants` 與 `start_mcp_default_variant` | 既有 5 個整合測試與 src 內呼叫者不用改；單組語意清楚；eval 有自己的 all-or-nothing 入口 | 直接改 `start_mcp` 回傳型別；讓舊入口靜默只取某一組 | 高 |
+| D-013 | 背景 pipeline 掛請求 span；audit 由 `AuditCtx.falcon_host` 帶出 host | 工具呼叫 log 在背景 task 內，不掛 span 就看不到環境；audit 才能追到哪個環境的資料 | 只在 fleet 掛 label（只涵蓋 supervisor log） | 高；audit 為新增欄位 |
 
 ## Steps
 
 | Step | Files | Action | Depends on | Estimate | Verification |
 |---|---|---|---|---|---|
 | S1 | `src/config.rs` [MODIFY] | `McpEndpointConfig`、`by_falcon_host`、`url_env: Option` | none | 1h | `cargo check`；`shipped_config_*` 測試通過 |
-| S2 | `src/mcp_topology.rs` [MODIFY] | `resolve_variants`、分組、`disabled`、重複 key、變數規則、警告 | S1 | 4h | unit tests：AC-003、AC-008、ERR-002、ERR-004、重複 key、URL／token 角色衝突、分組數 |
+| S2 | `src/mcp_topology.rs` [MODIFY] | `resolve_variants`、分組、`disabled`、重複 key、空組、變數規則、警告；舊 `resolve` 遇到對照回錯 | S1 | 4h | unit tests：AC-003、AC-008、ERR-002、ERR-004、重複 key、空組、URL／token 角色衝突、分組數 |
 | S3 | `src/appstate.rs`、`src/main.rs` [MODIFY] | `resolve_identity_config` 改 `pub(crate)`，main 解析一次並傳入 `AppState::new` | none | 1h | 既有 identity tests 通過 |
 | S4 | `src/mcp_fleet.rs` [MODIFY] | `label` 參數、supervisor span；`granted` 依組過濾 | none | 1h | 既有 fleet tests 通過；停用組不產生缺工具警告 |
-| S5 | `src/boot.rs`、`src/catalog_router.rs` [NEW] | `start_mcp_variants`、平行啟動與關機、`CatalogRouter`、歡迎詞檢查 | S2、S4 | 3h | boot tests：兩組各自就緒；一組連不上不擋另一組；AC-010 |
+| S5 | `src/boot.rs`、`src/catalog_router.rs` [NEW] | `start_mcp_variants`、`start_mcp_default_variant`、平行啟動與關機、`CatalogRouter`、歡迎詞檢查 | S2、S4 | 3h | boot tests：兩組各自就緒；一組連不上不擋另一組；AC-010 |
 | S6 | `src/appstate.rs`、`src/lib.rs`、`src/server/greeting.rs` [MODIFY] | 移除 `catalog` 欄位、`catalogs`、`tool_catalog_for`、路由涵蓋檢查 | S3、S5 | 2h | `cargo build` |
 | S7 | `src/test_support.rs`、`src/source_availability.rs`、`src/engineering_acceptance.rs` 等 [MODIFY] | fixture 改用 `catalogs`；新增兩組 stub helper | S6 | 3h | 既有全部測試通過（AC-005） |
-| S8 | `src/server/handler.rs` [MODIFY] | 兩處 `tool_catalog_for`；span 加 `falcon_host`；背景 pipeline `instrument` | S6 | 1.5h | SEAM-001：AC-001、AC-002、AC-004、AC-007 |
-| S9 | `src/runtime/audit.rs`、`src/server/handler.rs` [MODIFY] | 回應事件帶 `falcon_host` | S8 | 1h | audit tests；AC-009 用 `install_tracing_capture` |
+| S8 | `src/server/handler.rs` [MODIFY] | 兩處 `tool_catalog_for`（`None` 時 internal error）；span 加 `falcon_host`；背景 pipeline `instrument` | S6 | 1.5h | SEAM-001：AC-001、AC-002、AC-004、AC-007 |
+| S9 | `src/runtime/audit.rs`、`src/server/handler.rs` [MODIFY] | `AuditCtx` 加 `falcon_host`，兩處建構點填入 | S8 | 1h | audit tests；AC-009 用 `install_tracing_capture` |
 | S10 | `src/server/handler.rs`、`src/server/dto.rs` [MODIFY] | `/ready` 新增 `mcp_variants`、strict 涵蓋所有組且跳過停用的 server | S6 | 1.5h | route test：AC-006、AC-007 的 `/ready` 部分；既有 `/ready` 測試不變 |
-| S11 | `src/runtime/eval/runner.rs`、`src/main.rs` [MODIFY] | eval 只啟動預設組；main banner／log 逐組；平行關機 | S5 | 1.5h | `cargo run --bin eval -- --pipeline-only`、replay smoke |
+| S11 | `src/runtime/eval/runner.rs`、`src/main.rs` [MODIFY] | eval 改用 `start_mcp_default_variant`；main banner／log 逐組；平行關機 | S5 | 1.5h | `cargo run --bin eval -- --pipeline-only`、replay smoke |
 | S12 | `config/config.toml`、`.env.example`、`CLAUDE.md`、`docs/reference/**`、`CHANGELOG.md` [MODIFY] | 文件與範例 | S2–S11 | 1.5h | `bash scripts/check-doc-links.sh` |
 | S13 | 全部 | CI 全套 | S1–S12 | 0.5h | fmt、clippy `-D warnings`、`cargo test`、兩支 eval、doc links、error-format |
 
@@ -274,7 +278,7 @@ NFR「請求路徑不建立連線」：SEAM-001 的 stub 只在建立 `AppState`
 
 ## Gate Package（team 設計核可）
 
-**Changes since previous Gate**：首次提案。v1.1.0 依獨立審查修正 5 項重要問題（eval／單組路由、`disabled`、allowlist 覆寫、log 與 audit、catalog 單一來源）與 8 項次要問題。
+**Changes since previous Gate**：首次提案。v1.1.0 依獨立審查修正 5 項重要問題（eval／單組路由、`disabled`、allowlist 覆寫、log 與 audit、catalog 單一來源）與 8 項次要問題；v1.2.0 依複查修正 eval 入口矛盾、查不到 host 的行為、空的環境組、audit 寫法。
 
 **Evidence checklist**
 
@@ -285,7 +289,7 @@ NFR「請求路徑不建立連線」：SEAM-001 的 stub 只在建立 `AppState`
 | 隔離完整 | 讀 catalog 的四個路徑都已處理（問答兩處依 host、`/ready` 彙整、歡迎詞固定預設組加開機檢查）；權限快取、限流、記憶已依 host 分開 |
 | 相容 | 出貨 config 不變；`/ready` 只新增欄位；非 strict 判斷不變（AC-005、D-006） |
 | 外部做法 | 「最佳實踐對照」一節 |
-| 獨立審查 | 2026-12-11 fresh session 審查，結論：核心設計合理，修正後可核可；本版已逐項處理 |
+| 獨立審查 | 2026-12-11 fresh session 審查兩輪：首輪 5 項重要、8 項次要；複查確認全部處理，另提 4 項新問題（N1～N4），本版已處理 |
 | 機器檢查 | `check-prd.py --tier team` PASS；`check-selected-seam.py` PASS（skill-commons v0.10.0 的腳本） |
 
 **Risks and open questions**：FU-001（gateway 路由與環境對應，DevOps）；FU-003（`/ready` 新增欄位）；FU-004（漏設即開機失敗，本 spec 依此設計）；共用 server 連線數 = 組數 × 1；改對照後 session 記憶可能重播舊環境的回答（發布說明提醒）；預設組全斷時整個實例 503（與現況一致）。
