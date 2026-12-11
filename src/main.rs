@@ -15,7 +15,7 @@
 //! `datacenter-agent` HTTP server.
 //!
 //! Loads the top-level `config.toml`, connects every declared MCP server and
-//! discovers its tools ([`datacenter_agent::boot::start_mcp`]), builds the LLM defaults at
+//! discovers its tools per Falcon-host variant ([`datacenter_agent::boot::start_mcp_variants`]), builds the LLM defaults at
 //! startup, hands all of it to the axum app, and serves until SIGINT / SIGTERM.
 
 use std::net::SocketAddr;
@@ -31,7 +31,7 @@ use tracing::info;
 use datacenter_agent::appstate::{
     load_global_token, resolve_identity, AppState, LlmDefaults, PromptBank,
 };
-use datacenter_agent::boot::start_mcp;
+use datacenter_agent::boot::start_mcp_variants;
 use datacenter_agent::config::AppConfig;
 use datacenter_agent::mcp_topology::{EnvView, ServerName};
 use datacenter_agent::server::{build_router, greeting};
@@ -127,22 +127,33 @@ async fn main() -> Result<()> {
     // ──── connect every declared MCP server and discover its tools ───
     // Only config errors stop here; a server not ready at the start deadline is served without
     // and retried by the fleet's supervisor.
-    let mcp = start_mcp(&app_config, &EnvView::from_process()).await?;
-    info!(
-        count = mcp.catalog.tool_names().len(),
-        ready = mcp.catalog.servers().filter(|s| s.is_ready()).count(),
-        declared = mcp.catalog.servers().count(),
-        "tool catalog built"
-    );
+    // One fleet per group of Falcon hosts that reach the same endpoints.
+    let mcp = start_mcp_variants(
+        &app_config,
+        &EnvView::from_process(),
+        &identity.allowed_base_urls,
+    )
+    .await?;
+    for variant in mcp.variants() {
+        let catalog = variant.fleet.catalog();
+        info!(
+            variant = %variant.label,
+            hosts = ?variant.hosts,
+            count = catalog.tool_names().len(),
+            ready = catalog.servers().filter(|s| s.is_ready()).count(),
+            declared = catalog.servers().count(),
+            "tool catalog built"
+        );
+    }
 
     // Output the visual application startup banner to stdout.
     print_banner(&cli, &llm, &mcp.server_names());
 
-    // Every request reads one snapshot of the catalog the supervisor publishes.
-    let catalog_rx = mcp.fleet.subscribe();
+    // Every request reads one snapshot of its own variant's catalog.
+    let catalogs = mcp.router();
 
     // Construct the global shared application state with all dependencies.
-    let state = AppState::new(&app_config, catalog_rx, identity, llm, prompts, token)?;
+    let state = AppState::new(&app_config, catalogs, identity, llm, prompts, token)?;
 
     // Spawn async background tasks to periodically run greeting sequences/checks.
     greeting::spawn_greeting_tasks(state.clone(), 3);
@@ -167,9 +178,9 @@ async fn main() -> Result<()> {
         .await
         .context("server error");
 
-    // Stop the supervisor, then close every MCP session (each close bounded), regardless of how
-    // serving ended.
-    mcp.fleet.shutdown().await;
+    // Stop every variant's supervisor, then close its MCP sessions (concurrently, each close
+    // bounded), regardless of how serving ended.
+    mcp.shutdown().await;
     serve_result?;
 
     info!("HDRE DC agent stopped");

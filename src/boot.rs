@@ -24,12 +24,14 @@
 //! `upstream.source_unavailable` when a request needs it. [`start_mcp_all_ready`] keeps the
 //! all-or-nothing start for the eval CLI's live mode.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::catalog_router::{CatalogRouter, RoutedVariant};
 use crate::config::AppConfig;
 use crate::mcp_fleet::{FleetError, McpFleet, StartMode};
 use crate::mcp_topology::{EnvView, ServerName, Topology, TopologyError};
-use crate::tool_catalog::{check_grants, granted_tools, GrantError, ToolCatalog};
+use crate::tool_catalog::{check_grants, granted_tools, split_prefixed, GrantError, ToolCatalog};
 
 /// The started fleet and the snapshot it published at the end of start.
 pub struct BootedMcp {
@@ -44,6 +46,61 @@ impl BootedMcp {
     /// Every declared server's name, in name order.
     pub fn server_names(&self) -> Vec<&ServerName> {
         self.fleet.server_names().iter().collect()
+    }
+}
+
+/// One started Falcon-host variant: its label, its hosts and the supervisor of its servers.
+pub struct BootedVariant {
+    /// The variant's URL-free label.
+    pub label: String,
+    /// The normalized Falcon hosts it serves.
+    pub hosts: Vec<String>,
+    /// The supervisor of its servers.
+    pub fleet: McpFleet,
+}
+
+/// Every started variant ([`start_mcp_variants`]).
+pub struct BootedVariants {
+    default_host: String,
+    variants: Vec<BootedVariant>,
+}
+
+impl BootedVariants {
+    /// The variants, the default host's first.
+    pub fn variants(&self) -> &[BootedVariant] {
+        &self.variants
+    }
+
+    /// The router [`AppState`](crate::appstate::AppState) reads catalogs through.
+    ///
+    /// # Panics
+    ///
+    /// Never for a plan from [`Topology::resolve_variants`], whose variants partition the hosts.
+    pub fn router(&self) -> CatalogRouter {
+        CatalogRouter::new(
+            &self.default_host,
+            self.variants
+                .iter()
+                .map(|v| RoutedVariant::new(v.label.clone(), v.hosts.clone(), v.fleet.subscribe()))
+                .collect(),
+        )
+        .expect("a variant plan partitions the allowed hosts and contains the default host")
+    }
+
+    /// Every declared server's name across the variants, deduplicated, in name order.
+    pub fn server_names(&self) -> Vec<&ServerName> {
+        let names: BTreeSet<&ServerName> = self
+            .variants
+            .iter()
+            .flat_map(|v| v.fleet.server_names())
+            .collect();
+        names.into_iter().collect()
+    }
+
+    /// Shut every variant's fleet down concurrently: the whole shutdown is bounded by one fleet's
+    /// close bound, not their sum.
+    pub async fn shutdown(self) {
+        futures::future::join_all(self.variants.into_iter().map(|v| v.fleet.shutdown())).await;
     }
 }
 
@@ -86,6 +143,93 @@ pub async fn start_mcp_all_ready(
     env: &EnvView,
 ) -> Result<BootedMcp, BootError> {
     start(app_config, env, StartMode::AllReady).await
+}
+
+/// The server binary's boot: check the grants, resolve one topology per group of Falcon hosts
+/// ([`Topology::resolve_variants`] against `allowed_hosts`, the resolved allowlist with the default
+/// host first), log the config warnings, and start every variant's fleet concurrently in
+/// [`StartMode::Degraded`]. Each fleet logs as `variant = <label>` and only watches the granted
+/// tools of its own servers.
+///
+/// # Errors
+///
+/// [`BootError::Grants`] or [`BootError::Topology`] — config errors only.
+pub async fn start_mcp_variants(
+    app_config: &AppConfig,
+    env: &EnvView,
+    allowed_hosts: &[String],
+) -> Result<BootedVariants, BootError> {
+    check_grants(app_config)?;
+    let plan = Topology::resolve_variants(&app_config.mcp, env, allowed_hosts)?;
+    for warning in plan.warnings() {
+        tracing::warn!("{warning}");
+    }
+    let granted = granted_tools(app_config);
+    let variants = futures::future::try_join_all(plan.variants().iter().map(|variant| {
+        let granted = granted_of(&granted, variant.topology());
+        async move {
+            let fleet = McpFleet::start_labeled(
+                variant.topology(),
+                &app_config.mcp,
+                StartMode::Degraded,
+                granted,
+                variant.label(),
+            )
+            .await?;
+            Ok::<_, BootError>(BootedVariant {
+                label: variant.label().to_string(),
+                hosts: variant.hosts().to_vec(),
+                fleet,
+            })
+        }
+    }))
+    .await?;
+    Ok(BootedVariants {
+        default_host: plan.default_host().to_string(),
+        variants,
+    })
+}
+
+/// The eval CLI's live boot when the config gives Falcon hosts different endpoints: only the
+/// default host's variant, all-or-nothing ([`StartMode::AllReady`]).
+///
+/// # Errors
+///
+/// As [`start_mcp_all_ready`].
+pub async fn start_mcp_default_variant(
+    app_config: &AppConfig,
+    env: &EnvView,
+    allowed_hosts: &[String],
+) -> Result<BootedMcp, BootError> {
+    check_grants(app_config)?;
+    let variant =
+        Topology::resolve_variants(&app_config.mcp, env, allowed_hosts)?.into_default_variant();
+    let granted = granted_of(&granted_tools(app_config), variant.topology());
+    let fleet = McpFleet::start_labeled(
+        variant.topology(),
+        &app_config.mcp,
+        StartMode::AllReady,
+        granted,
+        variant.label(),
+    )
+    .await?;
+    let catalog = fleet.catalog();
+    Ok(BootedMcp { fleet, catalog })
+}
+
+/// The granted MCP tools whose server `topology` connects: a variant without a server (a
+/// `disabled` host) must not log that server's tools as missing on every publish.
+fn granted_of(granted: &BTreeSet<String>, topology: &Topology) -> BTreeSet<String> {
+    let servers: BTreeSet<&str> = topology
+        .servers()
+        .iter()
+        .map(|spec| spec.name().as_str())
+        .collect();
+    granted
+        .iter()
+        .filter(|tool| split_prefixed(tool).is_some_and(|(server, _)| servers.contains(server)))
+        .cloned()
+        .collect()
 }
 
 async fn start(
@@ -296,5 +440,100 @@ mod tests {
             matches!(err, BootError::Topology(TopologyError::Unset { .. })),
             "{err}"
         );
+    }
+
+    /// Per-host datacenter: dev on `DC_DEV_MCP_URL`, rt on `DC_RT_MCP_URL`.
+    fn split_datacenter(timeout_ms: u64) -> AppConfig {
+        let mut config = app_config(timeout_ms, &[("datacenter", "DC_DEV_MCP_URL")]);
+        let entry = |url_env: &str| crate::config::McpEndpointConfig {
+            url_env: Some(url_env.to_string()),
+            ..Default::default()
+        };
+        config.mcp.servers.insert(
+            "datacenter".into(),
+            McpServerConfig {
+                by_falcon_host: [
+                    ("https://dev.example".to_string(), entry("DC_DEV_MCP_URL")),
+                    ("https://rt.example".to_string(), entry("DC_RT_MCP_URL")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// AC-001 at the boot seam: each variant's catalog routes to its own upstream, and the
+    /// router picks the variant by host.
+    #[tokio::test]
+    async fn each_variant_routes_to_its_own_upstream() {
+        guarded(async {
+            let dev = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
+            let rt = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
+            let env = EnvView::from_pairs([
+                ("DC_DEV_MCP_URL", dev.url.clone()),
+                ("DC_RT_MCP_URL", rt.url.clone()),
+            ]);
+            let allowed = vec![
+                "https://dev.example".to_string(),
+                "https://rt.example".to_string(),
+            ];
+            let booted = tokio::time::timeout(
+                Duration::from_secs(10),
+                start_mcp_variants(&split_datacenter(2000), &env, &allowed),
+            )
+            .await
+            .expect("boot within the guard")
+            .expect("boots");
+            assert_eq!(booted.variants().len(), 2);
+            let router = booted.router();
+
+            let catalog = router.for_host("https://rt.example").expect("rt variant");
+            let (handle, wire) = catalog.route("datacenter__bill_revenue").expect("routed");
+            handle
+                .call_tool_text(wire, Default::default())
+                .await
+                .expect("rt call succeeds");
+            assert_eq!((dev.tool_calls(), rt.tool_calls()), (0, 1));
+
+            let catalog = router.for_host("https://dev.example").expect("dev variant");
+            let (handle, wire) = catalog.route("datacenter__bill_revenue").expect("routed");
+            handle
+                .call_tool_text(wire, Default::default())
+                .await
+                .expect("dev call succeeds");
+            assert_eq!((dev.tool_calls(), rt.tool_calls()), (1, 1));
+
+            assert!(router.for_host("https://prod.example").is_none());
+            booted.shutdown().await;
+        })
+        .await;
+    }
+
+    /// The eval CLI's entry point starts only the default host's variant.
+    #[tokio::test]
+    async fn the_default_variant_entry_point_connects_only_the_default_host() {
+        guarded(async {
+            let dev = FakeMcpHttp::start(FakeMcpUrlShape::Plain, &SHIPPED_TOOLS).await;
+            let env = EnvView::from_pairs([
+                ("DC_DEV_MCP_URL", dev.url.clone()),
+                ("DC_RT_MCP_URL", "http://127.0.0.1:9/mcp".to_string()),
+            ]);
+            let allowed = vec![
+                "https://dev.example".to_string(),
+                "https://rt.example".to_string(),
+            ];
+            let booted = tokio::time::timeout(
+                Duration::from_secs(10),
+                start_mcp_default_variant(&split_datacenter(2000), &env, &allowed),
+            )
+            .await
+            .expect("boot within the guard")
+            .expect("the default variant is all-ready");
+            assert_eq!(booted.catalog.tool_names().len(), SHIPPED_TOOLS.len());
+            booted.fleet.shutdown().await;
+        })
+        .await;
     }
 }

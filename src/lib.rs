@@ -17,6 +17,7 @@
 pub mod agent;
 pub mod appstate;
 pub mod boot;
+pub mod catalog_router;
 pub mod config;
 pub mod fault;
 pub mod logging;

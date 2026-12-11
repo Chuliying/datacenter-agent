@@ -1862,7 +1862,7 @@ fn llm_defaults_with_base_url(base_url: impl Into<String>) -> LlmDefaults {
     }
 }
 
-fn llm_defaults() -> LlmDefaults {
+pub(crate) fn llm_defaults() -> LlmDefaults {
     llm_defaults_with_base_url("http://127.0.0.1:1/v1")
 }
 
@@ -2034,7 +2034,9 @@ pub(crate) async fn app_state_with_hosts(hosts: FalconHosts) -> (AppState, StubM
     let config = AppConfig::load("config/config.toml").expect("shipped config should load");
 
     let state = AppState {
-        catalog: publish(&session.catalog),
+        catalogs: Arc::new(crate::catalog_router::CatalogRouter::single(publish(
+            &session.catalog,
+        ))),
         llm: llm_defaults(),
         prompts: Arc::new(prompt_bank()),
         http: Client::new(),
@@ -2150,7 +2152,7 @@ pub(crate) async fn runtime_app_state_over_catalog(
         .expect("memory should build");
     let prompts = PromptBank::from_app_config(&config).expect("shipped prompts should load");
     AppState {
-        catalog,
+        catalogs: Arc::new(crate::catalog_router::CatalogRouter::single(catalog)),
         llm: llm_defaults_with_base_url(llm_base_url),
         prompts: Arc::new(prompts),
         http: Client::new(),

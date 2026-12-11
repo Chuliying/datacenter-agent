@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use tokio::sync::Mutex;
 
+use crate::catalog_router::CatalogRouter;
 use crate::config::{
     AppConfig, AuthzConfig, IdentityConfig, ReportGrants, ResolvedIdentityConfig, SsReportGrants,
 };
@@ -325,10 +326,12 @@ impl PromptBank {
 
 #[derive(Clone)]
 pub struct AppState {
-    /// The published [`ToolCatalog`]: every declared MCP server's state, and the ready ones'
-    /// admitted tools, conventions and call handle (the fleet's supervisor publishes new ones). A request takes ONE snapshot ([`AppState::tool_catalog`]) at its start
-    /// and hands it down, so its prompt, tool array, authorization and routing agree.
-    pub catalog: CatalogReceiver,
+    /// The published [`ToolCatalog`] of every Falcon-host variant: each declared MCP server's
+    /// state, and the ready ones' admitted tools, conventions and call handle (each variant's
+    /// supervisor publishes new ones). A request takes ONE snapshot
+    /// ([`AppState::tool_catalog_for`]) at its start and hands it down, so its prompt, tool
+    /// array, authorization and routing agree and come from its own environment.
+    pub catalogs: Arc<CatalogRouter>,
     /// LLM defaults loaded from the environment.
     pub llm: LlmDefaults,
     /// Prompt bodies loaded from `config/prompt_guide/*.md` at startup.
@@ -416,9 +419,24 @@ impl PermissionsProvider for NoIdentityProvider {
 }
 
 impl AppState {
-    /// The current tool-catalog snapshot. Take it ONCE per request and hand it down.
+    /// The default Falcon host's current tool-catalog snapshot (probes and tests; a prompt turn
+    /// uses [`tool_catalog_for`](Self::tool_catalog_for)).
     pub fn tool_catalog(&self) -> Arc<ToolCatalog> {
-        self.catalog.borrow().clone()
+        self.catalogs.default_variant().catalog()
+    }
+
+    /// The current tool-catalog snapshot of `falcon_host`'s variant. Take it ONCE per request and
+    /// hand it down. `None` means the host has no variant: fail closed, never fall back to the
+    /// default host's catalog.
+    pub fn tool_catalog_for(&self, falcon_host: &str) -> Option<Arc<ToolCatalog>> {
+        self.catalogs.for_host(falcon_host)
+    }
+
+    /// Replace the catalogs with ONE variant serving every host (tests that swap the catalog
+    /// after building the state).
+    #[cfg(test)]
+    pub(crate) fn set_single_catalog(&mut self, catalog: CatalogReceiver) {
+        self.catalogs = Arc::new(CatalogRouter::single(catalog));
     }
 
     /// Every MCP tool any grant list names ([`crate::tool_catalog::granted_tools`]): what strict
@@ -442,7 +460,7 @@ impl AppState {
     /// the identity layer, and every boot validation of the shared assembly.
     pub fn new(
         app_config: &AppConfig,
-        catalog: CatalogReceiver,
+        catalogs: CatalogRouter,
         identity_config: ResolvedIdentityConfig,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
@@ -461,7 +479,7 @@ impl AppState {
         require_rate_limit_for_identity(&app_config.rate_limit)?;
         Self::assemble(
             app_config,
-            catalog,
+            catalogs,
             llm,
             prompts,
             auth_token,
@@ -492,7 +510,7 @@ impl AppState {
         let random = || uuid::Uuid::new_v4().simple().to_string();
         Self::assemble(
             app_config,
-            catalog,
+            CatalogRouter::single(catalog),
             llm,
             prompts,
             random(),
@@ -507,13 +525,18 @@ impl AppState {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         app_config: &AppConfig,
-        catalog: CatalogReceiver,
+        catalogs: CatalogRouter,
         llm: LlmDefaults,
         prompts: Arc<PromptBank>,
         auth_token: String,
         actor_key_pepper: Vec<u8>,
         falcon_hosts: Arc<FalconHosts>,
     ) -> Result<Self> {
+        // Every host a request can select must reach a variant: an uncovered host would otherwise
+        // only fail at its first request.
+        catalogs
+            .check_covers(falcon_hosts.hosts())
+            .context("route every allowed Falcon host to an MCP variant")?;
         let actor_key_pepper = Arc::new(actor_key_pepper);
         let http = Client::builder()
             .timeout(Duration::from_secs(2))
@@ -560,7 +583,7 @@ impl AppState {
         }
 
         Ok(Self {
-            catalog,
+            catalogs: Arc::new(catalogs),
             llm,
             prompts,
             http,
@@ -884,5 +907,47 @@ mod tests {
                 .contains("runtime enabled but [runtime] config missing")),
             Ok(_) => panic!("default cutover must not silently fall back to legacy"),
         }
+    }
+
+    /// D-011: a router that does not cover every allowed Falcon host stops the boot instead of
+    /// failing that host's first request.
+    #[test]
+    fn a_router_missing_an_allowed_host_fails_assembly() {
+        let config = AppConfig::load("config/config.toml").expect("shipped config");
+        let receiver = || crate::test_support::publish(&Arc::new(ToolCatalog::build(Vec::new())));
+        let router = CatalogRouter::new(
+            "https://dev.example",
+            vec![
+                crate::catalog_router::RoutedVariant::new(
+                    "dev",
+                    vec!["https://dev.example".into()],
+                    receiver(),
+                ),
+                crate::catalog_router::RoutedVariant::new(
+                    "rt",
+                    vec!["https://rt.example".into()],
+                    receiver(),
+                ),
+            ],
+        )
+        .expect("router");
+        let err = AppState::assemble(
+            &config,
+            router,
+            crate::test_support::llm_defaults(),
+            Arc::new(PromptBank::from_app_config(&config).expect("prompts")),
+            "token".into(),
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+            Arc::new(FalconHosts::single(
+                "https://prod.example",
+                Arc::new(NoIdentityProvider),
+            )),
+        )
+        .err()
+        .expect("prod has no variant");
+        assert!(
+            format!("{err:#}").contains("https://prod.example"),
+            "{err:#}"
+        );
     }
 }

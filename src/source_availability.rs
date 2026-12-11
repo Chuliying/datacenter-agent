@@ -622,7 +622,7 @@ async fn ready_reports_each_server_and_strict_requires_every_granted_tool() {
             )],
         ));
         let mut down = state.clone();
-        down.catalog = crate::test_support::publish(&none);
+        down.set_single_catalog(crate::test_support::publish(&none));
         let (status, text) = get_ready(down, "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
         let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");

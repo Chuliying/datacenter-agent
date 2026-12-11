@@ -89,7 +89,7 @@ pub fn spawn_greeting_tasks(state: AppState, count: usize) {
         let s = state.clone();
         tokio::spawn(async move {
             let grant = s.insight_grants.greeting_fetcher();
-            let mut catalog_rx = s.catalog.clone();
+            let mut catalog_rx = s.catalogs.default_variant().receiver();
             let mut deferred = false;
             loop {
                 // ONE snapshot per attempt: checked, then built over.
