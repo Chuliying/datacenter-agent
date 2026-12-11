@@ -7,7 +7,7 @@
 | Field | Value |
 |-------|-------|
 | Story ID | S-MCP-ENV-01 |
-| Version | v1.1.0 |
+| Version | v1.2.0 |
 | Status | Ready |
 | Sprint | N/A |
 | has_ui | false |
@@ -29,19 +29,19 @@
 
 | Type | Background | Options | AI recommendation | Decision |
 |------|------------|---------|-------------------|----------|
-| Non-blocking | 2026-12-10 實測：資料中心 `10.2.67.182` 的 W49 數字與正式版 Falcon 一致；rt 版 Falcon 的站數、樁數、營收趨勢也與正式版一致；dev 版停在 W37 | A: 維持一條共用 / B: 分環境 | A：目前只有一份正式資料，沒有可接的 rt／dev 版；設計保留之後改成 B 只需改 config | Confirmed: A（本期）。Owner：資料中心負責人；close-by：資料中心出現第二份資料時重議 |
+| Non-blocking | 2026-12-10 實測：資料中心 `10.2.67.182` 的 W49 數字與正式版 Falcon 一致；rt 版 Falcon 的站數、樁數、營收趨勢也與正式版一致；dev 版停在 W37 | A: 維持一條共用 / B: 分環境 | A：目前只有一份正式資料，沒有可接的 rt／dev 版 | Confirmed: B（使用者 2026-12-11）：兩個 MCP 都要能切環境；各環境位置之後補，本期全部指向現在的變數。Owner：使用者；close-by：補上各環境位置時 |
 
 ### FU-003: `/ready` 回應加欄位是否違反 guardrails
 
 | Type | Background | Options | AI recommendation | Decision |
 |------|------------|---------|-------------------|----------|
-| Non-blocking | `.agent/guardrails.md` 要求不改 `/health`、`/ready` 的回應格式；分環境後 `/ready` 需要回報每個環境 | A: 只新增欄位，既有欄位語意不變 / B: 另開路由 | A：新增欄位對既有消費端相容 | Pending。Owner：使用者；close-by：spec 設計核可 |
+| Non-blocking | `.agent/guardrails.md` 要求不改 `/health`、`/ready` 的回應格式；分環境後 `/ready` 需要回報每個環境 | A: 只新增欄位，既有欄位語意不變 / B: 另開路由 | A：新增欄位對既有消費端相容 | Confirmed: A（使用者 2026-12-11） |
 
 ### FU-004: 漏設環境時的行為
 
 | Type | Background | Options | AI recommendation | Decision |
 |------|------------|---------|-------------------|----------|
-| Non-blocking | 某台 server 用了環境對照，但 allowlist 裡某個環境沒寫 | A: 退回共用網址 / B: 開機失敗 | B：A 正是本次要修的問題（rt 悄悄拿到別的環境資料）；B 仍可讓多個環境明確指向同一個網址，或明確標成停用 | Pending（AI 建議 B，spec 依 B 設計）。Owner：使用者；close-by：spec 設計核可 |
+| Non-blocking | 某台 server 用了環境對照，但 allowlist 裡某個環境沒寫 | A: 退回共用網址 / B: 開機失敗 | B：A 正是本次要修的問題（rt 悄悄拿到別的環境資料）；B 仍可讓多個環境明確指向同一個網址，或明確標成停用 | Confirmed: B（使用者 2026-12-11） |
 
 ---
 
@@ -49,7 +49,7 @@
 
 ### Goal
 
-dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agent 已依 BFF 送來的 `X-Falcon-Api-Base-Url` 選擇哪個 Falcon 驗證身分，但 MCP 連線在開機時固定成一組，所以 rt 使用者的星舟工程問題，拿到的是開機時設定的那份（目前是 gateway 的 QA）資料。目標：同一個 runtime 依「驗證這個請求的 Falcon 環境」選擇 MCP 連線，讓每個環境只拿得到該環境對應的資料；沒有分環境的 server（datacenter）維持共用。受益者是各環境的使用者（答案資料與畫面一致）與 operator（一套部署、設定即可切換）。
+dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agent 已依 BFF 送來的 `X-Falcon-Api-Base-Url` 選擇哪個 Falcon 驗證身分，但 MCP 連線在開機時固定成一組，所以 rt 使用者的星舟工程問題，拿到的是開機時設定的那份（目前是 gateway 的 QA）資料。目標：同一個 runtime 依「驗證這個請求的 Falcon 環境」選擇 MCP 連線，讓每個環境只拿得到該環境對應的資料。datacenter 與星舟工程兩台 server 都要能分環境；本期先把路由做好、全部指向現在的位置，各環境的實際位置之後只改 config 與環境變數。受益者是各環境的使用者（答案資料與畫面一致）與 operator（一套部署、設定即可切換）。
 
 ### Persona + Pain
 
@@ -73,7 +73,7 @@ dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agen
 |------|------------------|-----------------------|
 | 資料漏到別的環境 | 選錯連線或退回預設 | 依已驗證身分的 host 選；沒有隱性預設；隔離整合測試 |
 | 連線數變多 | 共用的 server 在每組連線各連一次 | 網址相同的環境共用一組；數量有上限（環境數 × server 數） |
-| 歡迎詞混用環境 | 歡迎詞在開機時用預設環境預先產生 | 本期只讓工程 server 分環境，歡迎詞不用工程工具；加開機檢查 |
+| 歡迎詞混用環境 | 歡迎詞在開機時預先產生、含 datacenter 數字 | 每個環境組各自產生一批，`/greeting` 依請求的環境挑 |
 | 改對照後仍出現舊環境的答案 | session 記憶保存了改對照前、用別的環境資料產生的回答 | 記憶已依 host 分開（`actor_key` v2）；上線時在發布說明提醒，必要時清除該 host 的 session |
 | 本機開發被擋 | 本機的預設 host 是 stub（`http://127.0.0.1:8787`），用了對照的 config 沒列它 | 出貨 config 不使用對照；部署用的 config 必須對照自己的預設 host（文件寫明） |
 | Evidence | 對話 2026-12-10：rt 接到 QA 的 MCP；`src/server/handler.rs` 每輪取一份 catalog；`src/server/identity.rs` 的 `IdentityContext.falcon_host`；資料中心 W49 比對 | 採 spec 的 per-environment variant 設計 |
@@ -85,6 +85,8 @@ dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agen
 ### In scope
 
 - `[mcp.servers.<name>]` 可宣告每個 Falcon 環境的端點（`by_falcon_host`）
+- 出貨 config：datacenter 改用 `by_falcon_host`，所有環境指向現在的 `DATACENTER_MCP_URL`；星舟工程的註解範例同樣寫法
+- 歡迎詞依環境組分開產生，`/greeting` 依請求的環境挑選
 - 開機時為每組不同的端點各建一組 MCP 連線；請求依身分的 Falcon host 選擇
 - 開機設定檢查：對照涵蓋 allowlist 每個環境、對照的環境必須在 allowlist、環境變數規則
 - `/ready` 分環境回報；`strict` 要求所有環境就緒
@@ -93,8 +95,7 @@ dev、stage、rt、prod 四個 Falcon 前端共用同一個 agent runtime。agen
 
 ### Out of scope
 
-- datacenter MCP 分環境（FU-002）
-- 歡迎詞分環境（本期以開機檢查擋住需要的情況）
+- 各環境的實際 MCP 位置（使用者之後補）
 - agentgateway 路由的開設（DevOps，FU-001）
 - 由請求 header 直接指定 gateway 環境（`X-Env`）
 - eval CLI 跑多個環境（維持預設環境）
@@ -179,7 +180,7 @@ flowchart TD
 
 **使用者價值**: 設定錯誤在接流量之前就被擋下，不會悄悄給錯資料。
 
-**Behavior**: 開機時檢查：同一台 server 不可同時有 `url_env` 與 `by_falcon_host`、也不可兩者皆無；`by_falcon_host` 必須涵蓋 allowlist 的每個 host（停用也算涵蓋）；正規化後重複的 host key 擋下；宣告的變數必須有值；同一個變數不可一處當 URL、一處當 token；沒被宣告的 `*_MCP_URL`／`*_MCP_TOKEN` 仍擋下；歡迎詞用到的 server 不可分環境。對照裡多出 allowlist 以外的 host 只記警告（永遠不會被選到）。
+**Behavior**: 開機時檢查：同一台 server 不可同時有 `url_env` 與 `by_falcon_host`、也不可兩者皆無；`by_falcon_host` 必須涵蓋 allowlist 的每個 host（停用也算涵蓋）；正規化後重複的 host key 擋下；宣告的變數必須有值；同一個變數不可一處當 URL、一處當 token；沒被宣告的 `*_MCP_URL`／`*_MCP_TOKEN` 仍擋下；任何環境解析後不可沒有 server。對照裡多出 allowlist 以外的 host 只記警告（永遠不會被選到）。
 
 **Data source**: Existing `src/mcp_topology.rs` 規則延伸
 
@@ -202,6 +203,20 @@ flowchart TD
 **Boundary conditions**:
 
 - 沒有分環境時，新欄位只有一組，內容等於既有欄位
+
+### FR-006: 歡迎詞依環境
+
+**使用者價值**: 歡迎詞裡的數字來自使用者自己環境的資料。
+
+**Behavior**: 每個環境組在背景各自產生歡迎詞；`/greeting` 依請求選到的 Falcon host 取該組的歡迎詞；沒帶 host 的請求用預設 host 的組。權限範圍判斷（完整／中性）不變。
+
+**Data source**: Existing `src/server/greeting.rs`、`/greeting` handler
+
+**Permissions / Visibility**: 不變
+
+**Boundary conditions**:
+
+- 某組歡迎詞尚未產生：沿用既有行為（503 或中性歡迎詞）
 
 ### FR-005: 可觀測性
 
@@ -308,11 +323,11 @@ When 以 rt host 的身分送出需要工程工具的問題
 Then 回應為 upstream.source_unavailable，且 QA stub 沒有收到 tools/call
 ```
 
-### AC-005: 不加對照時行為不變
+### AC-005: 全部指向同一位置時行為不變
 
 ```gherkin
-Given 出貨的 config/config.toml（沒有 by_falcon_host）
-When 執行完整測試套件
+Given 出貨的 config/config.toml（datacenter 的 by_falcon_host 全部指向 DATACENTER_MCP_URL）
+When 開機並執行完整測試套件
 Then 全部通過，且只建立一組 MCP 連線
 ```
 
@@ -348,12 +363,20 @@ When 讀取這一輪的 log
 Then 工具呼叫的警告 log 帶有 falcon_host=https://rt.hdre-eomc.com
 ```
 
-### AC-010: 歡迎詞用到的 server 不可分環境
+### AC-010: 歡迎詞依環境
 
 ```gherkin
-Given datacenter 宣告了 by_falcon_host
-When 開機
-Then 開機失敗並指名 datacenter 與歡迎詞
+Given dev 組與 rt 組各已產生一則不同的歡迎詞
+When 分別以 dev 與 rt 的 X-Falcon-Api-Base-Url 呼叫 /greeting
+Then 各自拿到自己那組的歡迎詞
+```
+
+### AC-011: 單組 API 接受全部相同的對照
+
+```gherkin
+Given 出貨的 config（對照存在但所有環境指向同一變數）
+When 以既有的單組開機入口（start_mcp）啟動
+Then 啟動成功，行為與改版前相同
 ```
 
 ---
