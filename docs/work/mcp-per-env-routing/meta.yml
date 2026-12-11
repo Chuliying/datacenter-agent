@@ -1,0 +1,25 @@
+schema_version: work-item/v3
+slug: mcp-per-env-routing
+title: MCP 依 Falcon 環境分流
+created_at: 2026-12-11T10:30:00+08:00
+updated_at: 2026-12-11T10:30:00+08:00
+execution_mode: team-feature
+work_status: active
+delivery_status: not_requested
+documentation_impact: doc:docs/reference/modules/mcp-client.md
+stages:
+  prd: { skill: to-prd, file: prd.md, status: ready }
+  spec: { skill: spec, file: spec.md, status: awaiting-approval }
+inputs:
+  - "使用者訊息 2026-12-10：rt 環境上線後仍接到 dev／QA 的 MCP；希望同一個 runtime 依環境切換（做法 2）"
+  - "使用者訊息 2026-12-11：先查最佳實踐、第一性原則分析、寫完後 fresh session review"
+  - "使用者提供：Agent 串接 agentgateway 不同環境 MCP 連線說明（2026-12-10）"
+  - "實測 2026-12-10：正式版／rt／dev Falcon 與資料中心 10.2.67.182 的 W49 數字比對"
+  - src/server/handler.rs
+  - src/server/identity.rs
+  - src/mcp_topology.rs
+  - src/mcp_fleet.rs
+  - src/tool_catalog.rs
+  - src/appstate.rs
+  - src/boot.rs
+  - commit:c365416
